@@ -3,7 +3,7 @@
 mod i18n;
 
 use i18n::{load_lang_pref, save_lang_pref, Lang};
-use iced::widget::canvas::{self, Frame, Geometry, Path as CanvasPath, Stroke};
+use iced::widget::canvas::{self, Frame, Geometry, Path as CanvasPath};
 use iced::widget::{
     button, column, container, progress_bar, row, scrollable, text, text_input, Space,
 };
@@ -129,7 +129,13 @@ struct StatusSnapshot {
     #[serde(default)]
     rules_file: Option<String>,
     #[serde(default)]
+    rules_reload_seq: u64,
+    #[serde(default)]
+    last_rules_reload_error: Option<String>,
+    #[serde(default)]
     config_file: Option<String>,
+    #[serde(default)]
+    can_restart: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -166,6 +172,8 @@ struct RulesEditor {
 struct ConfigEditor {
     initialized: bool,
     loaded_from: String,
+    cold_store: String,
+    sync_root: String,
     max_cache_mb: String,
     daily_budget_mb: String,
     low_watermark: String,
@@ -188,10 +196,19 @@ enum Tab {
 
 #[derive(Debug, Clone)]
 struct PollResult {
+    discovery: Option<InstanceDiscovery>,
     status: Option<StatusSnapshot>,
     logs: Vec<LogEntryDto>,
     series: Vec<TimeSeriesPoint>,
     error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceTransition {
+    None,
+    Starting,
+    Restarting { prev_started_at_ms: u64 },
+    Quitting,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +221,12 @@ enum Message {
     LogSearchChanged(String),
     Action(&'static str),
     ActionDone(String),
+    RestartService,
+    RestartRequested(Result<(), String>),
+    QuitService,
+    QuitRequested(Result<(), String>),
+    StartService,
+    OpenSetupFromDisconnected,
     ExportDiagBundle,
     // Rules editor
     PinExtChanged(String),
@@ -213,6 +236,8 @@ enum Message {
     SaveAndReloadRules,
     ReloadRulesFromDisk,
     // Config editor
+    CfgColdStoreChanged(String),
+    CfgSyncRootChanged(String),
     CfgMaxCacheChanged(String),
     CfgTbwBudgetChanged(String),
     CfgLowWmChanged(String),
@@ -223,10 +248,16 @@ enum Message {
     CfgEvictIntChanged(String),
     CfgLogLevelChanged(String),
     SaveConfig,
+    SaveAndRestartConfig,
     ReloadConfigFromDisk,
+    SetupSaveAndStart,
+    SetupCancel,
 }
 
 struct TideUi {
+    setup_mode: bool,
+    started_in_setup: bool,
+    setup_config_path: PathBuf,
     discovery: Option<InstanceDiscovery>,
     discovery_path: Option<PathBuf>,
     tab: Tab,
@@ -238,6 +269,9 @@ struct TideUi {
     log_query: String,
     conn_error: Option<String>,
     toast: Option<(String, bool)>, // (message, is_error)
+    transition: ServiceTransition,
+    transition_ticks: u32,
+    pending_rules_reload_seq: Option<u64>,
     rules_ed: RulesEditor,
     cfg_ed: ConfigEditor,
 }
@@ -472,6 +506,8 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
     let mut ed = ConfigEditor {
         initialized: true,
         loaded_from: path.display().to_string(),
+        cold_store: status.map(|s| s.cold_store.clone()).unwrap_or_default(),
+        sync_root: status.map(|s| s.sync_root.clone()).unwrap_or_default(),
         max_cache_mb: status
             .map(|s| (s.max_cache_bytes / (1024 * 1024)).to_string())
             .unwrap_or_else(|| "51200".into()),
@@ -496,6 +532,12 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
 
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(val) = raw.parse::<toml::Value>() {
+            if let Some(v) = val.get("mount").and_then(|c| c.get("cold_store")).and_then(|x| x.as_str()) {
+                ed.cold_store = v.to_string();
+            }
+            if let Some(v) = val.get("mount").and_then(|c| c.get("sync_root")).and_then(|x| x.as_str()) {
+                ed.sync_root = v.to_string();
+            }
             if let Some(v) = val.get("cache").and_then(|c| c.get("max_cache_mb")).and_then(|x| x.as_integer()) {
                 ed.max_cache_mb = v.to_string();
             }
@@ -595,6 +637,17 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
     }
 
     {
+        let mount = ensure_table(tbl, "mount");
+        let cs = ed.cold_store.trim();
+        if !cs.is_empty() {
+            mount.insert("cold_store".into(), toml::Value::String(cs.to_string()));
+        }
+        let sr = ed.sync_root.trim();
+        if !sr.is_empty() {
+            mount.insert("sync_root".into(), toml::Value::String(sr.to_string()));
+        }
+    }
+    {
         let cache = ensure_table(tbl, "cache");
         cache.insert("max_cache_mb".into(), toml::Value::Integer(max_cache_mb));
         cache.insert("low_watermark".into(), toml::Value::Integer(low));
@@ -653,6 +706,7 @@ fn do_poll(
         Some(d) => d,
         None => {
             return PollResult {
+                discovery: None,
                 status: None,
                 logs: Vec::new(),
                 series: Vec::new(),
@@ -665,6 +719,7 @@ fn do_poll(
         Ok((200, body)) => serde_json::from_str::<StatusSnapshot>(&body).ok(),
         Ok((code, body)) => {
             return PollResult {
+                discovery: None,
                 status: None,
                 logs: Vec::new(),
                 series: Vec::new(),
@@ -673,6 +728,7 @@ fn do_poll(
         }
         Err(e) => {
             return PollResult {
+                discovery: None,
                 status: None,
                 logs: Vec::new(),
                 series: Vec::new(),
@@ -709,6 +765,7 @@ fn do_poll(
         .unwrap_or_default();
 
     PollResult {
+        discovery: Some(disc),
         status,
         logs,
         series,
@@ -728,15 +785,105 @@ fn parse_discovery_arg() -> Option<PathBuf> {
     None
 }
 
+fn parse_setup_args() -> (bool, PathBuf) {
+    let args: Vec<String> = std::env::args().collect();
+    let mut setup = false;
+    let mut cfg = default_config_path();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--setup" {
+            setup = true;
+        } else if args[i] == "--config" {
+            if let Some(p) = args.get(i + 1) {
+                cfg = PathBuf::from(p);
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    (setup, cfg)
+}
+
+fn validate_setup_paths(ed: &ConfigEditor, lang: Lang) -> Result<(), String> {
+    let cs = ed.cold_store.trim();
+    let sr = ed.sync_root.trim();
+    if cs.is_empty() {
+        return Err(lang
+            .tr(
+                "Cold store path cannot be empty",
+                "冷盘源目录不能为空",
+            )
+            .to_string());
+    }
+    let cs_path = Path::new(cs);
+    if !cs_path.exists() || !cs_path.is_dir() {
+        return Err(format!(
+            "{}: {}",
+            lang.tr(
+                "Cold store directory does not exist",
+                "冷盘源目录不存在或不是文件夹"
+            ),
+            cs
+        ));
+    }
+    if sr.is_empty() {
+        return Err(lang
+            .tr(
+                "Sync root path cannot be empty",
+                "缓存挂载目录不能为空",
+            )
+            .to_string());
+    }
+    if cs.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(sr.trim_end_matches(['\\', '/'])) {
+        return Err(lang
+            .tr(
+                "Cold store and Sync root must be different directories",
+                "冷盘源目录与缓存挂载目录不能相同",
+            )
+            .to_string());
+    }
+    Ok(())
+}
+
+fn launch_tray_with_config(config_path: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {}", e))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "cannot resolve exe directory".to_string())?;
+    let tray_exe = dir.join("tidecache-tray.exe");
+    if !tray_exe.exists() {
+        return Err(format!("tidecache-tray.exe not found next to UI: {}", tray_exe.display()));
+    }
+    std::process::Command::new(&tray_exe)
+        .arg("--config")
+        .arg(config_path)
+        .spawn()
+        .map_err(|e| format!("failed to launch tidecache-tray.exe: {}", e))?;
+    Ok(())
+}
+
 impl TideUi {
     fn new() -> (Self, Task<Message>) {
+        let (setup_mode, setup_config_path) = parse_setup_args();
         let arg_path = parse_discovery_arg();
-        let found = find_discovery(arg_path.as_deref());
+        let found = if setup_mode {
+            None
+        } else {
+            find_discovery(arg_path.as_deref())
+        };
         let (discovery_path, discovery) = match found {
             Some((p, d)) => (Some(p), Some(d)),
             None => (arg_path, None),
         };
+        let cfg_ed = if setup_mode {
+            load_config_into_editor(&setup_config_path, None)
+        } else {
+            ConfigEditor::default()
+        };
         let ui = Self {
+            setup_mode,
+            started_in_setup: setup_mode,
+            setup_config_path,
             discovery,
             discovery_path,
             tab: Tab::Overview,
@@ -748,10 +895,17 @@ impl TideUi {
             log_query: String::new(),
             conn_error: None,
             toast: None,
+            transition: ServiceTransition::None,
+            transition_ticks: 0,
+            pending_rules_reload_seq: None,
             rules_ed: RulesEditor::default(),
-            cfg_ed: ConfigEditor::default(),
+            cfg_ed,
         };
-        let task = ui.spawn_poll();
+        let task = if setup_mode {
+            Task::none()
+        } else {
+            ui.spawn_poll()
+        };
         (ui, task)
     }
 
@@ -764,6 +918,9 @@ impl TideUi {
     }
 
     fn active_config_path(&self) -> PathBuf {
+        if self.setup_mode {
+            return self.setup_config_path.clone();
+        }
         self.status
             .as_ref()
             .and_then(|s| s.config_file.as_ref())
@@ -804,28 +961,175 @@ impl TideUi {
     }
 
     fn title(&self) -> String {
+        if self.setup_mode {
+            return self
+                .lang
+                .tr("TideCache — Setup", "TideCache — 初始化配置")
+                .to_string();
+        }
+        match self.transition {
+            ServiceTransition::Starting => {
+                return self
+                    .lang
+                    .tr("TideCache — Starting...", "TideCache — 正在启动...")
+                    .to_string();
+            }
+            ServiceTransition::Restarting { .. } => {
+                return self
+                    .lang
+                    .tr("TideCache — Restarting...", "TideCache — 正在重启...")
+                    .to_string();
+            }
+            ServiceTransition::Quitting => {
+                return self
+                    .lang
+                    .tr("TideCache — Shutting down...", "TideCache — 正在安全退出...")
+                    .to_string();
+            }
+            ServiceTransition::None => {}
+        }
         match &self.status {
             Some(s) => format!(
-                "TideCache Dashboard — {} ({})",
-                s.cold_store_health, s.tbw_level
+                "{} — {} ({})",
+                self.lang.tr("TideCache Dashboard", "TideCache 控制台"),
+                self.lang.health_label(&s.cold_store_health),
+                self.lang.tbw_level_label(&s.tbw_level)
             ),
-            None => "TideCache Dashboard".to_string(),
+            None => self
+                .lang
+                .tr("TideCache Dashboard", "TideCache 控制台")
+                .to_string(),
         }
     }
 
     fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::Tick => self.spawn_poll(),
+            Message::Tick => {
+                // Keep language synced if toggled from system tray
+                let disk_lang = load_lang_pref();
+                if disk_lang != self.lang {
+                    self.lang = disk_lang;
+                }
+                if self.transition != ServiceTransition::None {
+                    self.transition_ticks = self.transition_ticks.saturating_add(1);
+                    if self.transition == ServiceTransition::Quitting && self.transition_ticks >= 20
+                    {
+                        return iced::exit();
+                    }
+                    if matches!(
+                        self.transition,
+                        ServiceTransition::Starting | ServiceTransition::Restarting { .. }
+                    ) && self.transition_ticks >= 100
+                    {
+                        self.transition = ServiceTransition::None;
+                        self.transition_ticks = 0;
+                        self.toast = Some((
+                            self.lang
+                                .tr(
+                                    "Timed out waiting for TideCache service to come online",
+                                    "等待 TideCache 后台服务上线超时",
+                                )
+                                .to_string(),
+                            true,
+                        ));
+                    }
+                }
+                self.spawn_poll()
+            }
             Message::Polled(res) => {
                 if let Some(s) = res.status {
+                    if let Some(ref d) = res.discovery {
+                        self.discovery = Some(d.clone());
+                    }
+                    match self.transition {
+                        ServiceTransition::Restarting { prev_started_at_ms } => {
+                            let new_started = res
+                                .discovery
+                                .as_ref()
+                                .map(|d| d.started_at_ms)
+                                .unwrap_or(0);
+                            if new_started != prev_started_at_ms || s.uptime_secs <= 3 {
+                                self.transition = ServiceTransition::None;
+                                self.transition_ticks = 0;
+                                self.cfg_ed.initialized = false;
+                                self.rules_ed.initialized = false;
+                                self.toast = Some((
+                                    self.lang
+                                        .tr(
+                                            "TideCache service restarted and reconnected",
+                                            "TideCache 服务已重启并重新连接",
+                                        )
+                                        .to_string(),
+                                    false,
+                                ));
+                            } else {
+                                // Still talking to the old instance before it finishes draining
+                                return Task::none();
+                            }
+                        }
+                        ServiceTransition::Starting => {
+                            self.transition = ServiceTransition::None;
+                            self.transition_ticks = 0;
+                            self.cfg_ed.initialized = false;
+                            self.rules_ed.initialized = false;
+                            self.toast = Some((
+                                self.lang
+                                    .tr(
+                                        "TideCache service started and connected",
+                                        "TideCache 服务已启动并连接",
+                                    )
+                                    .to_string(),
+                                false,
+                            ));
+                        }
+                        ServiceTransition::Quitting => {
+                            // Still shutting down/draining dirty writes
+                            return Task::none();
+                        }
+                        ServiceTransition::None => {}
+                    }
+                    if let Some(prev_seq) = self.pending_rules_reload_seq {
+                        if s.rules_reload_seq > prev_seq {
+                            self.pending_rules_reload_seq = None;
+                            if let Some(ref err) = s.last_rules_reload_error {
+                                let msg = match self.lang {
+                                    Lang::En => format!(
+                                        "Hot-reload failed (previous rules kept): {}",
+                                        err
+                                    ),
+                                    Lang::Zh => format!(
+                                        "规则热重载失败（已保留旧规则）：{}",
+                                        err
+                                    ),
+                                };
+                                self.rules_ed.error = Some(msg.clone());
+                                self.toast = Some((msg, true));
+                            } else {
+                                self.rules_ed.error = None;
+                                self.toast = Some((
+                                    self.lang
+                                        .tr("Rules hot-reloaded by daemon", "后台已成功热重载规则")
+                                        .to_string(),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
                     self.status = Some(s);
                     self.logs = res.logs;
                     self.series = res.series;
                     self.conn_error = None;
                     self.ensure_editors_loaded();
                 } else {
-                    self.conn_error = res.error;
+                    self.status = None;
                     self.discovery = find_discovery(self.discovery_path.as_deref()).map(|(_, d)| d);
+                    if self.transition == ServiceTransition::Quitting {
+                        // Daemon + tray finished draining and exited — exit UI cleanly too!
+                        return iced::exit();
+                    }
+                    if self.transition == ServiceTransition::None {
+                        self.conn_error = res.error;
+                    }
                 }
                 Task::none()
             }
@@ -853,15 +1157,42 @@ impl TideUi {
                 self.spawn_poll()
             }
             Message::Action(endpoint) => {
+                let lang = self.lang;
                 let Some(disc) = self.discovery.clone() else {
-                    self.toast = Some(("No active TideCache connection".into(), true));
+                    self.toast = Some((
+                        lang.tr("No active TideCache connection", "未连接到 TideCache 后台服务")
+                            .to_string(),
+                        true,
+                    ));
                     return Task::none();
                 };
                 Task::perform(
                     async move {
                         match http_req(&disc, "POST", endpoint) {
-                            Ok((c, b)) => format!("{} -> HTTP {} {}", endpoint, c, b),
-                            Err(e) => format!("ERR: Action failed: {}", e),
+                            Ok((202, _)) | Ok((200, _)) => match endpoint {
+                                "/api/actions/reconcile" => lang
+                                    .tr("Sync triggered", "已触发立即同步")
+                                    .to_string(),
+                                "/api/actions/evict" => lang
+                                    .tr("Cache reclaim triggered", "已触发缓存空间回收")
+                                    .to_string(),
+                                _ => format!("{} OK", endpoint),
+                            },
+                            Ok((409, _)) => match endpoint {
+                                "/api/actions/reconcile" => lang
+                                    .tr("Sync is already running", "同步任务正在运行中")
+                                    .to_string(),
+                                "/api/actions/evict" => lang
+                                    .tr("Cache reclaim is already running", "空间回收任务正在运行中")
+                                    .to_string(),
+                                _ => format!("ERR: {} HTTP 409", endpoint),
+                            },
+                            Ok((c, b)) => format!("ERR: {} -> HTTP {} {}", endpoint, c, b),
+                            Err(e) => format!(
+                                "ERR: {}: {}",
+                                lang.tr("Action failed", "操作失败"),
+                                e
+                            ),
                         }
                     },
                     Message::ActionDone,
@@ -869,13 +1200,136 @@ impl TideUi {
             }
             Message::ActionDone(t) => {
                 let is_err = t.starts_with("ERR:");
+                if is_err {
+                    self.pending_rules_reload_seq = None;
+                }
                 let clean = t.strip_prefix("ERR: ").unwrap_or(&t).to_string();
                 self.toast = Some((clean, is_err));
                 self.spawn_poll()
             }
-            Message::ExportDiagBundle => {
+            Message::RestartService => {
+                let lang = self.lang;
                 let Some(disc) = self.discovery.clone() else {
-                    self.toast = Some(("No active TideCache connection".into(), true));
+                    self.toast = Some((
+                        lang.tr("No active TideCache connection", "未连接到 TideCache 后台服务")
+                            .to_string(),
+                        true,
+                    ));
+                    return Task::none();
+                };
+                let prev_started = disc.started_at_ms;
+                self.transition = ServiceTransition::Restarting {
+                    prev_started_at_ms: prev_started,
+                };
+                self.transition_ticks = 0;
+                self.toast = Some((
+                    lang.tr("Restarting TideCache service...", "正在重启 TideCache 服务...")
+                        .to_string(),
+                    false,
+                ));
+                Task::perform(
+                    async move {
+                        match http_req(&disc, "POST", "/api/actions/restart") {
+                            Ok((202, _)) | Ok((200, _)) => Ok(()),
+                            Ok((409, _)) => Err(lang
+                                .tr(
+                                    "Restart is only supported when running via tidecache-tray",
+                                    "仅在通过托盘程序 (tidecache-tray) 运行时支持一键重启",
+                                )
+                                .to_string()),
+                            Ok((c, b)) => Err(format!("HTTP {}: {}", c, b)),
+                            Err(e) => Err(e),
+                        }
+                    },
+                    Message::RestartRequested,
+                )
+            }
+            Message::RestartRequested(res) => match res {
+                Ok(()) => {
+                    self.discovery = None;
+                    self.status = None;
+                    Task::none()
+                }
+                Err(e) => {
+                    self.transition = ServiceTransition::None;
+                    self.transition_ticks = 0;
+                    self.toast = Some((e, true));
+                    Task::none()
+                }
+            },
+            Message::QuitService => {
+                let lang = self.lang;
+                let Some(disc) = self.discovery.clone() else {
+                    // Already disconnected — exit UI window cleanly
+                    return iced::exit();
+                };
+                self.transition = ServiceTransition::Quitting;
+                self.transition_ticks = 0;
+                self.toast = Some((
+                    lang.tr(
+                        "Safely shutting down TideCache (flushing dirty writes to HDD)...",
+                        "正在安全退出 TideCache（将缓存修改刷新到冷盘）...",
+                    )
+                    .to_string(),
+                    false,
+                ));
+                Task::perform(
+                    async move {
+                        match http_req(&disc, "POST", "/api/actions/shutdown") {
+                            Ok((202, _)) | Ok((200, _)) => Ok(()),
+                            Ok((c, b)) => Err(format!("HTTP {}: {}", c, b)),
+                            Err(e) => Err(e),
+                        }
+                    },
+                    Message::QuitRequested,
+                )
+            }
+            Message::QuitRequested(res) => match res {
+                Ok(()) => self.spawn_poll(),
+                Err(e) => {
+                    self.transition = ServiceTransition::None;
+                    self.transition_ticks = 0;
+                    self.toast = Some((e, true));
+                    Task::none()
+                }
+            },
+            Message::StartService => {
+                let cfg_path = self.active_config_path();
+                match launch_tray_with_config(&cfg_path) {
+                    Ok(()) => {
+                        self.transition = ServiceTransition::Starting;
+                        self.transition_ticks = 0;
+                        self.conn_error = None;
+                        self.discovery = None;
+                        self.toast = Some((
+                            self.lang
+                                .tr("Starting TideCache service...", "正在启动 TideCache 后台服务...")
+                                .to_string(),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        self.toast = Some((e, true));
+                    }
+                }
+                Task::none()
+            }
+            Message::OpenSetupFromDisconnected => {
+                let cfg_path = self.active_config_path();
+                self.setup_config_path = cfg_path.clone();
+                self.cfg_ed = load_config_into_editor(&cfg_path, None);
+                self.setup_mode = true;
+                self.toast = None;
+                Task::none()
+            }
+            Message::ExportDiagBundle => {
+                let lang = self.lang;
+                let Some(disc) = self.discovery.clone() else {
+                    self.toast = Some((
+                        lang.tr("No active TideCache connection", "未连接到 TideCache 后台服务")
+                            .to_string(),
+                        true,
+                    ));
                     return Task::none();
                 };
                 Task::perform(
@@ -892,12 +1346,20 @@ impl TideUi {
                                     let _ = std::fs::create_dir_all(parent);
                                 }
                                 match std::fs::write(&out, body) {
-                                    Ok(()) => format!("Saved diag bundle: {}", out.display()),
-                                    Err(e) => format!("ERR: Failed to save diag bundle: {}", e),
+                                    Ok(()) => format!(
+                                        "{}: {}",
+                                        lang.tr("Saved diag bundle", "已导出诊断包"),
+                                        out.display()
+                                    ),
+                                    Err(e) => format!(
+                                        "ERR: {}: {}",
+                                        lang.tr("Failed to save diag bundle", "保存诊断包失败"),
+                                        e
+                                    ),
                                 }
                             }
-                            Ok((c, b)) => format!("ERR: Export failed HTTP {}: {}", c, b),
-                            Err(e) => format!("ERR: Export failed: {}", e),
+                            Ok((c, b)) => format!("ERR: HTTP {}: {}", c, b),
+                            Err(e) => format!("ERR: {}", e),
                         }
                     },
                     Message::ActionDone,
@@ -946,20 +1408,35 @@ impl TideUi {
                 self.rules_ed.error = None;
                 self.rules_ed.loaded_from = path.display().to_string();
                 let disc_opt = self.discovery.clone();
+                let current_seq = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.rules_reload_seq)
+                    .unwrap_or(0);
+                if disc_opt.is_some() {
+                    self.pending_rules_reload_seq = Some(current_seq);
+                }
                 Task::perform(
                     async move {
                         if let Some(disc) = disc_opt {
                             match http_req(&disc, "POST", "/api/actions/reload-rules") {
                                 Ok((c, _)) if c == 200 || c == 202 => {
-                                    format!("Saved & hot-reloaded rules: {}", path.display())
+                                    format!("Saved {}, awaiting daemon reload...", path.display())
                                 }
+                                Ok((409, b)) => format!(
+                                    "ERR: Saved {}, but daemon rejected reload (409): {}",
+                                    path.display(),
+                                    b
+                                ),
                                 Ok((c, b)) => format!(
-                                    "Saved {}, reload returned HTTP {}: {}",
+                                    "ERR: Saved {}, reload returned HTTP {}: {}",
                                     path.display(),
                                     c,
                                     b
                                 ),
-                                Err(e) => format!("Saved {}, reload failed: {}", path.display(), e),
+                                Err(e) => {
+                                    format!("ERR: Saved {}, reload failed: {}", path.display(), e)
+                                }
                             }
                         } else {
                             format!("Saved rules: {} (no daemon connected)", path.display())
@@ -1019,6 +1496,16 @@ impl TideUi {
                 self.cfg_ed.error = None;
                 Task::none()
             }
+            Message::CfgColdStoreChanged(v) => {
+                self.cfg_ed.cold_store = v;
+                self.cfg_ed.error = None;
+                Task::none()
+            }
+            Message::CfgSyncRootChanged(v) => {
+                self.cfg_ed.sync_root = v;
+                self.cfg_ed.error = None;
+                Task::none()
+            }
             Message::CfgLogLevelChanged(v) => {
                 self.cfg_ed.log_level = v;
                 self.cfg_ed.error = None;
@@ -1026,12 +1513,22 @@ impl TideUi {
             }
             Message::SaveConfig => {
                 let path = self.active_config_path();
+                if self.setup_mode {
+                    if let Err(e) = validate_setup_paths(&self.cfg_ed, self.lang) {
+                        self.cfg_ed.error = Some(e.clone());
+                        self.toast = Some((e, true));
+                        return Task::none();
+                    }
+                }
                 match save_config_toml(&path, &self.cfg_ed) {
                     Ok(()) => {
                         self.cfg_ed.error = None;
                         self.cfg_ed.loaded_from = path.display().to_string();
                         self.toast = Some((
-                            format!("Saved {} — restart TideCache to apply", path.display()),
+                            match self.lang {
+                                Lang::En => format!("Saved {} — restart service to apply", path.display()),
+                                Lang::Zh => format!("已保存 {} — 点击「重启服务」即可生效", path.display()),
+                            },
                             false,
                         ));
                     }
@@ -1042,17 +1539,90 @@ impl TideUi {
                 }
                 Task::none()
             }
+            Message::SaveAndRestartConfig => {
+                let path = self.active_config_path();
+                if let Err(e) = save_config_toml(&path, &self.cfg_ed) {
+                    self.cfg_ed.error = Some(e.clone());
+                    self.toast = Some((e, true));
+                    return Task::none();
+                }
+                self.cfg_ed.error = None;
+                self.cfg_ed.loaded_from = path.display().to_string();
+                self.update(Message::RestartService)
+            }
+            Message::SetupSaveAndStart => {
+                let path = self.active_config_path();
+                if let Err(e) = validate_setup_paths(&self.cfg_ed, self.lang) {
+                    self.cfg_ed.error = Some(e.clone());
+                    self.toast = Some((e, true));
+                    return Task::none();
+                }
+                if let Err(e) = save_config_toml(&path, &self.cfg_ed) {
+                    self.cfg_ed.error = Some(e.clone());
+                    self.toast = Some((e, true));
+                    return Task::none();
+                }
+                match launch_tray_with_config(&path) {
+                    Ok(()) => {
+                        if self.started_in_setup {
+                            iced::exit()
+                        } else {
+                            self.setup_mode = false;
+                            self.transition = ServiceTransition::Starting;
+                            self.transition_ticks = 0;
+                            self.conn_error = None;
+                            self.discovery = None;
+                            self.toast = Some((
+                                self.lang
+                                    .tr(
+                                        "Saved config and starting TideCache...",
+                                        "配置已保存，正在启动 TideCache...",
+                                    )
+                                    .to_string(),
+                                false,
+                            ));
+                            self.spawn_poll()
+                        }
+                    }
+                    Err(e) => {
+                        self.cfg_ed.error = Some(e.clone());
+                        self.toast = Some((e, true));
+                        Task::none()
+                    }
+                }
+            }
+            Message::SetupCancel => {
+                if self.started_in_setup {
+                    iced::exit()
+                } else {
+                    self.setup_mode = false;
+                    self.toast = None;
+                    Task::none()
+                }
+            }
             Message::ReloadConfigFromDisk => {
                 let path = self.active_config_path();
                 self.cfg_ed = load_config_into_editor(&path, self.status.as_ref());
-                self.toast = Some((format!("Reloaded {}", path.display()), false));
+                self.toast = Some((
+                    match self.lang {
+                        Lang::En => format!("Reloaded {}", path.display()),
+                        Lang::Zh => format!("已重新加载 {}", path.display()),
+                    },
+                    false,
+                ));
                 Task::none()
             }
         }
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick)
+        if self.setup_mode {
+            Subscription::none()
+        } else if self.transition != ServiceTransition::None {
+            iced::time::every(Duration::from_millis(600)).map(|_| Message::Tick)
+        } else {
+            iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick)
+        }
     }
 
     fn theme(&self) -> Theme {
@@ -1061,52 +1631,139 @@ impl TideUi {
 
     fn view(&self) -> Element<'_, Message> {
         let lang = self.lang;
-        let nav = container(
-            row![
-                text("TideCache").size(18).color(TEXT_PRIMARY),
-                Space::with_width(10),
-                tab_btn(lang.tr("Overview", "概览"), Tab::Overview, self.tab),
-                tab_btn(lang.tr("Trends (1h)", "趋势 (1h)"), Tab::Trends, self.tab),
-                tab_btn(lang.tr("Rules & Config", "规则与配置"), Tab::Config, self.tab),
-                tab_btn(lang.tr("Logs", "日志"), Tab::Logs, self.tab),
-                Space::with_width(Length::Fill),
-                button(text(lang.toggle_label()).size(12))
-                    .style(button::secondary)
-                    .padding([6, 10])
-                    .on_press(Message::ToggleLang),
-                button(text(lang.tr("Sync Now", "立即同步")).size(12))
-                    .style(button::secondary)
-                    .on_press(Message::Action("/api/actions/reconcile")),
-                button(text(lang.tr("Reclaim", "回收空间")).size(12))
-                    .style(button::secondary)
-                    .on_press(Message::Action("/api/actions/evict")),
+        if self.setup_mode {
+            return view_setup(&self.cfg_ed, &self.setup_config_path, &self.toast, lang);
+        }
+        let connected = self.status.is_some() && self.transition == ServiceTransition::None;
+        let can_restart = self
+            .status
+            .as_ref()
+            .map(|s| s.can_restart)
+            .unwrap_or(false);
+
+        let mut nav_row = row![
+            text("TideCache").size(18).color(TEXT_PRIMARY),
+            Space::with_width(10),
+            tab_btn(lang.tr("Overview", "概览"), Tab::Overview, self.tab),
+            tab_btn(lang.tr("Trends (1h)", "趋势 (1h)"), Tab::Trends, self.tab),
+            tab_btn(lang.tr("Rules & Config", "规则与配置"), Tab::Config, self.tab),
+            tab_btn(lang.tr("Logs", "日志"), Tab::Logs, self.tab),
+            Space::with_width(Length::Fill),
+            button(text(lang.toggle_label()).size(12))
+                .style(button::secondary)
+                .padding([6, 10])
+                .on_press(Message::ToggleLang),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+
+        if connected {
+            nav_row = nav_row
+                .push(
+                    button(text(lang.tr("Sync Now", "立即同步")).size(12))
+                        .style(button::secondary)
+                        .on_press(Message::Action("/api/actions/reconcile")),
+                )
+                .push(
+                    button(text(lang.tr("Reclaim", "回收空间")).size(12))
+                        .style(button::secondary)
+                        .on_press(Message::Action("/api/actions/evict")),
+                );
+            if can_restart {
+                nav_row = nav_row.push(
+                    button(text(lang.tr("Restart", "重启服务")).size(12))
+                        .style(button::secondary)
+                        .on_press(Message::RestartService),
+                );
+            }
+            nav_row = nav_row.push(
                 button(text(lang.tr("Quit Safely", "安全退出")).size(12))
                     .style(button::danger)
-                    .on_press(Message::Action("/api/actions/shutdown")),
-            ]
-            .spacing(6)
-            .align_y(iced::Alignment::Center),
-        )
-        .padding([10, 14])
-        .width(Length::Fill)
-        .style(card_style);
+                    .on_press(Message::QuitService),
+            );
+        } else if self.transition == ServiceTransition::None {
+            nav_row = nav_row.push(
+                button(text(lang.tr("Start Service", "启动服务")).size(12))
+                    .style(button::primary)
+                    .on_press(Message::StartService),
+            );
+        }
 
-        let body: Element<'_, Message> = if let Some(ref err) = self.conn_error {
+        let nav = container(nav_row)
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(card_style);
+
+        let body: Element<'_, Message> = if self.transition != ServiceTransition::None {
+            let (headline, detail, accent) = match self.transition {
+                ServiceTransition::Restarting { .. } => (
+                    lang.tr("Restarting TideCache service...", "正在重启 TideCache 服务..."),
+                    lang.tr(
+                        "Flushing cached writes safely to HDD and reloading configuration. Reconnecting automatically...",
+                        "正在将缓存修改安全刷新到冷盘并重新加载配置，完成后将自动重新连接...",
+                    ),
+                    ACCENT_BLUE,
+                ),
+                ServiceTransition::Starting => (
+                    lang.tr("Starting TideCache service...", "正在启动 TideCache 服务..."),
+                    lang.tr(
+                        "Launching background tray daemon and mounting Sync Root. Connecting automatically...",
+                        "正在启动后台托盘服务并挂载缓存目录，就绪后将自动连接...",
+                    ),
+                    ACCENT_BLUE,
+                ),
+                ServiceTransition::Quitting => (
+                    lang.tr("Safely shutting down TideCache...", "正在安全退出 TideCache..."),
+                    lang.tr(
+                        "Flushing dirty writes to HDD before stopping service, tray, and dashboard...",
+                        "正在将未落盘修改安全刷新到冷盘，完成后将自动关闭后台服务、托盘与控制台...",
+                    ),
+                    ACCENT_AMBER,
+                ),
+                ServiceTransition::None => ("", "", TEXT_PRIMARY),
+            };
+            container(
+                column![
+                    text(headline).size(19).color(accent),
+                    text(detail).size(13).color(TEXT_SECONDARY),
+                ]
+                .spacing(8),
+            )
+            .padding(24)
+            .width(Length::Fill)
+            .style(card_style)
+            .into()
+        } else if let Some(ref err) = self.conn_error {
             container(
                 column![
                     text(lang.tr(
-                        "Disconnected from TideCache daemon",
-                        "未连接到 TideCache 后台服务"
+                        "TideCache Service Is Not Running",
+                        "TideCache 后台服务未运行"
                     ))
                     .size(20)
                     .color(TEXT_PRIMARY),
-                    text(err).size(14).color(ACCENT_RED),
                     text(lang.tr(
-                        "Start tidecache-tray.exe or `tidecache mount` to connect automatically.",
-                        "启动 tidecache-tray.exe 或执行 `tidecache mount` 后将自动连接。"
+                        "The background service is stopped or has not been started yet. You can start it directly or edit the configuration first.",
+                        "后台服务已停止或尚未启动。你可以直接启动后台服务，或先修改配置后再启动。"
                     ))
                     .size(13)
                     .color(TEXT_SECONDARY),
+                    Space::with_height(6),
+                    row![
+                        button(text(lang.tr("Start TideCache Service", "启动 TideCache 服务")).size(13))
+                            .style(button::primary)
+                            .padding([8, 16])
+                            .on_press(Message::StartService),
+                        button(text(lang.tr("Edit Config", "修改配置")).size(13))
+                            .style(button::secondary)
+                            .padding([8, 14])
+                            .on_press(Message::OpenSetupFromDisconnected),
+                    ]
+                    .spacing(10),
+                    Space::with_height(4),
+                    text(format!("{}: {}", lang.tr("Detail", "详情"), err))
+                        .size(11)
+                        .color(TEXT_MUTED),
                 ]
                 .spacing(8),
             )
@@ -1303,23 +1960,31 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
             row![
                 health_badge,
                 Space::with_width(12),
-                text(format!("PID {} · Uptime {}s", s.pid, s.uptime_secs))
-                    .size(12)
-                    .color(TEXT_SECONDARY),
+                text(format!(
+                    "PID {} · {} {}s",
+                    s.pid,
+                    lang.tr("Uptime", "运行时间"),
+                    s.uptime_secs
+                ))
+                .size(12)
+                .color(TEXT_SECONDARY),
                 Space::with_width(Length::Fill),
                 text(format!(
-                    "Ghost hits: {} · Churn: {}",
-                    s.ghost_hits, s.rehydration_churn
+                    "{}: {} · {}: {}",
+                    lang.tr("Ghost hits", "幽灵命中"),
+                    s.ghost_hits,
+                    lang.tr("Churn", "回流抖动"),
+                    s.rehydration_churn
                 ))
                 .size(12)
                 .color(TEXT_SECONDARY),
             ]
             .align_y(iced::Alignment::Center),
             Space::with_height(4),
-            text(format!("Sync Root:  {}", s.sync_root))
+            text(format!("{}:  {}", lang.tr("Sync Root", "挂载目录"), s.sync_root))
                 .size(12)
                 .color(TEXT_SECONDARY),
-            text(format!("Cold Store: {}", s.cold_store))
+            text(format!("{}: {}", lang.tr("Cold Store", "冷盘目录"), s.cold_store))
                 .size(12)
                 .color(TEXT_SECONDARY),
             text(format!(
@@ -1342,68 +2007,144 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
     column![top_cards, bars, meta].spacing(12).into()
 }
 
-struct SeriesChart {
-    values: Vec<f32>,
-    stroke: Color,
+fn bar_fill_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            color,
+            width: 0.0,
+            radius: 2.0.into(),
+        },
+        ..Default::default()
+    }
 }
 
-impl<Message> canvas::Program<Message> for SeriesChart {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let bg = CanvasPath::rectangle(Point::ORIGIN, bounds.size());
-        frame.fill(&bg, Color::WHITE);
-        frame.stroke(
-            &bg,
-            Stroke::default().with_width(1.0).with_color(BORDER_CARD),
-        );
-
-        let w = bounds.width;
-        let h = bounds.height;
-        for frac in [0.25f32, 0.5, 0.75] {
-            let y = h * frac;
-            let grid = CanvasPath::line(Point::new(0.0, y), Point::new(w, y));
-            frame.stroke(
-                &grid,
-                Stroke::default().with_width(1.0).with_color(GRID_LINE),
-            );
-        }
-
-        if self.values.len() >= 2 {
-            let max_v = self
-                .values
-                .iter()
-                .copied()
-                .fold(0.001f32, f32::max);
-            let n = (self.values.len() - 1) as f32;
-            let pad = 8.0f32;
-            let usable_h = (h - 2.0 * pad).max(1.0);
-            let path = CanvasPath::new(|b| {
-                for (i, &v) in self.values.iter().enumerate() {
-                    let x = pad + (i as f32 / n) * (w - 2.0 * pad).max(1.0);
-                    let y = h - pad - (v / max_v) * usable_h;
-                    if i == 0 {
-                        b.move_to(Point::new(x, y));
-                    } else {
-                        b.line_to(Point::new(x, y));
-                    }
-                }
-            });
-            frame.stroke(
-                &path,
-                Stroke::default().with_width(2.0).with_color(self.stroke),
-            );
-        }
-        vec![frame.into_geometry()]
+fn chart_plot_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.976, 0.984, 0.992))), // #F9FBFE
+        border: Border {
+            color: GRID_LINE,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..Default::default()
     }
+}
+
+fn trend_card<'a>(
+    title: String,
+    values: &[f32],
+    color: Color,
+    unit: &'static str,
+    lang: Lang,
+) -> Element<'a, Message> {
+    let clean: Vec<f32> = values
+        .iter()
+        .map(|&v| if v.is_finite() && v > 0.0 { v } else { 0.0 })
+        .collect();
+    let max_v = clean.iter().copied().fold(0.0f32, f32::max);
+    let last_v = clean.last().copied().unwrap_or(0.0);
+
+    let stats_text = if clean.is_empty() {
+        lang.tr("Waiting for samples...", "等待采样数据...").to_string()
+    } else if unit == "x" {
+        format!(
+            "{} {:.2}x · {} {:.2}x",
+            lang.tr("Now", "当前"),
+            last_v,
+            lang.tr("Peak", "峰值"),
+            max_v
+        )
+    } else {
+        format!(
+            "{} {:.1} {} · {} {:.1} {}",
+            lang.tr("Now", "当前"),
+            last_v,
+            unit,
+            lang.tr("Peak", "峰值"),
+            max_v,
+            unit
+        )
+    };
+
+    let header = row![
+        text(title).size(13).color(TEXT_PRIMARY),
+        Space::with_width(Length::Fill),
+        text(stats_text).size(12).color(TEXT_SECONDARY),
+    ]
+    .align_y(iced::Alignment::Center);
+
+    let plot: Element<'a, Message> = if clean.is_empty() {
+        container(
+            text(lang.tr(
+                "No time-series samples yet (10s interval).",
+                "暂无趋势采样数据（每 10 秒记录一次）。",
+            ))
+            .size(12)
+            .color(TEXT_MUTED),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(104.0))
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(chart_plot_style)
+        .into()
+    } else {
+        let gap = if clean.len() <= 60 { 3.0 } else { 1.0 };
+        let mut bars = row![].spacing(gap).height(Length::Fill).width(Length::Fill);
+        for v in clean {
+            let bar_col: Element<'a, Message> = if max_v <= 0.0 || v <= 0.0 {
+                column![
+                    Space::with_height(Length::Fill),
+                    container(Space::with_height(2.0))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(2.0))
+                        .style(bar_fill_style(GRID_LINE)),
+                ]
+                .width(Length::FillPortion(1))
+                .height(Length::Fill)
+                .into()
+            } else {
+                let pct = ((v / max_v) * 1000.0).round() as u16;
+                let bar_portion = pct.max(25).min(1000);
+                let top_portion = 1000u16.saturating_sub(bar_portion);
+                if top_portion == 0 {
+                    column![container(Space::with_height(Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(bar_fill_style(color)),]
+                    .width(Length::FillPortion(1))
+                    .height(Length::Fill)
+                    .into()
+                } else {
+                    column![
+                        Space::with_height(Length::FillPortion(top_portion)),
+                        container(Space::with_height(Length::Fill))
+                            .width(Length::Fill)
+                            .height(Length::FillPortion(bar_portion))
+                            .style(bar_fill_style(color)),
+                    ]
+                    .width(Length::FillPortion(1))
+                    .height(Length::Fill)
+                    .into()
+                }
+            };
+            bars = bars.push(bar_col);
+        }
+
+        container(bars)
+            .padding([8, 10])
+            .width(Length::Fill)
+            .height(Length::Fixed(104.0))
+            .style(chart_plot_style)
+            .into()
+    };
+
+    container(column![header, plot].spacing(8))
+        .padding([12, 14])
+        .width(Length::Fill)
+        .style(card_style)
+        .into()
 }
 
 fn view_trends(series: &[TimeSeriesPoint], lang: Lang) -> Element<'_, Message> {
@@ -1417,48 +2158,38 @@ fn view_trends(series: &[TimeSeriesPoint], lang: Lang) -> Element<'_, Message> {
         .collect();
     let waf: Vec<f32> = series.iter().map(|p| p.interval_waf as f32).collect();
 
-    column![
-        text(format!(
-            "{} — {} {}",
-            lang.tr(
-                "Hydrated Bytes / 10s Interval (KiB)",
-                "10秒水化流量 (KiB)"
+    let content = column![
+        trend_card(
+            format!(
+                "{} — {} {}",
+                lang.tr("Hydrated Bytes / 10s Interval (KiB)", "10秒水化流量 (KiB)"),
+                series.len(),
+                lang.tr("samples", "个采样点")
             ),
-            series.len(),
-            lang.tr("samples", "个采样点")
-        ))
-        .size(13)
-        .color(TEXT_PRIMARY),
-        canvas::Canvas::new(SeriesChart {
-            values: hyd,
-            stroke: ACCENT_BLUE
-        })
-        .width(Length::Fill)
-        .height(Length::Fixed(118.0)),
-        text(lang.tr(
-            "Estimated Cache Footprint (MiB)",
-            "估算缓存占用 (MiB)"
-        ))
-        .size(13)
-        .color(TEXT_PRIMARY),
-        canvas::Canvas::new(SeriesChart {
-            values: cache,
-            stroke: ACCENT_GREEN
-        })
-        .width(Length::Fill)
-        .height(Length::Fixed(118.0)),
-        text(lang.tr("Interval WAF", "区间写放大 WAF"))
-            .size(13)
-            .color(TEXT_PRIMARY),
-        canvas::Canvas::new(SeriesChart {
-            values: waf,
-            stroke: ACCENT_AMBER
-        })
-        .width(Length::Fill)
-        .height(Length::Fixed(118.0)),
+            &hyd,
+            ACCENT_BLUE,
+            "KiB",
+            lang,
+        ),
+        trend_card(
+            lang.tr("Estimated Cache Footprint (MiB)", "估算缓存占用 (MiB)")
+                .to_string(),
+            &cache,
+            ACCENT_GREEN,
+            "MiB",
+            lang,
+        ),
+        trend_card(
+            lang.tr("Interval WAF", "区间写放大 WAF").to_string(),
+            &waf,
+            ACCENT_AMBER,
+            "x",
+            lang,
+        ),
     ]
-    .spacing(8)
-    .into()
+    .spacing(12);
+
+    scrollable(content).height(Length::Fill).into()
 }
 
 fn field_row<'a>(
@@ -1573,34 +2304,53 @@ fn view_config<'a>(
         .width(Length::Fill)
         .style(card_style);
 
-    let mut cfg_col = column![
-        row![
-            column![
-                text(lang.tr(
-                    "Engine Config (Restart to Apply)",
-                    "引擎参数配置（重启后生效）"
-                ))
-                .size(15)
-                .color(TEXT_PRIMARY),
-                text(format!(
-                    "{}: {}",
-                    lang.tr("File", "文件"),
-                    cfg_ed.loaded_from
-                ))
-                .size(11)
-                .color(TEXT_MUTED),
-            ]
-            .spacing(2),
-            Space::with_width(Length::Fill),
-            button(text(lang.tr("Reload", "重新加载")).size(12))
-                .style(button::secondary)
-                .on_press(Message::ReloadConfigFromDisk),
+    let mut cfg_header = row![
+        column![
+            text(lang.tr(
+                "Engine Config (Restart to Apply)",
+                "引擎参数配置（重启后生效）"
+            ))
+            .size(15)
+            .color(TEXT_PRIMARY),
+            text(format!(
+                "{}: {}",
+                lang.tr("File", "文件"),
+                cfg_ed.loaded_from
+            ))
+            .size(11)
+            .color(TEXT_MUTED),
+        ]
+        .spacing(2),
+        Space::with_width(Length::Fill),
+        button(text(lang.tr("Reload", "重新加载")).size(12))
+            .style(button::secondary)
+            .on_press(Message::ReloadConfigFromDisk),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+
+    if s.can_restart {
+        cfg_header = cfg_header
+            .push(
+                button(text(lang.tr("Save Only", "仅保存")).size(12))
+                    .style(button::secondary)
+                    .on_press(Message::SaveConfig),
+            )
+            .push(
+                button(text(lang.tr("Save & Restart", "保存并重启")).size(12))
+                    .style(button::primary)
+                    .on_press(Message::SaveAndRestartConfig),
+            );
+    } else {
+        cfg_header = cfg_header.push(
             button(text(lang.tr("Save Config", "保存配置")).size(12))
                 .style(button::primary)
                 .on_press(Message::SaveConfig),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
+        );
+    }
+
+    let mut cfg_col = column![
+        cfg_header,
         row![
             field_row(
                 lang.tr("Max Cache Quota (MiB, 0=unlimited)", "缓存上限 (MiB，0=不限)"),
@@ -1733,6 +2483,325 @@ fn view_logs<'a>(
     .into()
 }
 
+fn rounded_rect_sdf(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hw - r);
+    let qy = (py - cy).abs() - (hh - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t.clamp(0.0, 1.0)
+}
+
+/// Generate a crisp 64x64 anti-aliased RGBA TideCache window/taskbar icon (matching tray badge).
+fn create_window_icon() -> Option<iced::window::Icon> {
+    const SIZE: u32 = 64;
+    const SS: u32 = 2;
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    let inv_ss = 1.0 / (SS as f32);
+    let inv_samples = 1.0 / ((SS * SS) as f32);
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let mut ar = 0.0f32;
+            let mut ag = 0.0f32;
+            let mut ab = 0.0f32;
+            let mut aa = 0.0f32;
+
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let fx = x as f32 + (sx as f32 + 0.5) * inv_ss;
+                    let fy = y as f32 + (sy as f32 + 0.5) * inv_ss;
+
+                    let badge_d = rounded_rect_sdf(fx, fy, 32.0, 32.0, 28.0, 28.0, 13.5);
+                    if badge_d <= 0.0 {
+                        let t = ((fy - 4.0) / 56.0).clamp(0.0, 1.0);
+                        let mut pr = lerp_f32(37.0, 20.0, t);
+                        let mut pg = lerp_f32(52.0, 29.0, t);
+                        let mut pb = lerp_f32(71.0, 41.0, t);
+
+                        if badge_d > -2.0 && fy < 32.0 {
+                            pr = lerp_f32(pr, 255.0, 0.14);
+                            pg = lerp_f32(pg, 255.0, 0.14);
+                            pb = lerp_f32(pb, 255.0, 0.14);
+                        }
+
+                        // Top tier bar (SSD hot cache — #60A5FA)
+                        if rounded_rect_sdf(fx, fy, 32.0, 24.5, 15.5, 4.6, 4.5) <= 0.0 {
+                            pr = 96.0;
+                            pg = 165.0;
+                            pb = 250.0;
+                        }
+                        // Bottom tier bar (HDD cold store — #E2E8F0)
+                        if rounded_rect_sdf(fx, fy, 32.0, 39.5, 15.5, 4.6, 4.5) <= 0.0 {
+                            pr = 226.0;
+                            pg = 232.0;
+                            pb = 240.0;
+                        }
+
+                        ar += pr;
+                        ag += pg;
+                        ab += pb;
+                        aa += 1.0;
+                    }
+                }
+            }
+
+            let fa = (aa * inv_samples).clamp(0.0, 1.0);
+            if aa > 0.0001 {
+                rgba.push((ar / aa).clamp(0.0, 255.0) as u8);
+                rgba.push((ag / aa).clamp(0.0, 255.0) as u8);
+                rgba.push((ab / aa).clamp(0.0, 255.0) as u8);
+                rgba.push((fa * 255.0).round() as u8);
+            } else {
+                rgba.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+
+    iced::window::icon::from_rgba(rgba, SIZE, SIZE).ok()
+}
+
+struct BrandMark;
+
+impl canvas::Program<Message> for BrandMark {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let w = bounds.width;
+        let h = bounds.height;
+        let badge = CanvasPath::rounded_rectangle(Point::ORIGIN, Size::new(w, h), 10.0.into());
+        frame.fill(&badge, Color::from_rgb(0.114, 0.165, 0.227)); // #1D2A3A
+
+        let bar_w = w * 0.54;
+        let bar_h = h * 0.16;
+        let x = (w - bar_w) / 2.0;
+        let top_bar =
+            CanvasPath::rounded_rectangle(Point::new(x, h * 0.29), Size::new(bar_w, bar_h), 3.0.into());
+        frame.fill(&top_bar, Color::from_rgb(0.376, 0.647, 0.980)); // #60A5FA
+
+        let bot_bar =
+            CanvasPath::rounded_rectangle(Point::new(x, h * 0.55), Size::new(bar_w, bar_h), 3.0.into());
+        frame.fill(&bot_bar, Color::from_rgb(0.886, 0.910, 0.941)); // #E2E8F0
+
+        vec![frame.into_geometry()]
+    }
+}
+
+fn setup_input_style(_theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let border_color = match status {
+        text_input::Status::Focused => ACCENT_BLUE,
+        text_input::Status::Hovered => Color::from_rgb(0.65, 0.72, 0.80),
+        _ => BORDER_CARD,
+    };
+    text_input::Style {
+        background: Background::Color(Color::from_rgb(0.984, 0.988, 0.996)),
+        border: Border {
+            color: border_color,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        icon: TEXT_MUTED,
+        placeholder: TEXT_MUTED,
+        value: TEXT_PRIMARY,
+        selection: Color::from_rgba(0.098, 0.443, 0.761, 0.25),
+    }
+}
+
+fn format_mib_hint(s: &str, lang: Lang) -> String {
+    match s.trim().parse::<u64>() {
+        Ok(0) => lang.tr("Unlimited", "不限制").to_string(),
+        Ok(mb) if mb >= 1024 => format!("≈ {:.1} GiB", mb as f64 / 1024.0),
+        Ok(mb) => format!("{} MiB", mb),
+        Err(_) => String::new(),
+    }
+}
+
+fn view_setup<'a>(
+    cfg_ed: &'a ConfigEditor,
+    config_path: &'a Path,
+    toast: &'a Option<(String, bool)>,
+    lang: Lang,
+) -> Element<'a, Message> {
+    let cs_trim = cfg_ed.cold_store.trim();
+    let cs_ok = !cs_trim.is_empty() && Path::new(cs_trim).is_dir();
+    let cs_badge = if cs_trim.is_empty() {
+        container(text(lang.tr("Required", "必填")).size(11).color(ACCENT_AMBER))
+            .padding([2, 8])
+            .style(badge_style(Color::from_rgb(1.0, 0.96, 0.88), ACCENT_AMBER))
+    } else if cs_ok {
+        container(text(lang.tr("Found", "目录存在")).size(11).color(ACCENT_GREEN))
+            .padding([2, 8])
+            .style(badge_style(Color::from_rgb(0.90, 0.97, 0.93), ACCENT_GREEN))
+    } else {
+        container(text(lang.tr("Not found", "目录不存在")).size(11).color(ACCENT_RED))
+            .padding([2, 8])
+            .style(badge_style(Color::from_rgb(0.99, 0.91, 0.91), ACCENT_RED))
+    };
+
+    let brand_icon: Element<'a, Message> = canvas::Canvas::new(BrandMark)
+        .width(Length::Fixed(36.0))
+        .height(Length::Fixed(36.0))
+        .into();
+
+    let header = row![
+        brand_icon,
+        Space::with_width(10),
+        column![
+            text("TideCache").size(19).color(TEXT_PRIMARY),
+            text(lang.tr(
+                "SSD / HDD Tiering Cache · Initial Setup",
+                "SSD / HDD 智能分层缓存 · 初始化配置"
+            ))
+            .size(12)
+            .color(TEXT_SECONDARY),
+        ]
+        .spacing(1),
+        Space::with_width(Length::Fill),
+        button(text(lang.toggle_label()).size(11))
+            .style(button::secondary)
+            .padding([5, 10])
+            .on_press(Message::ToggleLang),
+    ]
+    .align_y(iced::Alignment::Center);
+
+    let cache_hint = format_mib_hint(&cfg_ed.max_cache_mb, lang);
+    let tbw_hint = format_mib_hint(&cfg_ed.daily_budget_mb, lang);
+
+    let mut form = column![
+        row![
+            text(lang.tr("Cold store directory (HDD)", "冷盘源目录（HDD 完整数据）"))
+                .size(13)
+                .color(TEXT_PRIMARY),
+            Space::with_width(8),
+            cs_badge,
+        ]
+        .align_y(iced::Alignment::Center),
+        text_input(r"e.g. D:\Data or F:\Games", &cfg_ed.cold_store)
+            .on_input(Message::CfgColdStoreChanged)
+            .style(setup_input_style)
+            .padding([9, 11])
+            .size(13),
+        Space::with_height(4),
+        text(lang.tr(
+            "Sync root mount directory (SSD — created & registered automatically)",
+            "缓存挂载目录（SSD — 启动时自动创建并注册 Sync Root）"
+        ))
+        .size(13)
+        .color(TEXT_PRIMARY),
+        text_input(r"e.g. E:\TideCacheRoot", &cfg_ed.sync_root)
+            .on_input(Message::CfgSyncRootChanged)
+            .style(setup_input_style)
+            .padding([9, 11])
+            .size(13),
+        Space::with_height(4),
+        row![
+            column![
+                row![
+                    text(lang.tr("Max cache (MiB)", "最大缓存上限 (MiB)"))
+                        .size(12)
+                        .color(TEXT_SECONDARY),
+                    Space::with_width(Length::Fill),
+                    text(cache_hint).size(11).color(TEXT_MUTED),
+                ],
+                text_input("51200", &cfg_ed.max_cache_mb)
+                    .on_input(Message::CfgMaxCacheChanged)
+                    .style(setup_input_style)
+                    .padding([8, 11])
+                    .size(13),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+            column![
+                row![
+                    text(lang.tr("Daily TBW budget (MiB)", "每日 TBW 预算 (MiB)"))
+                        .size(12)
+                        .color(TEXT_SECONDARY),
+                    Space::with_width(Length::Fill),
+                    text(tbw_hint).size(11).color(TEXT_MUTED),
+                ],
+                text_input("20480", &cfg_ed.daily_budget_mb)
+                    .on_input(Message::CfgTbwBudgetChanged)
+                    .style(setup_input_style)
+                    .padding([8, 11])
+                    .size(13),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ]
+        .spacing(14),
+        Space::with_height(2),
+        text(format!(
+            "{}: {}",
+            lang.tr("Config", "配置文件"),
+            config_path.display()
+        ))
+        .size(11)
+        .color(TEXT_MUTED),
+    ]
+    .spacing(7);
+
+    if let Some(ref err) = cfg_ed.error {
+        form = form.push(
+            container(text(err).size(12).color(ACCENT_RED))
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(badge_style(Color::from_rgb(0.99, 0.92, 0.92), ACCENT_RED)),
+        );
+    } else if let Some((ref msg, is_err)) = toast {
+        let (fg, bg) = if *is_err {
+            (ACCENT_RED, Color::from_rgb(0.99, 0.92, 0.92))
+        } else {
+            (ACCENT_GREEN, Color::from_rgb(0.90, 0.97, 0.93))
+        };
+        form = form.push(
+            container(text(msg).size(12).color(fg))
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(badge_style(bg, fg)),
+        );
+    }
+
+    let actions = row![
+        button(text(lang.tr("Save & Start", "保存并启动")).size(13))
+            .style(button::primary)
+            .padding([9, 18])
+            .on_press(Message::SetupSaveAndStart),
+        button(text(lang.tr("Save Only", "仅保存配置")).size(13))
+            .style(button::secondary)
+            .padding([9, 14])
+            .on_press(Message::SaveConfig),
+        Space::with_width(Length::Fill),
+        button(text(lang.tr("Cancel", "取消")).size(13))
+            .style(button::secondary)
+            .padding([9, 14])
+            .on_press(Message::SetupCancel),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+
+    let card = container(column![header, Space::with_height(10), form, Space::with_height(10), actions].spacing(6))
+        .padding([20, 22])
+        .width(Length::Fill)
+        .style(card_style);
+
+    container(card)
+        .padding(16)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_y(Length::Fill)
+        .style(app_bg_style)
+        .into()
+}
+
 fn lvl_btn<'a>(label: &'static str, active: &'a str) -> Element<'a, Message> {
     let btn = button(text(label).size(12)).padding([5, 10]);
     if active == label {
@@ -1747,11 +2816,23 @@ fn lvl_btn<'a>(label: &'static str, active: &'a str) -> Element<'a, Message> {
 }
 
 pub fn main() -> iced::Result {
+    let (setup_mode, _) = parse_setup_args();
+    let (win_size, resizable) = if setup_mode {
+        (Size::new(560.0, 460.0), false)
+    } else {
+        (Size::new(1060.0, 680.0), true)
+    };
     iced::application(TideUi::title, TideUi::update, TideUi::view)
         .subscription(TideUi::subscription)
         .theme(TideUi::theme)
         .default_font(iced::Font::with_name("Microsoft YaHei UI"))
-        .window_size(Size::new(1060.0, 680.0))
+        .window(iced::window::Settings {
+            size: win_size,
+            resizable,
+            position: iced::window::Position::Centered,
+            icon: create_window_icon(),
+            ..Default::default()
+        })
         .run_with(TideUi::new)
 }
 

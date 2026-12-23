@@ -204,3 +204,24 @@ impl Lang {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lang_prefs_json_matches_tray() {
+        let zh_json = serde_json::to_string(&UiPrefs { lang: Lang::Zh }).unwrap();
+        assert_eq!(zh_json, r#"{"lang":"zh"}"#);
+        let en_json = serde_json::to_string(&UiPrefs { lang: Lang::En }).unwrap();
+        assert_eq!(en_json, r#"{"lang":"en"}"#);
+
+        let parsed: UiPrefs = serde_json::from_str(r#"{"lang":"en"}"#).unwrap();
+        assert_eq!(parsed.lang, Lang::En);
+        assert_eq!(Lang::Zh.toggle(), Lang::En);
+        assert_eq!(Lang::En.toggle_label(), "中文");
+        assert_eq!(Lang::Zh.toggle_label(), "EN");
+        assert_eq!(Lang::Zh.health_label("healthy"), "健康");
+        assert_eq!(Lang::En.tbw_level_label("soft"), "SOFT (70%)");
+    }
+}
