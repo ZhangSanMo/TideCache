@@ -79,6 +79,10 @@ Verified all 4 stress gates in interactive Session 1 (`0` warnings, `0` errors, 
 3. **Real OS `CTRL_BREAK_EVENT` drain (`phase7_test.rs` Gate 3)**: Sent Win32 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` 250ms after writing 3 dirty files (with 5s debounce); all 3 drained, flushed to HDD (`wb=3`), restored `InSync`, and exited with code `0`.
 4. **Live reconcile under active caching (`phase7_test.rs` Gate 4)**: Verified external HDD updates serve fresh bytes immediately (zero stale cached handles), new files hydrate cleanly, and dirty SSD conflicts are never overwritten.
 
-## Phase 8: Logging, Background Daemon, System Tray & Stats UI (Planned)
+## Phase 8: Logging, Config, Tray Daemon, IPC & Iced UI (8A–8D Implemented, Pending Interactive E2E)
 
-Design & handoff spec: [`docs/phase8-logging-ui-plan.md`](phase8-logging-ui-plan.md) (structured wear-safe logging with in-memory ring buffer, local status/control IPC, standard-user interactive-session background/tray wrapper, and stats dashboard).
+Design & handoff spec: [`docs/phase8-logging-ui-plan.md`](phase8-logging-ui-plan.md). All three release binaries build cleanly with **0 warnings** on `stable-x86_64-pc-windows-gnu` (`cargo test`: **20/20 PASS**):
+
+- `target\release\tidecache.exe` (`4.56 MB`): CLI + `init-config` / `status` / `stop` / `trigger` / `autostart`.
+- `target\release\tidecache-tray.exe` (`3.58 MB`): in-process mount engine + `127.0.0.1` HTTP/JSON IPC + Win32 `Shell_NotifyIconW` tray (`WM_QUERYENDSESSION`/`WM_ENDSESSION` + `ShutdownBlockReasonCreate` + `TaskbarCreated`).
+- `target\release\tidecache-ui.exe` (`11.41 MB`): isolated `ui/` crate (`iced 0.13.1` + `tiny-skia` + `canvas` + `tokio`, `softbuffer` pinned to `0.4.6` to avoid `windows-sys 0.61.2` / `dlltool.exe`). Launches on demand from tray (~`16.5 MB` working set on startup).

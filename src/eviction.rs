@@ -490,7 +490,7 @@ pub fn run_eviction_cycle(
     dirty: &DirtyTracker,
     rules: &RuleEngine,
     tbw_level: TbwLevel,
-    verbose: bool,
+    _verbose: bool,
 ) -> Result<EvictionStats> {
     let mut stats = EvictionStats::default();
     if !sync_root.exists() {
@@ -536,12 +536,12 @@ pub fn run_eviction_cycle(
                 stats.evicted_files += 1;
                 stats.bytes_reclaimed += freed;
                 tracker.record_evicted(&entry.rel_orig, false);
-                if verbose {
-                    eprintln!(
-                        "[TideCache][EVICT][NEVER_CACHE_IDLE] dehydrated {} (freed={} B)",
-                        entry.rel_orig, freed
-                    );
-                }
+                crate::tc_debug!(
+                    "EVICT",
+                    "NEVER_CACHE_IDLE dehydrated {} (freed={} B)",
+                    entry.rel_orig,
+                    freed
+                );
             }
         }
     }
@@ -710,27 +710,31 @@ pub fn run_eviction_cycle(
                 if let Some(ridx) = cand.region_idx {
                     stats.region_evicted += 1;
                     tracker.record_region_evicted(&cand.rel, ridx, !cand.is_never_cache);
-                    if verbose {
-                        eprintln!(
-                            "[TideCache][EVICT][REGION] dehydrated {} region={} (off={}, bucket={}, freq={}, freed={} B)",
-                            cand.rel, ridx, cand.offset, cand.priority_bucket, cand.freq, freed
-                        );
-                    }
+                    crate::tc_debug!(
+                        "EVICT",
+                        "REGION dehydrated {} region={} (off={}, bucket={}, freq={}, freed={} B)",
+                        cand.rel,
+                        ridx,
+                        cand.offset,
+                        cand.priority_bucket,
+                        cand.freq,
+                        freed
+                    );
                 } else {
                     stats.evicted_files += 1;
                     tracker.record_evicted(&cand.rel, !cand.is_never_cache);
-                    if verbose {
-                        eprintln!(
-                            "[TideCache][EVICT] dehydrated {} (bucket={}, freq={}, freed={} B)",
-                            cand.rel, cand.priority_bucket, cand.freq, freed
-                        );
-                    }
+                    crate::tc_debug!(
+                        "EVICT",
+                        "dehydrated {} (bucket={}, freq={}, freed={} B)",
+                        cand.rel,
+                        cand.priority_bucket,
+                        cand.freq,
+                        freed
+                    );
                 }
             }
             Err(err) => {
-                if verbose {
-                    eprintln!("[TideCache][EVICT][SKIP] {}: {err:#}", cand.rel);
-                }
+                crate::tc_debug!("EVICT", "skip {}: {err:#}", cand.rel);
             }
         }
     }

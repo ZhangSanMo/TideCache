@@ -104,8 +104,9 @@ impl TbwBudget {
         if self.daily_limit_bytes > 0 {
             if new_total >= self.daily_limit_bytes {
                 if !self.exceeded_logged.swap(true, Ordering::SeqCst) {
-                    eprintln!(
-                        "[TideCache][TBW][HARD] Daily SSD write budget reached ({:.2} MiB / {:.2} MiB): disabling read-ahead, dropping to 4 KiB align, freezing routine eviction",
+                    crate::tc_warn!(
+                        "TBW",
+                        "HARD limit reached ({:.2} MiB / {:.2} MiB): disabling read-ahead, dropping to 4 KiB align, freezing routine eviction",
                         new_total as f64 / (1024.0 * 1024.0),
                         self.daily_limit_bytes as f64 / (1024.0 * 1024.0),
                     );
@@ -113,8 +114,9 @@ impl TbwBudget {
                 }
             } else if self.soft_limit_bytes > 0 && new_total >= self.soft_limit_bytes {
                 if !self.soft_logged.swap(true, Ordering::SeqCst) {
-                    eprintln!(
-                        "[TideCache][TBW][SOFT] 70% daily SSD budget reached ({:.2} MiB / {:.2} MiB): shrinking read-ahead to 64 KiB and doubling min residency",
+                    crate::tc_warn!(
+                        "TBW",
+                        "SOFT 70% limit reached ({:.2} MiB / {:.2} MiB): shrinking read-ahead to 64 KiB and doubling min residency",
                         new_total as f64 / (1024.0 * 1024.0),
                         self.daily_limit_bytes as f64 / (1024.0 * 1024.0),
                     );

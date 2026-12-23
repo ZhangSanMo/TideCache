@@ -1,0 +1,378 @@
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::Mutex;
+
+use crate::eviction::EvictionStats;
+use crate::logging::unix_now_ms;
+use crate::reconcile::ReconcileStats;
+
+pub const TIMESERIES_CAPACITY: usize = 360; // 10s * 360 = 1 hour (~30 KB RAM)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(u8)]
+pub enum ColdStoreHealth {
+    Healthy = 0,
+    Degraded = 1,
+    Unreachable = 2,
+}
+
+impl ColdStoreHealth {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Healthy,
+            1 => Self::Degraded,
+            2 => Self::Unreachable,
+            _ => Self::Healthy,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unreachable => "unreachable",
+        }
+    }
+}
+
+/// Passive check for Win32 error codes indicating missing/disconnected cold storage.
+pub fn is_cold_store_disconnect_error(os_code: i32) -> bool {
+    matches!(
+        os_code,
+        3      // ERROR_PATH_NOT_FOUND
+        | 15   // ERROR_INVALID_DRIVE
+        | 21   // ERROR_NOT_READY
+        | 53   // ERROR_BAD_NETPATH
+        | 55   // ERROR_DEV_NOT_EXIST
+        | 1167 // ERROR_DEVICE_NOT_CONNECTED
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReconcileSummary {
+    pub ts_ms: u64,
+    pub dirs_added: u64,
+    pub files_added: u64,
+    pub files_updated: u64,
+    pub files_deleted: u64,
+    pub conflicts_preserved: u64,
+    pub errors_skipped: u64,
+}
+
+impl ReconcileSummary {
+    pub fn from_stats(st: &ReconcileStats) -> Self {
+        Self {
+            ts_ms: unix_now_ms(),
+            dirs_added: st.dirs_added as u64,
+            files_added: st.files_added as u64,
+            files_updated: st.files_updated as u64,
+            files_deleted: st.files_deleted as u64,
+            conflicts_preserved: st.conflicts_preserved as u64,
+            errors_skipped: st.errors_skipped as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvictionSummary {
+    pub ts_ms: u64,
+    pub triggered: bool,
+    pub total_physical_before: u64,
+    pub total_physical_after: u64,
+    pub evicted_files: u64,
+    pub region_evicted: u64,
+    pub nc_idle_evicted: u64,
+    pub bytes_reclaimed: u64,
+}
+
+impl EvictionSummary {
+    pub fn from_stats(st: &EvictionStats) -> Self {
+        Self {
+            ts_ms: unix_now_ms(),
+            triggered: st.triggered,
+            total_physical_before: st.total_physical_before,
+            total_physical_after: st.total_physical_after,
+            evicted_files: st.evicted_files as u64,
+            region_evicted: st.region_evicted as u64,
+            nc_idle_evicted: st.nc_idle_evicted as u64,
+            bytes_reclaimed: st.bytes_reclaimed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimeSeriesPoint {
+    pub ts_ms: u64,
+    pub hydrated_delta_bytes: u64,
+    pub interval_waf: f64,
+    pub dirty_pending: usize,
+    pub estimated_cache_bytes: u64,
+    pub error_delta: u64,
+}
+
+struct TimeSeriesState {
+    points: VecDeque<TimeSeriesPoint>,
+    last_req_bytes: u64,
+    last_xfer_bytes: u64,
+    last_errors: u64,
+}
+
+/// Shared zero-disk-I/O runtime state exposed via local HTTP/JSON IPC.
+pub struct RuntimeMetrics {
+    pub started_at_ms: u64,
+    cold_health: AtomicU8,
+    last_cold_error: Mutex<Option<String>>,
+
+    // Baseline + delta cache footprint (never walks SSD inside status/timeseries handlers).
+    last_scanned_physical_bytes: AtomicU64,
+    last_scan_ts_ms: AtomicU64,
+    hydrated_at_last_scan: AtomicU64,
+    reclaimed_since_scan: AtomicU64,
+
+    // Single-flight action flags
+    pub reconcile_running: AtomicBool,
+    pub evict_running: AtomicBool,
+    pub pending_reconcile: AtomicBool,
+    pub pending_evict: AtomicBool,
+    pub pending_reload_rules: AtomicBool,
+    pub pending_shutdown: AtomicBool,
+
+    last_reconcile: Mutex<Option<ReconcileSummary>>,
+    last_evict: Mutex<Option<EvictionSummary>>,
+    ts: Mutex<TimeSeriesState>,
+}
+
+impl RuntimeMetrics {
+    pub fn new() -> Self {
+        Self {
+            started_at_ms: unix_now_ms(),
+            cold_health: AtomicU8::new(ColdStoreHealth::Healthy as u8),
+            last_cold_error: Mutex::new(None),
+            last_scanned_physical_bytes: AtomicU64::new(0),
+            last_scan_ts_ms: AtomicU64::new(0),
+            hydrated_at_last_scan: AtomicU64::new(0),
+            reclaimed_since_scan: AtomicU64::new(0),
+            reconcile_running: AtomicBool::new(false),
+            evict_running: AtomicBool::new(false),
+            pending_reconcile: AtomicBool::new(false),
+            pending_evict: AtomicBool::new(false),
+            pending_reload_rules: AtomicBool::new(false),
+            pending_shutdown: AtomicBool::new(false),
+            last_reconcile: Mutex::new(None),
+            last_evict: Mutex::new(None),
+            ts: Mutex::new(TimeSeriesState {
+                points: VecDeque::with_capacity(TIMESERIES_CAPACITY),
+                last_req_bytes: 0,
+                last_xfer_bytes: 0,
+                last_errors: 0,
+            }),
+        }
+    }
+
+    pub fn cold_health(&self) -> ColdStoreHealth {
+        ColdStoreHealth::from_u8(self.cold_health.load(Ordering::Relaxed))
+    }
+
+    pub fn last_cold_error(&self) -> Option<String> {
+        self.last_cold_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Passively record a cold-store I/O success (restores Healthy state).
+    pub fn record_cold_io_ok(&self) {
+        if self.cold_health.swap(ColdStoreHealth::Healthy as u8, Ordering::Relaxed)
+            != ColdStoreHealth::Healthy as u8
+        {
+            *self
+                .last_cold_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Passively record a cold-store I/O error without ever probing the HDD.
+    pub fn record_cold_io_err(&self, os_code: Option<i32>, msg: String) {
+        let next = match os_code {
+            Some(c) if is_cold_store_disconnect_error(c) => ColdStoreHealth::Unreachable,
+            _ => ColdStoreHealth::Degraded,
+        };
+        self.cold_health.store(next as u8, Ordering::Relaxed);
+        *self
+            .last_cold_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+    }
+
+    /// Record an exact SSD physical footprint baseline after an eviction scan.
+    pub fn record_scan_baseline(&self, physical_bytes: u64, current_session_hydrated: u64) {
+        self.last_scanned_physical_bytes
+            .store(physical_bytes, Ordering::Relaxed);
+        self.hydrated_at_last_scan
+            .store(current_session_hydrated, Ordering::Relaxed);
+        self.reclaimed_since_scan.store(0, Ordering::Relaxed);
+        self.last_scan_ts_ms
+            .store(unix_now_ms(), Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub fn record_reclaimed(&self, bytes: u64) {
+        self.reclaimed_since_scan.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Zero-I/O estimate: `last_scanned + hydrated_since_scan - reclaimed_since_scan`.
+    pub fn estimated_physical_bytes(&self, current_session_hydrated: u64) -> u64 {
+        let base = self.last_scanned_physical_bytes.load(Ordering::Relaxed);
+        let at_scan = self.hydrated_at_last_scan.load(Ordering::Relaxed);
+        let delta_hyd = current_session_hydrated.saturating_sub(at_scan);
+        let reclaimed = self.reclaimed_since_scan.load(Ordering::Relaxed);
+        base.saturating_add(delta_hyd).saturating_sub(reclaimed)
+    }
+
+    pub fn last_scan_ts_ms(&self) -> u64 {
+        self.last_scan_ts_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn set_last_reconcile(&self, summary: ReconcileSummary) {
+        *self
+            .last_reconcile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(summary);
+    }
+
+    pub fn last_reconcile(&self) -> Option<ReconcileSummary> {
+        self.last_reconcile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_last_evict(&self, summary: EvictionSummary) {
+        *self.last_evict.lock().unwrap_or_else(|e| e.into_inner()) = Some(summary);
+    }
+
+    pub fn last_evict(&self) -> Option<EvictionSummary> {
+        self.last_evict
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Non-blocking single-flight trigger for reconcile. Returns `false` if already queued/running.
+    pub fn trigger_reconcile(&self) -> bool {
+        if self.reconcile_running.load(Ordering::SeqCst) {
+            return false;
+        }
+        !self.pending_reconcile.swap(true, Ordering::SeqCst)
+    }
+
+    /// Non-blocking single-flight trigger for eviction. Returns `false` if already queued/running.
+    pub fn trigger_evict(&self) -> bool {
+        if self.evict_running.load(Ordering::SeqCst) {
+            return false;
+        }
+        !self.pending_evict.swap(true, Ordering::SeqCst)
+    }
+
+    pub fn trigger_reload_rules(&self) {
+        self.pending_reload_rules.store(true, Ordering::SeqCst);
+    }
+
+    pub fn trigger_shutdown(&self) {
+        self.pending_shutdown.store(true, Ordering::SeqCst);
+    }
+
+    pub fn sample_timeseries(
+        &self,
+        total_req_bytes: u64,
+        total_xfer_bytes: u64,
+        total_errors: u64,
+        dirty_pending: usize,
+        estimated_cache_bytes: u64,
+    ) {
+        let mut st = self.ts.lock().unwrap_or_else(|e| e.into_inner());
+        let d_req = total_req_bytes.saturating_sub(st.last_req_bytes);
+        let d_xfer = total_xfer_bytes.saturating_sub(st.last_xfer_bytes);
+        let d_err = total_errors.saturating_sub(st.last_errors);
+        st.last_req_bytes = total_req_bytes;
+        st.last_xfer_bytes = total_xfer_bytes;
+        st.last_errors = total_errors;
+
+        let waf = if d_req > 0 {
+            d_xfer as f64 / d_req as f64
+        } else {
+            0.0
+        };
+
+        if st.points.len() >= TIMESERIES_CAPACITY {
+            st.points.pop_front();
+        }
+        st.points.push_back(TimeSeriesPoint {
+            ts_ms: unix_now_ms(),
+            hydrated_delta_bytes: d_xfer,
+            interval_waf: waf,
+            dirty_pending,
+            estimated_cache_bytes,
+            error_delta: d_err,
+        });
+    }
+
+    pub fn timeseries(&self, limit: usize) -> Vec<TimeSeriesPoint> {
+        let st = self.ts.lock().unwrap_or_else(|e| e.into_inner());
+        let take = limit.min(st.points.len());
+        let start = st.points.len().saturating_sub(take);
+        st.points.iter().skip(start).cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_estimated_cache_footprint_zero_io() {
+        let m = RuntimeMetrics::new();
+        m.record_scan_baseline(10_000, 1_000);
+        assert_eq!(m.estimated_physical_bytes(1_000), 10_000);
+        assert_eq!(m.estimated_physical_bytes(3_500), 12_500);
+        m.record_reclaimed(2_000);
+        assert_eq!(m.estimated_physical_bytes(3_500), 10_500);
+    }
+
+    #[test]
+    fn test_passive_cold_store_health_transitions() {
+        let m = RuntimeMetrics::new();
+        assert_eq!(m.cold_health(), ColdStoreHealth::Healthy);
+        m.record_cold_io_err(Some(3), "path not found".into());
+        assert_eq!(m.cold_health(), ColdStoreHealth::Unreachable);
+        m.record_cold_io_err(Some(32), "sharing violation".into());
+        assert_eq!(m.cold_health(), ColdStoreHealth::Degraded);
+        m.record_cold_io_ok();
+        assert_eq!(m.cold_health(), ColdStoreHealth::Healthy);
+        assert!(m.last_cold_error().is_none());
+    }
+
+    #[test]
+    fn test_single_flight_and_timeseries_cap() {
+        let m = RuntimeMetrics::new();
+        assert!(m.trigger_reconcile());
+        assert!(!m.trigger_reconcile());
+        m.pending_reconcile.store(false, Ordering::SeqCst);
+        m.reconcile_running.store(true, Ordering::SeqCst);
+        assert!(!m.trigger_reconcile());
+        m.reconcile_running.store(false, Ordering::SeqCst);
+        assert!(m.trigger_reconcile());
+
+        for i in 0..(TIMESERIES_CAPACITY + 20) {
+            let v = (i as u64) * 100;
+            m.sample_timeseries(v, v * 2, i as u64, 1, 4096);
+        }
+        let pts = m.timeseries(TIMESERIES_CAPACITY + 50);
+        assert_eq!(pts.len(), TIMESERIES_CAPACITY);
+        assert_eq!(pts.last().unwrap().hydrated_delta_bytes, 200);
+        assert!((pts.last().unwrap().interval_waf - 2.0).abs() < 1e-6);
+    }
+}

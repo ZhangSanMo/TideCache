@@ -1,0 +1,562 @@
+use anyhow::Result;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::callback::CallbackContext;
+use crate::config::TideConfig;
+use crate::eviction::{run_eviction_cycle, AccessTracker, EvictionConfig};
+use crate::ipc::{IpcServer, RulesSummary, StatusProvider, StatusSnapshot};
+use crate::logging::{resolve_log_file, unix_now_ms, LogLevel, LoggerConfig};
+use crate::metrics::{ColdStoreHealth, EvictionSummary, ReconcileSummary, RuntimeMetrics};
+use crate::reconcile::reconcile_cold_to_sync;
+use crate::rules::{RuleEngine, SharedRules};
+use crate::sync_root::{InstanceGuard, SyncConnection};
+use crate::tbw::TbwBudget;
+use crate::writeback::{DirtyTracker, WritebackService};
+
+pub struct ReadyHandle {
+    pub sync_root: PathBuf,
+    pub cold_store: PathBuf,
+    pub log_dir: Option<PathBuf>,
+    pub discovery_port: u16,
+    pub discovery_token: String,
+    pub discovery_path: PathBuf,
+    pub metrics: Arc<RuntimeMetrics>,
+    pub status_provider: Arc<dyn StatusProvider>,
+}
+
+pub struct MountRuntimeArgs {
+    pub cfg: TideConfig,
+    pub config_path: Option<PathBuf>,
+    pub enable_file_logging: bool,
+    pub verbose: bool,
+    pub stop_file: Option<PathBuf>,
+    pub reconcile_trigger: Option<PathBuf>,
+    pub evict_trigger: Option<PathBuf>,
+    pub external_shutdown: Arc<AtomicBool>,
+    pub on_ready: Option<Box<dyn FnOnce(ReadyHandle) + Send>>,
+}
+
+struct EngineStatusProvider {
+    sync_root: PathBuf,
+    cold_store: PathBuf,
+    config_file: Option<String>,
+    rules_file: Option<String>,
+    evict_cfg: EvictionConfig,
+    fetch_engine: Arc<crate::fetch_engine::FetchEngine>,
+    dirty_tracker: Arc<DirtyTracker>,
+    access_tracker: Arc<AccessTracker>,
+    tbw: Arc<TbwBudget>,
+    rules: Arc<SharedRules>,
+    metrics: Arc<RuntimeMetrics>,
+}
+
+impl StatusProvider for EngineStatusProvider {
+    fn snapshot(&self) -> StatusSnapshot {
+        let fstats = self.fetch_engine.stats();
+        let req_bytes = fstats.requested_bytes.load(Ordering::Relaxed);
+        let xfer_bytes = fstats.bytes_transferred.load(Ordering::Relaxed);
+        let session_hydrated = self.tbw.session_written();
+        let now_ms = unix_now_ms();
+        let uptime_secs = now_ms.saturating_sub(self.metrics.started_at_ms) / 1000;
+        let rules_sum: RulesSummary = self.rules.summary();
+        StatusSnapshot {
+            pid: std::process::id(),
+            uptime_secs,
+            sync_root: self.sync_root.display().to_string(),
+            cold_store: self.cold_store.display().to_string(),
+            cold_store_health: self.metrics.cold_health().as_str().to_string(),
+            last_cold_error: self.metrics.last_cold_error(),
+            max_cache_bytes: self.evict_cfg.max_cache_bytes,
+            high_watermark_pct: self.evict_cfg.high_watermark_pct,
+            low_watermark_pct: self.evict_cfg.low_watermark_pct,
+            emergency_watermark_pct: self.evict_cfg.emergency_watermark_pct,
+            estimated_cache_bytes: self.metrics.estimated_physical_bytes(session_hydrated),
+            last_scan_ts_ms: self.metrics.last_scan_ts_ms(),
+            fetch_requests: fstats.total_requests.load(Ordering::Relaxed),
+            fetch_aligned: fstats.aligned_requests.load(Ordering::Relaxed),
+            fetch_seq_coalesced: fstats.seq_coalesced.load(Ordering::Relaxed),
+            fetch_req_bytes: req_bytes,
+            fetch_xfer_bytes: xfer_bytes,
+            fetch_waf: fstats.waf(),
+            fetch_dedup: fstats.in_flight_deduped.load(Ordering::Relaxed),
+            fetch_cancel_saved: fstats.in_flight_canceled_bytes.load(Ordering::Relaxed),
+            fetch_errors: fstats.errors.load(Ordering::Relaxed),
+            fetch_cancels: fstats.cancellations.load(Ordering::Relaxed),
+            wb_completed: self
+                .dirty_tracker
+                .writebacks_completed
+                .load(Ordering::Relaxed),
+            wb_errors: self.dirty_tracker.writeback_errors.load(Ordering::Relaxed),
+            ren_propagated: self
+                .dirty_tracker
+                .renames_propagated
+                .load(Ordering::Relaxed),
+            del_propagated: self
+                .dirty_tracker
+                .deletes_propagated
+                .load(Ordering::Relaxed),
+            dirty_pending: self.dirty_tracker.pending_len(),
+            tbw_today_bytes: self.tbw.today_written(),
+            tbw_session_bytes: session_hydrated,
+            tbw_daily_limit_bytes: self.tbw.daily_limit(),
+            tbw_level: self.tbw.level().as_str().to_string(),
+            ghost_hits: self.access_tracker.ghost_hits.load(Ordering::Relaxed),
+            rehydration_churn: self
+                .access_tracker
+                .rehydration_churn
+                .load(Ordering::Relaxed),
+            reconcile_running: self.metrics.reconcile_running.load(Ordering::Relaxed),
+            evict_running: self.metrics.evict_running.load(Ordering::Relaxed),
+            last_reconcile: self.metrics.last_reconcile(),
+            last_evict: self.metrics.last_evict(),
+            rules: rules_sum,
+            rules_file: self.rules_file.clone(),
+            config_file: self.config_file.clone(),
+        }
+    }
+}
+
+pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
+    let cfg = args.cfg;
+    let cold_store = cfg.mount.cold_store.clone().ok_or_else(|| {
+        anyhow::anyhow!("--cold-store is required (or set [mount].cold_store in config.toml)")
+    })?;
+    let sync_root = cfg.mount.sync_root.clone().ok_or_else(|| {
+        anyhow::anyhow!("--sync-root is required (or set [mount].sync_root in config.toml)")
+    })?;
+
+    let _instance_guard = InstanceGuard::acquire(&sync_root)?;
+
+    let parsed_level = if args.verbose {
+        LogLevel::Debug
+    } else {
+        LogLevel::parse(&cfg.logging.level).unwrap_or(LogLevel::Info)
+    };
+    let resolved_log_file = if args.enable_file_logging {
+        resolve_log_file(cfg.logging.file.clone(), cfg.logging.dir.clone())
+    } else {
+        None
+    };
+    let log_dir_for_ui = resolved_log_file
+        .as_ref()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+    let logger = crate::logging::init_global(LoggerConfig {
+        level: parsed_level,
+        log_file: resolved_log_file.clone(),
+        max_file_bytes: cfg.logging.max_file_mb.saturating_mul(1024 * 1024),
+        max_files: cfg.logging.max_files,
+        stderr_level: if args.verbose {
+            LogLevel::Debug
+        } else {
+            LogLevel::Warn
+        },
+        ..Default::default()
+    });
+    crate::tc_info!(
+        "MOUNT",
+        "starting sync_root={} cold_store={} workers={} level={} log_file={}",
+        sync_root.display(),
+        cold_store.display(),
+        cfg.mount.workers,
+        parsed_level.as_str(),
+        resolved_log_file
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "none (memory ring only)".to_string())
+    );
+
+    let dirty_tracker = DirtyTracker::new();
+    let access_tracker = Arc::new(AccessTracker::new(cfg.cache.freq_cooldown_ms));
+    if let Some(ref hf) = cfg.cache.heat_state_file {
+        let loaded = access_tracker.load_from_file(hf);
+        if loaded > 0 {
+            crate::tc_info!("HEAT", "restored {} tracked entries from {}", loaded, hf.display());
+        }
+    }
+    let rules = Arc::new(SharedRules::new(match cfg.mount.rules_file {
+        Some(ref p) => RuleEngine::from_toml_file(p)?,
+        None => RuleEngine::empty(),
+    }));
+    let tbw = Arc::new(TbwBudget::new(
+        cfg.tbw.daily_budget_mb.saturating_mul(1024 * 1024),
+        cfg.tbw.state_file.clone(),
+    ));
+    let evict_cfg = EvictionConfig {
+        max_cache_bytes: cfg.cache.max_cache_mb.saturating_mul(1024 * 1024),
+        high_watermark_pct: cfg.cache.high_watermark,
+        low_watermark_pct: cfg.cache.low_watermark,
+        min_residency_secs: cfg.cache.min_residency_secs,
+        never_cache_idle_secs: cfg.cache.never_cache_idle_secs,
+        emergency_watermark_pct: cfg.cache.emergency_watermark,
+    };
+
+    let ctx = CallbackContext::new(
+        cold_store.clone(),
+        cfg.mount.workers,
+        cfg.mount.random_align_kb,
+        dirty_tracker.clone(),
+        access_tracker.clone(),
+        rules.clone(),
+        tbw.clone(),
+        args.verbose,
+    );
+    let fetch_engine_ref = Arc::clone(&ctx.fetch_engine);
+    let conn = SyncConnection::connect(&sync_root, ctx)?;
+
+    let mut wb_service = if cfg.writeback.enabled {
+        let fe_inv = Arc::clone(&fetch_engine_ref);
+        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || fe_inv.invalidate_handles());
+        Some(WritebackService::start(
+            sync_root.clone(),
+            cold_store.clone(),
+            dirty_tracker.clone(),
+            cfg.writeback.debounce_ms,
+            args.verbose,
+            Some(on_change),
+        )?)
+    } else {
+        None
+    };
+
+    let metrics = Arc::new(RuntimeMetrics::new());
+    let status_provider: Arc<dyn StatusProvider> = Arc::new(EngineStatusProvider {
+        sync_root: sync_root.clone(),
+        cold_store: cold_store.clone(),
+        config_file: args.config_path.as_ref().map(|p| p.display().to_string()),
+        rules_file: cfg.mount.rules_file.as_ref().map(|p| p.display().to_string()),
+        evict_cfg: evict_cfg.clone(),
+        fetch_engine: Arc::clone(&fetch_engine_ref),
+        dirty_tracker: dirty_tracker.clone(),
+        access_tracker: access_tracker.clone(),
+        tbw: tbw.clone(),
+        rules: rules.clone(),
+        metrics: Arc::clone(&metrics),
+    });
+    let ipc_server = IpcServer::start(
+        sync_root.clone(),
+        cold_store.clone(),
+        Arc::clone(&metrics),
+        Some(Arc::clone(&logger)),
+        Arc::clone(&status_provider),
+        true,
+    )?;
+    let disc_path = crate::ipc::discovery_path_for(&sync_root);
+    crate::tc_info!("IPC", "listening on http://127.0.0.1:{}", ipc_server.discovery.port);
+
+    if let Some(cb) = args.on_ready {
+        cb(ReadyHandle {
+            sync_root: sync_root.clone(),
+            cold_store: cold_store.clone(),
+            log_dir: log_dir_for_ui,
+            discovery_port: ipc_server.discovery.port,
+            discovery_token: ipc_server.discovery.token.clone(),
+            discovery_path: disc_path,
+            metrics: Arc::clone(&metrics),
+            status_provider: Arc::clone(&status_provider),
+        });
+    }
+
+    let mut last_reconcile = Instant::now();
+    let mut last_evict = Instant::now();
+    let mut last_full_scan = Instant::now();
+    let mut last_heat_persist = Instant::now();
+    let mut last_ts_sample = Instant::now();
+    let mut last_evict_hydrated_bytes = 0u64;
+
+    loop {
+        if args.external_shutdown.load(Ordering::SeqCst)
+            || metrics.pending_shutdown.load(Ordering::SeqCst)
+        {
+            break;
+        }
+        if let Some(ref sf) = args.stop_file {
+            if sf.exists() {
+                break;
+            }
+        }
+        if last_ts_sample.elapsed() >= Duration::from_secs(10) {
+            last_ts_sample = Instant::now();
+            let fs = fetch_engine_ref.stats();
+            metrics.sample_timeseries(
+                fs.requested_bytes.load(Ordering::Relaxed),
+                fs.bytes_transferred.load(Ordering::Relaxed),
+                fs.errors.load(Ordering::Relaxed),
+                dirty_tracker.pending_len(),
+                metrics.estimated_physical_bytes(tbw.session_written()),
+            );
+        }
+
+        if metrics.pending_reload_rules.swap(false, Ordering::SeqCst) {
+            match cfg.mount.rules_file {
+                Some(ref p) => match RuleEngine::from_toml_file(p) {
+                    Ok(new_engine) => {
+                        let sum = new_engine.summary();
+                        rules.replace(new_engine);
+                        crate::tc_info!(
+                            "RULES",
+                            "hot-reloaded from {}: pin_ext={:?} pin_paths={:?} nc_ext={:?} nc_paths={:?}",
+                            p.display(),
+                            sum.pin_extensions,
+                            sum.pin_paths,
+                            sum.never_cache_extensions,
+                            sum.never_cache_paths
+                        );
+                    }
+                    Err(e) => {
+                        crate::tc_error!(
+                            "RULES",
+                            "hot-reload failed for {} (keeping previous rules): {:#}",
+                            p.display(),
+                            e
+                        );
+                    }
+                },
+                None => {
+                    crate::tc_warn!("RULES", "reload-rules requested but no rules_file configured");
+                }
+            }
+        }
+
+        let ipc_reconcile = metrics.pending_reconcile.swap(false, Ordering::SeqCst);
+        let trigger_fired = args
+            .reconcile_trigger
+            .as_ref()
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        let interval_fired = cfg.reconcile.interval_secs > 0
+            && last_reconcile.elapsed() >= Duration::from_secs(cfg.reconcile.interval_secs);
+
+        if ipc_reconcile || trigger_fired || interval_fired {
+            last_reconcile = Instant::now();
+            metrics.reconcile_running.store(true, Ordering::SeqCst);
+            let inv_fn = || fetch_engine_ref.invalidate_handles();
+            let res = reconcile_cold_to_sync(
+                &cold_store,
+                &sync_root,
+                Some(&dirty_tracker),
+                Some(&inv_fn),
+            );
+            metrics.reconcile_running.store(false, Ordering::SeqCst);
+            match &res {
+                Ok(st) => {
+                    metrics.set_last_reconcile(ReconcileSummary::from_stats(st));
+                    if st.errors_skipped == 0 {
+                        metrics.record_cold_io_ok();
+                    }
+                }
+                Err(e) => {
+                    let os_code = e
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(|ioe| ioe.raw_os_error());
+                    metrics.record_cold_io_err(os_code, format!("{:#}", e));
+                }
+            }
+            if let Some(ref trig) = args.reconcile_trigger {
+                if trigger_fired {
+                    let _ = std::fs::remove_file(trig);
+                    let done_path = trig.with_extension("done");
+                    let msg = match &res {
+                        Ok(st) => format!(
+                            "OK dirs={} added={} updated={} deleted={} conflicts={} errors_skipped={}",
+                            st.dirs_added,
+                            st.files_added,
+                            st.files_updated,
+                            st.files_deleted,
+                            st.conflicts_preserved,
+                            st.errors_skipped,
+                        ),
+                        Err(e) => format!("ERR {:#}", e),
+                    };
+                    let _ = std::fs::write(done_path, msg);
+                }
+            }
+            match res {
+                Ok(st) => {
+                    if st.dirs_added > 0
+                        || st.files_added > 0
+                        || st.files_updated > 0
+                        || st.files_deleted > 0
+                        || st.conflicts_preserved > 0
+                        || st.errors_skipped > 0
+                    {
+                        crate::tc_info!(
+                            "RECONCILE",
+                            "dirs={} added={} updated={} deleted={} conflicts={} errors_skipped={}",
+                            st.dirs_added,
+                            st.files_added,
+                            st.files_updated,
+                            st.files_deleted,
+                            st.conflicts_preserved,
+                            st.errors_skipped
+                        );
+                    }
+                }
+                Err(e) => crate::tc_error!("RECONCILE", "{:#}", e),
+            }
+        }
+
+        let ipc_evict = metrics.pending_evict.swap(false, Ordering::SeqCst);
+        let evict_trig_fired = args
+            .evict_trigger
+            .as_ref()
+            .map(|p| p.exists())
+            .unwrap_or(false);
+        let evict_int_due = (evict_cfg.is_enabled() || evict_cfg.never_cache_idle_secs > 0)
+            && cfg.cache.evict_interval_secs > 0
+            && last_evict.elapsed() >= Duration::from_secs(cfg.cache.evict_interval_secs);
+
+        let cur_session_hydrated = tbw.session_written();
+        let rules_snap = rules.snapshot();
+        let should_run_periodic = evict_int_due
+            && (cur_session_hydrated != last_evict_hydrated_bytes
+                || access_tracker.has_idle_never_cache(&rules_snap, evict_cfg.never_cache_idle_secs)
+                || last_full_scan.elapsed() >= Duration::from_secs(300));
+
+        if ipc_evict || evict_trig_fired || should_run_periodic {
+            last_evict = Instant::now();
+            last_full_scan = Instant::now();
+            last_evict_hydrated_bytes = cur_session_hydrated;
+
+            let tbw_level = tbw.level();
+            metrics.evict_running.store(true, Ordering::SeqCst);
+            let res = run_eviction_cycle(
+                &sync_root,
+                &evict_cfg,
+                &access_tracker,
+                &dirty_tracker,
+                &rules_snap,
+                tbw_level,
+                args.verbose,
+            );
+            metrics.evict_running.store(false, Ordering::SeqCst);
+            if let Ok(ref st) = res {
+                metrics.record_scan_baseline(st.total_physical_after, cur_session_hydrated);
+                metrics.set_last_evict(EvictionSummary::from_stats(st));
+                let persist_due = evict_trig_fired
+                    || (cfg.cache.state_persist_interval_secs > 0
+                        && last_heat_persist.elapsed()
+                            >= Duration::from_secs(cfg.cache.state_persist_interval_secs));
+                if (st.evicted_files > 0 || st.region_evicted > 0)
+                    && persist_due
+                    && cfg.cache.heat_state_file.is_some()
+                {
+                    if let Some(ref hf) = cfg.cache.heat_state_file {
+                        let _ = access_tracker.save_to_file(hf);
+                        last_heat_persist = Instant::now();
+                    }
+                }
+            }
+            if let Some(ref trig) = args.evict_trigger {
+                if evict_trig_fired {
+                    let _ = std::fs::remove_file(trig);
+                    let done_path = trig.with_extension("done");
+                    let fstats = conn.context().fetch_engine.stats();
+                    let seq_coal = fstats.seq_coalesced.load(Ordering::Relaxed);
+                    let waf = fstats.waf();
+                    let ghost_hits = access_tracker.ghost_hits.load(Ordering::Relaxed);
+                    let msg = match &res {
+                        Ok(st) => format!(
+                            "OK triggered={} before={} after={} evicted={} region_evicted={} nc_idle_evicted={} reclaimed={} pinned={} dirty={} residency={} tbw_frozen={} small_skip={} seq_coalesced={} tbw_written={} tbw_exceeded={} tbw_level={} waf={:.2} ghost_hits={}",
+                            st.triggered,
+                            st.total_physical_before,
+                            st.total_physical_after,
+                            st.evicted_files,
+                            st.region_evicted,
+                            st.nc_idle_evicted,
+                            st.bytes_reclaimed,
+                            st.skipped_pinned,
+                            st.skipped_dirty,
+                            st.skipped_residency,
+                            st.skipped_tbw_frozen,
+                            st.skipped_small_resident,
+                            seq_coal,
+                            tbw.today_written(),
+                            tbw.is_budget_exceeded(),
+                            tbw.level().as_str(),
+                            waf,
+                            ghost_hits,
+                        ),
+                        Err(e) => format!("ERR {:#}", e),
+                    };
+                    let _ = std::fs::write(done_path, msg);
+                }
+            }
+            if let Ok(st) = res {
+                if st.evicted_files > 0 || st.region_evicted > 0 || st.nc_idle_evicted > 0 {
+                    crate::tc_info!(
+                        "EVICT",
+                        "triggered={} before={} after={} evicted={} region={} nc_idle={} reclaimed={} B",
+                        st.triggered,
+                        st.total_physical_before,
+                        st.total_physical_after,
+                        st.evicted_files,
+                        st.region_evicted,
+                        st.nc_idle_evicted,
+                        st.bytes_reclaimed
+                    );
+                } else if st.triggered {
+                    crate::tc_debug!("EVICT", "{:?}", st);
+                }
+            }
+        } else if evict_int_due {
+            last_evict = Instant::now();
+        }
+
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Unified graceful drain path
+    ipc_server.stop();
+    conn.context().fetch_engine.shutdown();
+    if let Some(ref mut wb) = wb_service {
+        wb.stop();
+    }
+    tbw.persist();
+    if let Some(ref hf) = cfg.cache.heat_state_file {
+        let _ = access_tracker.save_to_file(hf);
+    }
+    let summary = conn.context().fetch_engine.stats().summary();
+    conn.disconnect()?;
+    let line = format!(
+        "Disconnected Sync Root cleanly: {} | {} | wb={} ren={} del={} | tbw_today={} B (limit={} B, level={}) | ghost_hits={} churn={}",
+        sync_root.display(),
+        summary,
+        dirty_tracker.writebacks_completed.load(Ordering::Relaxed),
+        dirty_tracker.renames_propagated.load(Ordering::Relaxed),
+        dirty_tracker.deletes_propagated.load(Ordering::Relaxed),
+        tbw.today_written(),
+        tbw.daily_limit(),
+        tbw.level().as_str(),
+        access_tracker.ghost_hits.load(Ordering::Relaxed),
+        access_tracker.rehydration_churn.load(Ordering::Relaxed),
+    );
+    crate::tc_info!("MOUNT", "{}", line);
+    crate::logging::shutdown_global();
+    Ok(line)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayHealthColor {
+    Green,
+    Amber,
+    Red,
+}
+
+pub fn tray_color_for_snapshot(s: &StatusSnapshot) -> TrayHealthColor {
+    if s.cold_store_health != ColdStoreHealth::Healthy.as_str()
+        || s.tbw_level == "hard"
+        || s.fetch_errors > 0
+        || s.wb_errors > 0
+    {
+        TrayHealthColor::Red
+    } else if s.tbw_level == "soft" || s.dirty_pending > 0 || s.reconcile_running || s.evict_running
+    {
+        TrayHealthColor::Amber
+    } else {
+        TrayHealthColor::Green
+    }
+}

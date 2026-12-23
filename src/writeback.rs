@@ -120,6 +120,21 @@ impl DirtyTracker {
         guard.contains_key(&key)
     }
 
+    pub fn pending_len(&self) -> usize {
+        let d = self.dirty.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let del = self
+            .pending_deletes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let ren = self
+            .pending_renames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        d + del + ren
+    }
+
     /// Remap any tracked dirty entries under `old_prefix\` to `new_prefix\` when a
     /// directory placeholder is renamed while files inside it have unsaved edits.
     pub fn migrate_prefix(&self, old_rel: &str, new_rel: &str) {
@@ -237,9 +252,10 @@ impl WritebackService {
     ) -> Result<Self> {
         // Recover any leftover NOT_IN_SYNC files from prior crash/power loss (0 hydration)
         let recovered = scan_dirty_placeholders(&sync_root, &tracker);
-        if verbose && recovered > 0 {
-            eprintln!(
-                "[TideCache][WRITEBACK] Startup recovery queued {} leftover NOT_IN_SYNC file(s)",
+        if recovered > 0 {
+            crate::tc_info!(
+                "WRITEBACK",
+                "startup recovery queued {} leftover NOT_IN_SYNC file(s)",
                 recovered
             );
         }
@@ -377,7 +393,7 @@ fn watcher_loop(
     sync_root: PathBuf,
     tracker: Arc<DirtyTracker>,
     stop_flag: Arc<AtomicBool>,
-    verbose: bool,
+    _verbose: bool,
 ) {
     let mut buf = vec![0u8; 64 * 1024];
     let handle = HANDLE(raw_handle as *mut _);
@@ -408,12 +424,11 @@ fn watcher_loop(
             // Buffer overflow (ERROR_NOTIFY_ENUM_DIR) or transient read error:
             // recover by scanning Sync Root for any NOT_IN_SYNC files so zero edits are lost.
             let recovered = scan_dirty_placeholders(&sync_root, &tracker);
-            if verbose {
-                eprintln!(
-                    "[TideCache][WATCHER] Buffer overflow/reset recovery queued {} dirty file(s)",
-                    recovered
-                );
-            }
+            crate::tc_warn!(
+                "WATCHER",
+                "buffer overflow/reset recovery queued {} dirty file(s)",
+                recovered
+            );
             thread::sleep(Duration::from_millis(50));
             continue;
         }
@@ -435,25 +450,19 @@ fn watcher_loop(
                 FILE_ACTION_RENAMED_NEW_NAME => {
                     if let Some(old_name) = pending_old_name.take() {
                         tracker.mark_renamed(&old_name, &rel_name);
-                        if verbose {
-                            eprintln!("[TideCache][RENAME] {} -> {}", old_name, rel_name);
-                        }
+                        crate::tc_debug!("RENAME", "{} -> {}", old_name, rel_name);
                     }
                     let full_path = sync_root.join(&rel_name);
                     if let Ok(meta) = fs::metadata(&full_path) {
                         if meta.is_file() && !is_placeholder_in_sync(&full_path).unwrap_or(false) {
                             tracker.mark_dirty(&rel_name);
-                            if verbose {
-                                eprintln!("[TideCache][DIRTY] marked dirty (rename): {}", rel_name);
-                            }
+                            crate::tc_debug!("DIRTY", "marked dirty (rename): {}", rel_name);
                         }
                     }
                 }
                 FILE_ACTION_REMOVED => {
                     tracker.mark_deleted(&rel_name);
-                    if verbose {
-                        eprintln!("[TideCache][DELETE] queued delete: {}", rel_name);
-                    }
+                    crate::tc_debug!("DELETE", "queued delete: {}", rel_name);
                 }
                 FILE_ACTION_ADDED | FILE_ACTION_MODIFIED => {
                     let full_path = sync_root.join(&rel_name);
@@ -464,9 +473,7 @@ fn watcher_loop(
                             let in_sync = is_placeholder_in_sync(&full_path).unwrap_or(false);
                             if !in_sync {
                                 tracker.mark_dirty(&rel_name);
-                                if verbose {
-                                    eprintln!("[TideCache][DIRTY] marked dirty: {}", rel_name);
-                                }
+                                crate::tc_debug!("DIRTY", "marked dirty: {}", rel_name);
                             }
                         }
                     }
@@ -518,23 +525,25 @@ fn process_pending_ops(
             }
             Ok(FlushOutcome::ModifiedDuringFlush) => {
                 // File changed mid-copy; keep dirty so next pass flushes the latest bytes
-                if verbose {
-                    eprintln!(
-                        "[TideCache][WRITEBACK] {} modified mid-flush; retrying next cycle",
-                        orig_rel
-                    );
-                }
+                crate::tc_debug!(
+                    "WRITEBACK",
+                    "{} modified mid-flush; retrying next cycle",
+                    orig_rel
+                );
                 cold_changed = true;
             }
             Err(err) => {
                 tracker.writeback_errors.fetch_add(1, Ordering::Relaxed);
                 let retries = tracker.record_retry_backoff(&norm_key);
-                if retries <= 1 || retries % 5 == 0 {
-                    eprintln!(
-                        "[TideCache][WRITEBACK][ERROR] {} (attempt {}): {err:#}",
-                        orig_rel, retries
-                    );
-                }
+                let dedup_key = format!("wb_err:{}", orig_rel);
+                crate::tc_log_dedup!(
+                    crate::logging::LogLevel::Error,
+                    "WRITEBACK",
+                    &dedup_key,
+                    "{} (attempt {}): {err:#}",
+                    orig_rel,
+                    retries
+                );
             }
         }
     }
@@ -559,9 +568,7 @@ fn process_pending_ops(
             if res.is_ok() {
                 tracker.deletes_propagated.fetch_add(1, Ordering::Relaxed);
                 cold_changed = true;
-                if verbose {
-                    eprintln!("[TideCache][WRITEBACK] propagated delete -> HDD: {}", orig_rel);
-                }
+                crate::tc_debug!("WRITEBACK", "propagated delete -> HDD: {}", orig_rel);
             }
         }
     }
@@ -605,12 +612,7 @@ fn cascade_dir_identities(
                         updated += 1;
                     }
                     Err(e) => {
-                        if verbose {
-                            eprintln!(
-                                "[TideCache][RENAME][WARN] cascade identity {} failed: {:#}",
-                                rel_str, e
-                            );
-                        }
+                        crate::tc_warn!("RENAME", "cascade identity {} failed: {:#}", rel_str, e);
                     }
                 }
             }
@@ -646,12 +648,13 @@ fn handle_rename(
                 let _ = fs::create_dir_all(parent);
             }
             if let Err(e) = fs::rename(&old_cold, &new_cold) {
-                if verbose {
-                    eprintln!(
-                        "[TideCache][RENAME][WARN] HDD dir rename {} -> {} failed: {}",
-                        old_rel, new_rel, e
-                    );
-                }
+                crate::tc_warn!(
+                    "RENAME",
+                    "HDD dir rename {} -> {} failed: {}",
+                    old_rel,
+                    new_rel,
+                    e
+                );
                 return false;
             }
             hdd_mirrored = true;
@@ -662,12 +665,14 @@ fn handle_rename(
             }
         }
         let cascaded = cascade_dir_identities(sync_root, &new_sync, tracker, verbose);
-        if verbose {
-            eprintln!(
-                "[TideCache][RENAME][DIR] {} -> {} (hdd_mirrored={}, child_ids_updated={})",
-                old_rel, new_rel, hdd_mirrored, cascaded
-            );
-        }
+        crate::tc_debug!(
+            "RENAME",
+            "DIR {} -> {} (hdd_mirrored={}, child_ids_updated={})",
+            old_rel,
+            new_rel,
+            hdd_mirrored,
+            cascaded
+        );
         return hdd_mirrored || cascaded > 0;
     }
 
@@ -682,12 +687,13 @@ fn handle_rename(
                     }
                     let _ = fs::remove_file(&new_cold);
                     if let Err(e) = fs::rename(&old_cold, &new_cold) {
-                        if verbose {
-                            eprintln!(
-                                "[TideCache][RENAME][WARN] HDD rename {} -> {} failed: {}",
-                                old_rel, new_rel, e
-                            );
-                        }
+                        crate::tc_warn!(
+                            "RENAME",
+                            "HDD rename {} -> {} failed: {}",
+                            old_rel,
+                            new_rel,
+                            e
+                        );
                         // Fallback: mark new_rel dirty so full flush writes it safely
                         tracker.mark_dirty(new_rel);
                         return false;
@@ -696,16 +702,18 @@ fn handle_rename(
                 let preserve_dirty = tracker.is_dirty(new_rel)
                     || !is_placeholder_in_sync(&new_sync).unwrap_or(false);
                 if let Err(e) = update_placeholder_identity(&new_sync, new_rel, preserve_dirty) {
-                    if verbose {
-                        eprintln!(
-                            "[TideCache][RENAME][WARN] update_placeholder_identity {} failed: {:#}",
-                            new_rel, e
-                        );
-                    }
-                } else if verbose {
-                    eprintln!(
-                        "[TideCache][RENAME] mirrored {} -> {} & refreshed FileIdentity",
-                        old_rel, new_rel
+                    crate::tc_warn!(
+                        "RENAME",
+                        "update_placeholder_identity {} failed: {:#}",
+                        new_rel,
+                        e
+                    );
+                } else {
+                    crate::tc_debug!(
+                        "RENAME",
+                        "mirrored {} -> {} & refreshed FileIdentity",
+                        old_rel,
+                        new_rel
                     );
                 }
                 return true;
@@ -777,7 +785,7 @@ pub fn flush_one_file(
     sync_root: &Path,
     cold_store: &Path,
     rel_path: &str,
-    verbose: bool,
+    _verbose: bool,
 ) -> Result<FlushOutcome> {
     let sync_path = sync_root.join(rel_path);
     if !sync_path.exists() {
@@ -871,12 +879,7 @@ pub fn flush_one_file(
         }
     }
 
-    if verbose {
-        eprintln!(
-            "[TideCache][WRITEBACK] flushed {} -> HDD & marked InSync",
-            rel_path
-        );
-    }
+    crate::tc_debug!("WRITEBACK", "flushed {} -> HDD & marked InSync", rel_path);
     Ok(FlushOutcome::Flushed)
 }
 

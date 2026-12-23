@@ -1,0 +1,672 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
+use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::logging::{unix_now_ms, LogLevel, Logger};
+use crate::metrics::{EvictionSummary, ReconcileSummary, RuntimeMetrics, TimeSeriesPoint};
+use crate::sync_root::provider_guid_for_path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceDiscovery {
+    pub pid: u32,
+    pub guid_short: String,
+    pub sync_root: PathBuf,
+    pub cold_store: PathBuf,
+    pub port: u16,
+    pub token: String,
+    pub started_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RulesSummary {
+    pub pin_extensions: Vec<String>,
+    pub pin_paths: Vec<String>,
+    pub never_cache_extensions: Vec<String>,
+    pub never_cache_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub sync_root: String,
+    pub cold_store: String,
+    pub cold_store_health: String,
+    pub last_cold_error: Option<String>,
+    pub max_cache_bytes: u64,
+    pub high_watermark_pct: u8,
+    pub low_watermark_pct: u8,
+    pub emergency_watermark_pct: u8,
+    pub estimated_cache_bytes: u64,
+    pub last_scan_ts_ms: u64,
+    pub fetch_requests: u64,
+    pub fetch_aligned: u64,
+    pub fetch_seq_coalesced: u64,
+    pub fetch_req_bytes: u64,
+    pub fetch_xfer_bytes: u64,
+    pub fetch_waf: f64,
+    pub fetch_dedup: u64,
+    pub fetch_cancel_saved: u64,
+    pub fetch_errors: u64,
+    pub fetch_cancels: u64,
+    pub wb_completed: u64,
+    pub wb_errors: u64,
+    pub ren_propagated: u64,
+    pub del_propagated: u64,
+    pub dirty_pending: usize,
+    pub tbw_today_bytes: u64,
+    pub tbw_session_bytes: u64,
+    pub tbw_daily_limit_bytes: u64,
+    pub tbw_level: String,
+    pub ghost_hits: u64,
+    pub rehydration_churn: u64,
+    pub reconcile_running: bool,
+    pub evict_running: bool,
+    pub last_reconcile: Option<ReconcileSummary>,
+    pub last_evict: Option<EvictionSummary>,
+    pub rules: RulesSummary,
+    #[serde(default)]
+    pub rules_file: Option<String>,
+    #[serde(default)]
+    pub config_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntryDto {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub level: String,
+    pub module: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagBundle {
+    pub generated_at_ms: u64,
+    pub status: StatusSnapshot,
+    pub logs: Vec<LogEntryDto>,
+    pub timeseries: Vec<TimeSeriesPoint>,
+}
+
+/// Callback interface supplied by the running mount engine so `ipc.rs` stays decoupled
+/// from CFAPI internals and can be unit-tested in isolation.
+pub trait StatusProvider: Send + Sync + 'static {
+    fn snapshot(&self) -> StatusSnapshot;
+}
+
+pub fn instances_dir() -> PathBuf {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(base).join("TideCache").join("instances")
+    } else {
+        std::env::temp_dir().join("TideCache").join("instances")
+    }
+}
+
+pub fn guid_short_for_sync_root(sync_root: &Path) -> String {
+    let guid = provider_guid_for_path(sync_root);
+    let bytes = guid.to_u128().to_be_bytes();
+    bytes[..8].iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+pub fn discovery_path_for(sync_root: &Path) -> PathBuf {
+    instances_dir().join(format!("{}.json", guid_short_for_sync_root(sync_root)))
+}
+
+pub fn generate_session_token() -> String {
+    let mut hasher = Sha256::new();
+    for i in 0..4u64 {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(i);
+        hasher.update(h.finish().to_le_bytes());
+    }
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(unix_now_ms().to_le_bytes());
+    let digest = hasher.finalize();
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+pub fn read_discovery(path: &Path) -> Result<InstanceDiscovery> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read instance discovery {}", path.display()))?;
+    let info: InstanceDiscovery = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse instance discovery {}", path.display()))?;
+    Ok(info)
+}
+
+/// Find a running instance discovery file (matching `sync_root` if given, or the sole active one).
+pub fn find_active_discovery(sync_root: Option<&Path>) -> Result<InstanceDiscovery> {
+    if let Some(sr) = sync_root {
+        let p = discovery_path_for(sr);
+        return read_discovery(&p);
+    }
+    let dir = instances_dir();
+    if !dir.exists() {
+        bail!("No running TideCache instances found (discovery dir does not exist)");
+    }
+    let mut found = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            if let Ok(info) = read_discovery(&path) {
+                found.push(info);
+            }
+        }
+    }
+    match found.len() {
+        0 => bail!("No running TideCache instances found"),
+        1 => Ok(found.remove(0)),
+        _ => bail!(
+            "Multiple running TideCache instances found ({}); specify --sync-root",
+            found.len()
+        ),
+    }
+}
+
+pub struct IpcServer {
+    pub discovery: InstanceDiscovery,
+    discovery_path: PathBuf,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl IpcServer {
+    pub fn start(
+        sync_root: PathBuf,
+        cold_store: PathBuf,
+        metrics: Arc<RuntimeMetrics>,
+        logger: Option<Arc<Logger>>,
+        provider: Arc<dyn StatusProvider>,
+        write_discovery: bool,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .context("failed to bind local IPC HTTP server on 127.0.0.1:0")?;
+        listener
+            .set_nonblocking(true)
+            .context("failed to set nonblocking on IPC listener")?;
+        let port = listener.local_addr()?.port();
+        let token = generate_session_token();
+        let guid_short = guid_short_for_sync_root(&sync_root);
+        let discovery_path = instances_dir().join(format!("{}.json", guid_short));
+        let discovery = InstanceDiscovery {
+            pid: std::process::id(),
+            guid_short,
+            sync_root,
+            cold_store,
+            port,
+            token: token.clone(),
+            started_at_ms: unix_now_ms(),
+        };
+
+        if write_discovery {
+            if let Some(parent) = discovery_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let json = serde_json::to_string_pretty(&discovery)?;
+            let _ = fs::write(&discovery_path, json);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("tidecache-ipc-http".into())
+            .spawn(move || {
+                accept_loop(listener, token, metrics, logger, provider, stop_bg);
+            })
+            .context("failed to spawn IPC server thread")?;
+
+        Ok(Self {
+            discovery,
+            discovery_path: if write_discovery {
+                discovery_path
+            } else {
+                PathBuf::new()
+            },
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if !self.discovery_path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.discovery_path);
+        }
+    }
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn accept_loop(
+    listener: TcpListener,
+    token: String,
+    metrics: Arc<RuntimeMetrics>,
+    logger: Option<Arc<Logger>>,
+    provider: Arc<dyn StatusProvider>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                handle_connection(stream, &token, &metrics, logger.as_deref(), provider.as_ref());
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn is_allowed_host(host_header: &str) -> bool {
+    let host = host_header
+        .trim()
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    host == "127.0.0.1" || host == "localhost"
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_query_param(query: &str, name: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn url_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((h << 4) | l);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn handle_connection(
+    mut stream: TcpStream,
+    expected_token: &str,
+    metrics: &RuntimeMetrics,
+    logger: Option<&Logger>,
+    provider: &dyn StatusProvider,
+) {
+    let mut buf = [0u8; 8192];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let mut lines = req_str.lines();
+    let Some(req_line) = lines.next() else {
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("");
+
+    let mut host_hdr = None;
+    let mut auth_hdr = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "host" {
+                host_hdr = Some(val);
+            } else if key == "authorization" {
+                auth_hdr = Some(val);
+            }
+        }
+    }
+
+    // DNS rebinding defense: reject any Host other than 127.0.0.1 / localhost.
+    if !host_hdr.map(is_allowed_host).unwrap_or(false) {
+        write_json(&mut stream, 403, "Forbidden", r#"{"error":"forbidden host"}"#);
+        return;
+    }
+
+    // Bearer token check for all /api/* routes.
+    let provided = auth_hdr
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .map(str::trim)
+        .unwrap_or("");
+    if !constant_time_eq(provided, expected_token) {
+        write_json(&mut stream, 401, "Unauthorized", r#"{"error":"unauthorized"}"#);
+        return;
+    }
+
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (target, ""),
+    };
+
+    match (method, path) {
+        ("GET", "/api/status") => {
+            let snap = provider.snapshot();
+            let body = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+            write_json(&mut stream, 200, "OK", &body);
+        }
+        ("GET", "/api/logs") => {
+            let level = parse_query_param(query, "level")
+                .and_then(|s| LogLevel::parse(&s))
+                .unwrap_or(LogLevel::Debug);
+            let limit = parse_query_param(query, "limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(200)
+                .clamp(1, 1000);
+            let q = parse_query_param(query, "q");
+            let dtos = collect_log_dtos(logger, level, limit, q.as_deref());
+            let body = serde_json::to_string(&dtos).unwrap_or_else(|_| "[]".into());
+            write_json(&mut stream, 200, "OK", &body);
+        }
+        ("GET", "/api/timeseries") => {
+            let limit = parse_query_param(query, "limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(360)
+                .clamp(1, 360);
+            let pts = metrics.timeseries(limit);
+            let body = serde_json::to_string(&pts).unwrap_or_else(|_| "[]".into());
+            write_json(&mut stream, 200, "OK", &body);
+        }
+        ("GET", "/api/diag-bundle") => {
+            let bundle = DiagBundle {
+                generated_at_ms: unix_now_ms(),
+                status: provider.snapshot(),
+                logs: collect_log_dtos(logger, LogLevel::Debug, 500, None),
+                timeseries: metrics.timeseries(360),
+            };
+            let body = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".into());
+            write_json(&mut stream, 200, "OK", &body);
+        }
+        ("POST", "/api/actions/reconcile") => {
+            let accepted = metrics.trigger_reconcile();
+            let body = format!(r#"{{"accepted":{},"action":"reconcile"}}"#, accepted);
+            write_json(&mut stream, if accepted { 202 } else { 409 }, "OK", &body);
+        }
+        ("POST", "/api/actions/evict") => {
+            let accepted = metrics.trigger_evict();
+            let body = format!(r#"{{"accepted":{},"action":"evict"}}"#, accepted);
+            write_json(&mut stream, if accepted { 202 } else { 409 }, "OK", &body);
+        }
+        ("POST", "/api/actions/reload-rules") => {
+            metrics.trigger_reload_rules();
+            write_json(
+                &mut stream,
+                202,
+                "Accepted",
+                r#"{"accepted":true,"action":"reload-rules"}"#,
+            );
+        }
+        ("POST", "/api/actions/shutdown") => {
+            metrics.trigger_shutdown();
+            write_json(
+                &mut stream,
+                202,
+                "Accepted",
+                r#"{"accepted":true,"action":"shutdown"}"#,
+            );
+        }
+        _ => {
+            write_json(&mut stream, 404, "Not Found", r#"{"error":"not found"}"#);
+        }
+    }
+}
+
+fn collect_log_dtos(
+    logger: Option<&Logger>,
+    level: LogLevel,
+    limit: usize,
+    query: Option<&str>,
+) -> Vec<LogEntryDto> {
+    let Some(logger) = logger else {
+        return Vec::new();
+    };
+    logger
+        .recent(level, limit, query)
+        .into_iter()
+        .map(|e| LogEntryDto {
+            seq: e.seq,
+            timestamp_ms: e.timestamp_ms,
+            level: e.level.as_str().to_string(),
+            module: e.module,
+            message: e.message,
+        })
+        .collect()
+}
+
+fn write_json(stream: &mut TcpStream, code: u16, reason: &str, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{}",
+        code,
+        reason,
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+/// Minimal zero-dep HTTP client for CLI (`status` / `stop` / `trigger`) and future `iced` UI.
+pub fn send_ipc_request(
+    disc: &InstanceDiscovery,
+    method: &str,
+    path: &str,
+) -> Result<(u16, String)> {
+    let mut stream = TcpStream::connect(("127.0.0.1", disc.port))
+        .with_context(|| format!("failed to connect to TideCache IPC on 127.0.0.1:{}", disc.port))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        method, path, disc.port, disc.token
+    );
+    stream.write_all(req.as_bytes())?;
+    stream.flush()?;
+
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw)?;
+    let (head, body) = raw
+        .split_once("\r\n\r\n")
+        .unwrap_or((raw.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((status, body.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyProvider;
+    impl StatusProvider for DummyProvider {
+        fn snapshot(&self) -> StatusSnapshot {
+            StatusSnapshot {
+                pid: 42,
+                uptime_secs: 7,
+                sync_root: r"E:\Test".into(),
+                cold_store: r"F:\Cold".into(),
+                cold_store_health: "healthy".into(),
+                last_cold_error: None,
+                max_cache_bytes: 1024,
+                high_watermark_pct: 85,
+                low_watermark_pct: 70,
+                emergency_watermark_pct: 95,
+                estimated_cache_bytes: 512,
+                last_scan_ts_ms: 0,
+                fetch_requests: 1,
+                fetch_aligned: 1,
+                fetch_seq_coalesced: 0,
+                fetch_req_bytes: 4096,
+                fetch_xfer_bytes: 4096,
+                fetch_waf: 1.0,
+                fetch_dedup: 0,
+                fetch_cancel_saved: 0,
+                fetch_errors: 0,
+                fetch_cancels: 0,
+                wb_completed: 2,
+                wb_errors: 0,
+                ren_propagated: 0,
+                del_propagated: 0,
+                dirty_pending: 0,
+                tbw_today_bytes: 4096,
+                tbw_session_bytes: 4096,
+                tbw_daily_limit_bytes: 8192,
+                tbw_level: "normal".into(),
+                ghost_hits: 0,
+                rehydration_churn: 0,
+                reconcile_running: false,
+                evict_running: false,
+                last_reconcile: None,
+                last_evict: None,
+                rules: RulesSummary {
+                    pin_extensions: vec!["sav".into()],
+                    pin_paths: vec![],
+                    never_cache_extensions: vec!["mkv".into()],
+                    never_cache_paths: vec![],
+                },
+                rules_file: None,
+                config_file: None,
+            }
+        }
+    }
+
+    fn raw_http(port: u16, req: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let code = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, body.to_string())
+    }
+
+    #[test]
+    fn test_ipc_auth_host_check_and_single_flight() {
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let srv = IpcServer::start(
+            PathBuf::from(r"E:\TideCache\test_ipc_root"),
+            PathBuf::from(r"F:\Cold"),
+            Arc::clone(&metrics),
+            None,
+            Arc::new(DummyProvider),
+            false,
+        )
+        .unwrap();
+        let port = srv.discovery.port;
+
+        // 1. Missing/wrong token -> 401
+        let (code, _) = raw_http(
+            port,
+            &format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port),
+        );
+        assert_eq!(code, 401);
+
+        // 2. Forged Host -> 403
+        let (code, _) = raw_http(
+            port,
+            &format!(
+                "GET /api/status HTTP/1.1\r\nHost: evil.example\r\nAuthorization: Bearer {}\r\n\r\n",
+                srv.discovery.token
+            ),
+        );
+        assert_eq!(code, 403);
+
+        // 3. Valid status -> 200
+        let (code, body) = send_ipc_request(&srv.discovery, "GET", "/api/status").unwrap();
+        assert_eq!(code, 200);
+        let parsed: StatusSnapshot = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed.estimated_cache_bytes, 512);
+        assert_eq!(parsed.wb_completed, 2);
+
+        // 4. Single-flight reconcile trigger: first 202, duplicate 409
+        let (c1, _) = send_ipc_request(&srv.discovery, "POST", "/api/actions/reconcile").unwrap();
+        let (c2, _) = send_ipc_request(&srv.discovery, "POST", "/api/actions/reconcile").unwrap();
+        assert_eq!(c1, 202);
+        assert_eq!(c2, 409);
+
+        srv.stop();
+    }
+}

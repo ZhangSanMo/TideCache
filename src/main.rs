@@ -1,49 +1,25 @@
-mod bench;
-mod callback;
-mod eviction;
-mod fetch_engine;
-mod phase1_test;
-mod phase2_test;
-mod phase4_test;
-mod phase5_test;
-mod phase6_test;
-mod phase7_test;
-mod placeholder;
-mod poc;
-mod reconcile;
-mod rules;
-mod sync_root;
-mod tbw;
-mod writeback;
-
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
-use crate::bench::run_bench;
-use crate::callback::CallbackContext;
-use crate::eviction::{run_eviction_cycle, AccessTracker, EvictionConfig};
-use crate::fetch_engine::DEFAULT_RANDOM_ALIGN_KB;
-use crate::phase1_test::run_phase1_test;
-use crate::phase2_test::run_phase2_test;
-use crate::phase4_test::run_phase4_test;
-use crate::phase5_test::run_phase5_test;
-use crate::phase6_test::run_phase6_test;
-use crate::phase7_test::run_phase7_test;
-use crate::placeholder::{
+use tidecache::bench::run_bench;
+use tidecache::config::{apply_overrides, MountCliOverrides, TideConfig};
+use tidecache::engine::{run_mount_engine, MountRuntimeArgs};
+use tidecache::ipc::{find_active_discovery, send_ipc_request, StatusSnapshot};
+use tidecache::phase1_test::run_phase1_test;
+use tidecache::phase2_test::run_phase2_test;
+use tidecache::phase4_test::run_phase4_test;
+use tidecache::phase5_test::run_phase5_test;
+use tidecache::phase6_test::run_phase6_test;
+use tidecache::phase7_test::run_phase7_test;
+use tidecache::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder, sync_placeholders,
 };
-use crate::poc::run_poc;
-use crate::reconcile::reconcile_cold_to_sync;
-use crate::rules::RuleEngine;
-use crate::sync_root::{
-    install_ctrl_handler, register_sync_root, unregister_sync_root, InstanceGuard, SyncConnection,
-};
-use crate::tbw::TbwBudget;
-use crate::writeback::{DirtyTracker, WritebackService};
+use tidecache::poc::run_poc;
+use tidecache::reconcile::reconcile_cold_to_sync;
+use tidecache::sync_root::{install_ctrl_handler, register_sync_root, unregister_sync_root};
 
 #[derive(Parser)]
 #[command(name = "tidecache", version, about = "TideCache Windows Cloud Files SSD Tiering Engine")]
@@ -75,56 +51,99 @@ enum Commands {
         sync_root: PathBuf,
     },
     Mount {
+        /// Optional path to config.toml (CLI flags always override config values)
         #[arg(long)]
-        cold_store: PathBuf,
+        config: Option<PathBuf>,
         #[arg(long)]
-        sync_root: PathBuf,
-        #[arg(long, default_value_t = 4)]
-        workers: usize,
-        #[arg(long, default_value_t = DEFAULT_RANDOM_ALIGN_KB)]
-        random_align_kb: u64,
+        cold_store: Option<PathBuf>,
+        #[arg(long)]
+        sync_root: Option<PathBuf>,
+        #[arg(long)]
+        workers: Option<usize>,
+        #[arg(long)]
+        random_align_kb: Option<u64>,
         #[arg(long, default_value_t = false)]
         enable_writeback: bool,
-        #[arg(long, default_value_t = 1500)]
-        debounce_ms: u64,
+        #[arg(long)]
+        debounce_ms: Option<u64>,
         #[arg(long, default_value_t = false)]
         verbose: bool,
+        /// Log level: off | error | warn | info | debug (overrides config; --verbose forces debug)
+        #[arg(long)]
+        log_level: Option<String>,
+        /// Optional log directory for rotating tidecache.log (5 MiB x 3)
+        #[arg(long)]
+        log_dir: Option<PathBuf>,
+        /// Optional explicit rotating log file path (overrides --log-dir)
+        #[arg(long)]
+        log_file: Option<PathBuf>,
         #[arg(long)]
         stop_file: Option<PathBuf>,
         #[arg(long)]
         reconcile_trigger: Option<PathBuf>,
-        #[arg(long, default_value_t = 0)]
-        reconcile_interval_secs: u64,
-        #[arg(long, default_value_t = 0)]
-        max_cache_mb: u64,
-        #[arg(long, default_value_t = 85)]
-        high_watermark: u8,
-        #[arg(long, default_value_t = 70)]
-        low_watermark: u8,
-        #[arg(long, default_value_t = 95)]
-        emergency_watermark: u8,
-        #[arg(long, default_value_t = 60)]
-        min_residency_secs: u64,
-        #[arg(long, default_value_t = 30)]
-        never_cache_idle_secs: u64,
-        #[arg(long, default_value_t = 1000)]
-        freq_cooldown_ms: u64,
-        #[arg(long, default_value_t = 0)]
-        daily_tbw_budget_mb: u64,
+        #[arg(long)]
+        reconcile_interval_secs: Option<u64>,
+        #[arg(long)]
+        max_cache_mb: Option<u64>,
+        #[arg(long)]
+        high_watermark: Option<u8>,
+        #[arg(long)]
+        low_watermark: Option<u8>,
+        #[arg(long)]
+        emergency_watermark: Option<u8>,
+        #[arg(long)]
+        min_residency_secs: Option<u64>,
+        #[arg(long)]
+        never_cache_idle_secs: Option<u64>,
+        #[arg(long)]
+        freq_cooldown_ms: Option<u64>,
+        #[arg(long)]
+        daily_tbw_budget_mb: Option<u64>,
         #[arg(long)]
         tbw_state_file: Option<PathBuf>,
         #[arg(long)]
         heat_state_file: Option<PathBuf>,
         /// Minimum interval between periodic HDD heat-state saves (default 1800s = 30 min)
         /// to avoid waking up a spun-down HDD on every eviction cycle.
-        #[arg(long, default_value_t = 1800)]
-        state_persist_interval_secs: u64,
+        #[arg(long)]
+        state_persist_interval_secs: Option<u64>,
         #[arg(long)]
         rules_file: Option<PathBuf>,
         #[arg(long)]
         evict_trigger: Option<PathBuf>,
-        #[arg(long, default_value_t = 10)]
-        evict_interval_secs: u64,
+        #[arg(long)]
+        evict_interval_secs: Option<u64>,
+    },
+    /// Write a default config.toml template
+    InitConfig {
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Query status of a running TideCache instance over local HTTP IPC
+    Status {
+        #[arg(long)]
+        sync_root: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+    /// Request graceful shutdown of a running TideCache instance
+    Stop {
+        #[arg(long)]
+        sync_root: Option<PathBuf>,
+    },
+    /// Trigger a non-blocking action on a running TideCache instance (reconcile | evict | reload-rules)
+    Trigger {
+        action: String,
+        #[arg(long)]
+        sync_root: Option<PathBuf>,
+    },
+    /// Manage standard-user interactive-session logon autostart (install | uninstall)
+    Autostart {
+        action: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
     Dehydrate {
         #[arg(long)]
@@ -211,6 +230,7 @@ fn main() -> Result<()> {
             println!("Reconcile complete: {:?}", stats);
         }
         Commands::Mount {
+            config,
             cold_store,
             sync_root,
             workers,
@@ -218,6 +238,9 @@ fn main() -> Result<()> {
             enable_writeback,
             debounce_ms,
             verbose,
+            log_level,
+            log_dir,
+            log_file,
             stop_file,
             reconcile_trigger,
             reconcile_interval_secs,
@@ -236,241 +259,184 @@ fn main() -> Result<()> {
             evict_trigger,
             evict_interval_secs,
         } => {
-            let _instance_guard = InstanceGuard::acquire(&sync_root)?;
-            let ctrl_shutdown = install_ctrl_handler();
-
-            let dirty_tracker = DirtyTracker::new();
-            let access_tracker = Arc::new(AccessTracker::new(freq_cooldown_ms));
-            if let Some(ref hf) = heat_state_file {
-                let loaded = access_tracker.load_from_file(hf);
-                if verbose && loaded > 0 {
-                    eprintln!(
-                        "[TideCache][HEAT] Restored {} tracked entries from {}",
-                        loaded,
-                        hf.display()
-                    );
-                }
-            }
-            let rules = Arc::new(match rules_file {
-                Some(ref p) => RuleEngine::from_toml_file(p)?,
-                None => RuleEngine::empty(),
-            });
-            let tbw = Arc::new(TbwBudget::new(
-                daily_tbw_budget_mb.saturating_mul(1024 * 1024),
-                tbw_state_file,
-            ));
-            let evict_cfg = EvictionConfig {
-                max_cache_bytes: max_cache_mb.saturating_mul(1024 * 1024),
-                high_watermark_pct: high_watermark,
-                low_watermark_pct: low_watermark,
-                min_residency_secs,
-                never_cache_idle_secs,
-                emergency_watermark_pct: emergency_watermark,
+            let has_config = config.is_some();
+            let base_cfg = match config {
+                Some(ref cfg_path) => TideConfig::load_from_file(cfg_path)?,
+                None => TideConfig::default(),
             };
-
-            let ctx = CallbackContext::new(
-                cold_store.clone(),
+            let enable_file_logging = has_config || log_file.is_some() || log_dir.is_some();
+            let ov = MountCliOverrides {
+                cold_store,
+                sync_root,
                 workers,
                 random_align_kb,
-                dirty_tracker.clone(),
-                access_tracker.clone(),
-                rules.clone(),
-                tbw.clone(),
+                enable_writeback: if enable_writeback { Some(true) } else { None },
+                debounce_ms,
                 verbose,
-            );
-            let fetch_engine_ref = Arc::clone(&ctx.fetch_engine);
-            let conn = SyncConnection::connect(&sync_root, ctx)?;
-
-            let mut wb_service = if enable_writeback {
-                let fe_inv = Arc::clone(&fetch_engine_ref);
-                let on_change: Arc<dyn Fn() + Send + Sync> =
-                    Arc::new(move || fe_inv.invalidate_handles());
-                Some(WritebackService::start(
-                    sync_root.clone(),
-                    cold_store.clone(),
-                    dirty_tracker.clone(),
-                    debounce_ms,
-                    verbose,
-                    Some(on_change),
-                )?)
-            } else {
-                None
+                log_level,
+                log_dir,
+                log_file,
+                reconcile_interval_secs,
+                max_cache_mb,
+                high_watermark,
+                low_watermark,
+                emergency_watermark,
+                min_residency_secs,
+                never_cache_idle_secs,
+                freq_cooldown_ms,
+                daily_tbw_budget_mb,
+                tbw_state_file,
+                heat_state_file,
+                state_persist_interval_secs,
+                rules_file,
+                evict_interval_secs,
             };
+            let cfg = apply_overrides(base_cfg, &ov);
 
-            println!("Mounted Sync Root: {}", sync_root.display());
-            let mut last_reconcile = Instant::now();
-            let mut last_evict = Instant::now();
-            let mut last_full_scan = Instant::now();
-            let mut last_heat_persist = Instant::now();
-            let mut last_evict_hydrated_bytes = 0u64;
-
-            loop {
+            let ctrl_shutdown = install_ctrl_handler();
+            let ext_shutdown = Arc::new(AtomicBool::new(false));
+            let ext_bridge = Arc::clone(&ext_shutdown);
+            std::thread::spawn(move || loop {
                 if ctrl_shutdown.load(Ordering::SeqCst) {
+                    ext_bridge.store(true, Ordering::SeqCst);
                     break;
                 }
-                if let Some(ref sf) = stop_file {
-                    if sf.exists() {
-                        break;
-                    }
+                if ext_bridge.load(Ordering::SeqCst) {
+                    break;
                 }
-                let trigger_fired = reconcile_trigger.as_ref().map(|p| p.exists()).unwrap_or(false);
-                let interval_fired = reconcile_interval_secs > 0
-                    && last_reconcile.elapsed() >= Duration::from_secs(reconcile_interval_secs);
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            });
 
-                if trigger_fired || interval_fired {
-                    last_reconcile = Instant::now();
-                    let inv_fn = || fetch_engine_ref.invalidate_handles();
-                    let res = reconcile_cold_to_sync(
-                        &cold_store,
-                        &sync_root,
-                        Some(&dirty_tracker),
-                        Some(&inv_fn),
-                    );
-                    if let Some(ref trig) = reconcile_trigger {
-                        if trigger_fired {
-                            let _ = std::fs::remove_file(trig);
-                            let done_path = trig.with_extension("done");
-                            let msg = match &res {
-                                Ok(st) => format!(
-                                    "OK dirs={} added={} updated={} deleted={} conflicts={} errors_skipped={}",
-                                    st.dirs_added,
-                                    st.files_added,
-                                    st.files_updated,
-                                    st.files_deleted,
-                                    st.conflicts_preserved,
-                                    st.errors_skipped,
-                                ),
-                                Err(e) => format!("ERR {:#}", e),
-                            };
-                            let _ = std::fs::write(done_path, msg);
-                        }
-                    }
-                    if verbose {
-                        match res {
-                            Ok(st) => eprintln!("[TideCache][RECONCILE] {:?}", st),
-                            Err(e) => eprintln!("[TideCache][RECONCILE][ERROR] {:#}", e),
-                        }
-                    }
-                }
-
-                let evict_trig_fired = evict_trigger.as_ref().map(|p| p.exists()).unwrap_or(false);
-                let evict_int_due = (evict_cfg.is_enabled() || evict_cfg.never_cache_idle_secs > 0)
-                    && evict_interval_secs > 0
-                    && last_evict.elapsed() >= Duration::from_secs(evict_interval_secs);
-
-                // Delta-gated eviction scan: skip periodic directory crawls when zero new bytes
-                // were hydrated since last scan and no NeverCache file has gone idle (with a 5-min safety rescan).
-                let cur_session_hydrated = tbw.session_written();
-                let should_run_periodic = evict_int_due
-                    && (cur_session_hydrated != last_evict_hydrated_bytes
-                        || access_tracker.has_idle_never_cache(&rules, evict_cfg.never_cache_idle_secs)
-                        || last_full_scan.elapsed() >= Duration::from_secs(300));
-
-                if evict_trig_fired || should_run_periodic {
-                    last_evict = Instant::now();
-                    last_full_scan = Instant::now();
-                    last_evict_hydrated_bytes = cur_session_hydrated;
-
-                    let tbw_level = tbw.level();
-                    let res = run_eviction_cycle(
-                        &sync_root,
-                        &evict_cfg,
-                        &access_tracker,
-                        &dirty_tracker,
-                        &rules,
-                        tbw_level,
-                        verbose,
-                    );
-                    if let Ok(ref st) = res {
-                        // HDD spin-up protection: only persist heat state on explicit trigger
-                        // or after state_persist_interval_secs (default 30 min), never waking
-                        // a spun-down HDD on every periodic eviction tick.
-                        let persist_due = evict_trig_fired
-                            || (state_persist_interval_secs > 0
-                                && last_heat_persist.elapsed()
-                                    >= Duration::from_secs(state_persist_interval_secs));
-                        if (st.evicted_files > 0 || st.region_evicted > 0)
-                            && persist_due
-                            && heat_state_file.is_some()
-                        {
-                            if let Some(ref hf) = heat_state_file {
-                                let _ = access_tracker.save_to_file(hf);
-                                last_heat_persist = Instant::now();
-                            }
-                        }
-                    }
-                    if let Some(ref trig) = evict_trigger {
-                        if evict_trig_fired {
-                            let _ = std::fs::remove_file(trig);
-                            let done_path = trig.with_extension("done");
-                            let fstats = conn.context().fetch_engine.stats();
-                            let seq_coal = fstats.seq_coalesced.load(Ordering::Relaxed);
-                            let waf = fstats.waf();
-                            let ghost_hits = access_tracker.ghost_hits.load(Ordering::Relaxed);
-                            let msg = match &res {
-                                Ok(st) => format!(
-                                    "OK triggered={} before={} after={} evicted={} region_evicted={} nc_idle_evicted={} reclaimed={} pinned={} dirty={} residency={} tbw_frozen={} small_skip={} seq_coalesced={} tbw_written={} tbw_exceeded={} tbw_level={} waf={:.2} ghost_hits={}",
-                                    st.triggered,
-                                    st.total_physical_before,
-                                    st.total_physical_after,
-                                    st.evicted_files,
-                                    st.region_evicted,
-                                    st.nc_idle_evicted,
-                                    st.bytes_reclaimed,
-                                    st.skipped_pinned,
-                                    st.skipped_dirty,
-                                    st.skipped_residency,
-                                    st.skipped_tbw_frozen,
-                                    st.skipped_small_resident,
-                                    seq_coal,
-                                    tbw.today_written(),
-                                    tbw.is_budget_exceeded(),
-                                    tbw.level().as_str(),
-                                    waf,
-                                    ghost_hits,
-                                ),
-                                Err(e) => format!("ERR {:#}", e),
-                            };
-                            let _ = std::fs::write(done_path, msg);
-                        }
-                    }
-                    if verbose {
-                        if let Ok(st) = res {
-                            if st.triggered || st.nc_idle_evicted > 0 {
-                                eprintln!("[TideCache][EVICT] {:?}", st);
-                            }
-                        }
-                    }
-                } else if evict_int_due {
-                    last_evict = Instant::now();
-                }
-                std::thread::sleep(Duration::from_millis(100));
+            let summary = run_mount_engine(MountRuntimeArgs {
+                cfg,
+                config_path: config.clone(),
+                enable_file_logging,
+                verbose,
+                stop_file,
+                reconcile_trigger,
+                evict_trigger,
+                external_shutdown: Arc::clone(&ext_shutdown),
+                on_ready: Some(Box::new(|ready| {
+                    println!("Mounted Sync Root: {}", ready.sync_root.display());
+                })),
+            })?;
+            ext_shutdown.store(true, Ordering::SeqCst);
+            println!("{}", summary);
+        }
+        Commands::InitConfig { path, force } => {
+            let target = path.unwrap_or_else(TideConfig::default_config_path);
+            if target.exists() && !force {
+                bail!(
+                    "Config file already exists at {} (use --force to overwrite)",
+                    target.display()
+                );
             }
-
-            // Drain fetch engine & flush all remaining dirty writebacks before disconnecting
-            conn.context().fetch_engine.shutdown();
-            if let Some(ref mut wb) = wb_service {
-                wb.stop();
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
             }
-            tbw.persist();
-            if let Some(ref hf) = heat_state_file {
-                let _ = access_tracker.save_to_file(hf);
+            std::fs::write(&target, TideConfig::default_template())?;
+            println!("Wrote default config: {}", target.display());
+        }
+        Commands::Status { sync_root, json } => {
+            let disc = find_active_discovery(sync_root.as_deref())?;
+            let (code, body) = send_ipc_request(&disc, "GET", "/api/status")?;
+            if code != 200 {
+                bail!("IPC status failed (HTTP {}): {}", code, body);
             }
-            let summary = conn.context().fetch_engine.stats().summary();
-            conn.disconnect()?;
+            if json {
+                println!("{}", body);
+            } else {
+                let s: StatusSnapshot = serde_json::from_str(&body)?;
+                println!(
+                    "TideCache PID={} uptime={}s health={}\n  sync_root: {}\n  cold_store: {}\n  cache: {:.2} / {:.2} MiB (est, wm={}%/{}%/{}%)\n  tbw: {:.2} / {:.2} MiB (level={})\n  fetch: req={} xfer={} B waf={:.2} dedup={} cancel_saved={} err={}\n  writeback: wb={} ren={} del={} pending={}\n  heat: ghost_hits={} churn={}",
+                    s.pid,
+                    s.uptime_secs,
+                    s.cold_store_health,
+                    s.sync_root,
+                    s.cold_store,
+                    s.estimated_cache_bytes as f64 / (1024.0 * 1024.0),
+                    s.max_cache_bytes as f64 / (1024.0 * 1024.0),
+                    s.low_watermark_pct,
+                    s.high_watermark_pct,
+                    s.emergency_watermark_pct,
+                    s.tbw_today_bytes as f64 / (1024.0 * 1024.0),
+                    s.tbw_daily_limit_bytes as f64 / (1024.0 * 1024.0),
+                    s.tbw_level,
+                    s.fetch_requests,
+                    s.fetch_xfer_bytes,
+                    s.fetch_waf,
+                    s.fetch_dedup,
+                    s.fetch_cancel_saved,
+                    s.fetch_errors,
+                    s.wb_completed,
+                    s.ren_propagated,
+                    s.del_propagated,
+                    s.dirty_pending,
+                    s.ghost_hits,
+                    s.rehydration_churn,
+                );
+            }
+        }
+        Commands::Stop { sync_root } => {
+            let disc = find_active_discovery(sync_root.as_deref())?;
+            let (code, body) = send_ipc_request(&disc, "POST", "/api/actions/shutdown")?;
+            if code != 202 {
+                bail!("IPC stop failed (HTTP {}): {}", code, body);
+            }
             println!(
-                "Disconnected Sync Root cleanly: {} | {} | wb={} ren={} del={} | tbw_today={} B (limit={} B, level={}) | ghost_hits={} churn={}",
-                sync_root.display(),
-                summary,
-                dirty_tracker.writebacks_completed.load(Ordering::Relaxed),
-                dirty_tracker.renames_propagated.load(Ordering::Relaxed),
-                dirty_tracker.deletes_propagated.load(Ordering::Relaxed),
-                tbw.today_written(),
-                tbw.daily_limit(),
-                tbw.level().as_str(),
-                access_tracker.ghost_hits.load(Ordering::Relaxed),
-                access_tracker.rehydration_churn.load(Ordering::Relaxed),
+                "Shutdown requested for PID {} ({})",
+                disc.pid,
+                disc.sync_root.display()
             );
+        }
+        Commands::Trigger { action, sync_root } => {
+            let endpoint = match action.to_ascii_lowercase().as_str() {
+                "reconcile" => "/api/actions/reconcile",
+                "evict" => "/api/actions/evict",
+                "reload-rules" | "reload_rules" => "/api/actions/reload-rules",
+                other => bail!(
+                    "Unknown trigger action '{}' (expected: reconcile | evict | reload-rules)",
+                    other
+                ),
+            };
+            let disc = find_active_discovery(sync_root.as_deref())?;
+            let (code, body) = send_ipc_request(&disc, "POST", endpoint)?;
+            println!("HTTP {}: {}", code, body);
+        }
+        Commands::Autostart { action, config } => {
+            let task_name = "TideCache";
+            match action.to_ascii_lowercase().as_str() {
+                "install" => {
+                    let exe_dir = std::env::current_exe()?
+                        .parent()
+                        .ok_or_else(|| anyhow::anyhow!("cannot resolve exe directory"))?
+                        .to_path_buf();
+                    let tray_exe = exe_dir.join("tidecache-tray.exe");
+                    if !tray_exe.exists() {
+                        bail!("tidecache-tray.exe not found next to tidecache.exe ({})", tray_exe.display());
+                    }
+                    let cfg_path = config.unwrap_or_else(TideConfig::default_config_path);
+                    let tr = format!("\"{}\" --config \"{}\"", tray_exe.display(), cfg_path.display());
+                    // Interactive user session logon task (/IT /RL LIMITED), never Session 0.
+                    let status = std::process::Command::new("schtasks")
+                        .args(["/Create", "/TN", task_name, "/SC", "ONLOGON", "/IT", "/RL", "LIMITED", "/F", "/TR", &tr])
+                        .status()?;
+                    if !status.success() {
+                        bail!("schtasks /Create failed with status {}", status);
+                    }
+                    println!("Installed interactive logon autostart task '{}': {}", task_name, tr);
+                }
+                "uninstall" => {
+                    let status = std::process::Command::new("schtasks")
+                        .args(["/Delete", "/TN", task_name, "/F"])
+                        .status()?;
+                    if !status.success() {
+                        bail!("schtasks /Delete failed with status {}", status);
+                    }
+                    println!("Removed autostart task '{}'", task_name);
+                }
+                other => bail!("Unknown autostart action '{}' (expected: install | uninstall)", other),
+            }
         }
         Commands::Dehydrate {
             path,

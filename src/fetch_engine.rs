@@ -16,7 +16,7 @@ use windows::Win32::Storage::CloudFilters::{
 };
 
 use crate::eviction::AccessTracker;
-use crate::rules::{CachePolicy, RuleEngine};
+use crate::rules::{CachePolicy, SharedRules};
 use crate::tbw::{TbwBudget, TbwLevel};
 
 pub const CLUSTER_ALIGN_SIZE: u64 = 4 * 1024; // 4 KiB NTFS cluster (zero alignment waste)
@@ -108,6 +108,7 @@ struct SharedState {
 pub struct FetchEngine {
     cold_store: PathBuf,
     random_align_bytes: u64,
+    #[allow(dead_code)]
     verbose: bool,
     state: Arc<(Mutex<SharedState>, Condvar)>,
     has_active_cancels: AtomicBool,
@@ -116,7 +117,7 @@ pub struct FetchEngine {
     handle_gen: AtomicU64,
     stats: Arc<FetchStats>,
     access_tracker: Arc<AccessTracker>,
-    rules: Arc<RuleEngine>,
+    rules: Arc<SharedRules>,
     tbw: Arc<TbwBudget>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stopped: AtomicBool,
@@ -128,7 +129,7 @@ impl FetchEngine {
         num_workers: usize,
         random_align_kb: u64,
         access_tracker: Arc<AccessTracker>,
-        rules: Arc<RuleEngine>,
+        rules: Arc<SharedRules>,
         tbw: Arc<TbwBudget>,
         verbose: bool,
     ) -> Arc<Self> {
@@ -325,9 +326,15 @@ impl FetchEngine {
                     continue;
                 }
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                eprintln!(
-                    "[TideCache][FETCH_ENGINE][ERROR] {} offset={} len={}: {err:#}",
-                    job.rel_path, job.required_offset, job.required_len
+                let dedup_key = format!("fetch_err:{}", job.rel_path);
+                crate::tc_log_dedup!(
+                    crate::logging::LogLevel::Error,
+                    "FETCH",
+                    &dedup_key,
+                    "{} offset={} len={}: {err:#}",
+                    job.rel_path,
+                    job.required_offset,
+                    job.required_len
                 );
                 unsafe {
                     let _ = send_transfer_error_raw(
@@ -518,12 +525,15 @@ impl FetchEngine {
             .record_fetch_range(&job.rel_path, start, total_len, file_size);
 
         let res = (|| -> Result<()> {
-            if self.verbose {
-                eprintln!(
-                    "[TideCache][FETCH] file={} req=({},{}) aligned=({},{})",
-                    job.rel_path, job.required_offset, job.required_len, start, total_len
-                );
-            }
+            crate::tc_debug!(
+                "FETCH",
+                "file={} req=({},{}) aligned=({},{})",
+                job.rel_path,
+                job.required_offset,
+                job.required_len,
+                start,
+                total_len
+            );
 
             file.seek(SeekFrom::Start(start))?;
             let mut remaining = total_len;
@@ -650,7 +660,7 @@ pub unsafe fn send_transfer_error_raw(
 mod tests {
     use super::*;
 
-    fn make_test_engine(rules: RuleEngine, tbw_limit: u64) -> Arc<FetchEngine> {
+    fn make_test_engine(rules: crate::rules::RuleEngine, tbw_limit: u64) -> Arc<FetchEngine> {
         let tracker = Arc::new(AccessTracker::new(1000));
         let tbw = Arc::new(TbwBudget::new(tbw_limit, None));
         let eng = FetchEngine::new(
@@ -658,7 +668,7 @@ mod tests {
             1,
             16,
             tracker,
-            Arc::new(rules),
+            Arc::new(SharedRules::new(rules)),
             tbw,
             false,
         );
@@ -669,7 +679,7 @@ mod tests {
 
     #[test]
     fn test_ordered_cancel_and_reused_transfer_key() {
-        let eng = make_test_engine(RuleEngine::empty(), 0);
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
         // Cancel at seq=2 for TransferKey=42
         eng.cancel_range(42, 0, 1024 * 1024);
         // Older job (submit_seq=1) MUST see cancel
@@ -680,7 +690,7 @@ mod tests {
 
     #[test]
     fn test_seq_map_bounded_and_adaptive_alignment() {
-        let rules = RuleEngine::from_toml_str("[never_cache]\nextensions=[\"mkv\"]\n").unwrap();
+        let rules = crate::rules::RuleEngine::from_toml_str("[never_cache]\nextensions=[\"mkv\"]\n").unwrap();
         let eng = make_test_engine(rules, 0);
 
         // NeverCache random 4K read -> 4 KiB align, 0 read-ahead
@@ -705,7 +715,7 @@ mod tests {
 
     #[test]
     fn test_concurrent_plan_and_cancel_fuzz_zero_disk() {
-        let eng = make_test_engine(RuleEngine::empty(), 0);
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
         let mut handles = Vec::new();
         for t in 0..4u64 {
             let e = Arc::clone(&eng);

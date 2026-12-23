@@ -147,7 +147,14 @@ fn reconcile_forward(
             }
             if !sync_target.exists() {
                 if let Err(e) = create_dir_placeholder(cur_sync, &file_name, &cold_meta, &rel_str) {
-                    eprintln!("[TideCache][RECONCILE][DIR_ERR] {}: {:#}", rel_str, e);
+                    crate::tc_log_dedup!(
+                        crate::logging::LogLevel::Error,
+                        "RECONCILE",
+                        &format!("dir_err:{}", rel_str),
+                        "dir placeholder failed {}: {:#}",
+                        rel_str,
+                        e
+                    );
                     stats.errors_skipped += 1;
                     continue;
                 }
@@ -170,7 +177,14 @@ fn reconcile_forward(
             }
             if !sync_target.exists() {
                 if let Err(e) = create_file_placeholder(cur_sync, &file_name, &cold_meta, &rel_str) {
-                    eprintln!("[TideCache][RECONCILE][FILE_ERR] {}: {:#}", rel_str, e);
+                    crate::tc_log_dedup!(
+                        crate::logging::LogLevel::Error,
+                        "RECONCILE",
+                        &format!("file_err:{}", rel_str),
+                        "file placeholder failed {}: {:#}",
+                        rel_str,
+                        e
+                    );
                     stats.errors_skipped += 1;
                 } else {
                     stats.files_added += 1;

@@ -11,7 +11,7 @@ use windows::Win32::Storage::CloudFilters::{
 
 use crate::eviction::AccessTracker;
 use crate::fetch_engine::{send_transfer_error_raw, FetchEngine, FetchJob};
-use crate::rules::{CachePolicy, RuleEngine};
+use crate::rules::{CachePolicy, SharedRules};
 use crate::tbw::TbwBudget;
 use crate::writeback::DirtyTracker;
 
@@ -24,7 +24,8 @@ const ACK_DEHYDRATE_PARAM_SIZE: u32 =
 pub struct CallbackContext {
     pub fetch_engine: Arc<FetchEngine>,
     pub dirty_tracker: Arc<DirtyTracker>,
-    pub rules: Arc<RuleEngine>,
+    pub rules: Arc<SharedRules>,
+    #[allow(dead_code)]
     pub verbose: bool,
 }
 
@@ -35,7 +36,7 @@ impl CallbackContext {
         random_align_kb: u64,
         dirty_tracker: Arc<DirtyTracker>,
         access_tracker: Arc<AccessTracker>,
-        rules: Arc<RuleEngine>,
+        rules: Arc<SharedRules>,
         tbw: Arc<TbwBudget>,
         verbose: bool,
     ) -> Self {
@@ -154,12 +155,11 @@ pub unsafe extern "system" fn notify_dehydrate_callback(
                 {
                     ctx.dirty_tracker.record_blocked_dehydrate();
                     status = STATUS_UNSUCCESSFUL;
-                    if ctx.verbose {
-                        eprintln!(
-                            "[TideCache][DEHYDRATE_BLOCKED] dirty/pinned file refused in callback: {}",
-                            rel_path
-                        );
-                    }
+                    crate::tc_debug!(
+                        "DEHYDRATE",
+                        "dirty/pinned file refused in callback: {}",
+                        rel_path
+                    );
                 }
             }
         }
@@ -204,12 +204,13 @@ pub unsafe extern "system" fn cancel_fetch_data_callback(
             let off = cf.FileOffset.max(0) as u64;
             let len = cf.Length.max(0) as u64;
             ctx.fetch_engine.cancel_range(info.TransferKey, off, len);
-            if ctx.verbose {
-                eprintln!(
-                    "[TideCache][CANCEL_FETCH_DATA] transfer={} off={} len={}",
-                    info.TransferKey, off, len
-                );
-            }
+            crate::tc_debug!(
+                "FETCH",
+                "CANCEL_FETCH_DATA transfer={} off={} len={}",
+                info.TransferKey,
+                off,
+                len
+            );
         }
     }));
 }

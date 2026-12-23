@@ -1,12 +1,48 @@
 use anyhow::{Context, Result};
 use std::fs;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CachePolicy {
     Normal,
     Pin,
     NeverCache,
+}
+
+/// Thread-safe, hot-reloadable wrapper around an immutable `RuleEngine` snapshot.
+/// Reads only clone an `Arc` pointer (nanoseconds, zero disk I/O).
+#[derive(Debug, Default)]
+pub struct SharedRules {
+    inner: RwLock<Arc<RuleEngine>>,
+}
+
+impl SharedRules {
+    pub fn new(engine: RuleEngine) -> Self {
+        Self {
+            inner: RwLock::new(Arc::new(engine)),
+        }
+    }
+
+    pub fn snapshot(&self) -> Arc<RuleEngine> {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn replace(&self, engine: RuleEngine) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(engine);
+    }
+
+    pub fn evaluate(&self, rel_path: &str) -> CachePolicy {
+        self.snapshot().evaluate(rel_path)
+    }
+
+    pub fn summary(&self) -> crate::ipc::RulesSummary {
+        self.snapshot().summary()
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -20,6 +56,15 @@ pub struct RuleEngine {
 impl RuleEngine {
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    pub fn summary(&self) -> crate::ipc::RulesSummary {
+        crate::ipc::RulesSummary {
+            pin_extensions: self.pin_exts.clone(),
+            pin_paths: self.pin_prefixes.clone(),
+            never_cache_extensions: self.never_cache_exts.clone(),
+            never_cache_paths: self.never_cache_prefixes.clone(),
+        }
     }
 
     pub fn from_toml_file(path: &Path) -> Result<Self> {
@@ -117,6 +162,12 @@ impl RuleEngine {
             if trimmed.is_empty() {
                 continue;
             }
+            if trimmed.contains('*') || trimmed.contains('?') {
+                if glob_match(trimmed, norm) {
+                    return true;
+                }
+                continue;
+            }
             // Enforce path-segment boundary so "log" matches "log" or "log\a.txt",
             // never "login.dll" or "logo.png".
             if norm == trimmed {
@@ -198,6 +249,108 @@ fn normalize_prefix(s: &str) -> String {
         .trim()
         .trim_start_matches('\\')
         .to_lowercase()
+}
+
+/// Exact, zero-dependency glob matcher for normalized lowercase Windows relative paths (`\` separator).
+/// - `**\` matches zero or more directory levels (e.g. `games\**\*.pak` matches both `games\a.pak` and `games\x\y\a.pak`).
+/// - `**` matches zero or more characters including `\`.
+/// - `*` matches zero or more characters except `\` (single path segment).
+/// - `?` matches any single character except `\`.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Tok {
+        Lit(char),
+        AnyNonSep,
+        Star,
+        GlobStar,     // `**`
+        GlobStarSep,  // `**\`
+    }
+
+    let mut toks = Vec::new();
+    let p: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < p.len() {
+        if p[i] == '*' {
+            if i + 1 < p.len() && p[i + 1] == '*' {
+                while i + 1 < p.len() && p[i + 1] == '*' {
+                    i += 1;
+                }
+                i += 1;
+                if i < p.len() && p[i] == '\\' {
+                    toks.push(Tok::GlobStarSep);
+                    i += 1;
+                } else {
+                    toks.push(Tok::GlobStar);
+                }
+            } else {
+                toks.push(Tok::Star);
+                i += 1;
+            }
+        } else if p[i] == '?' {
+            toks.push(Tok::AnyNonSep);
+            i += 1;
+        } else {
+            toks.push(Tok::Lit(p[i]));
+            i += 1;
+        }
+    }
+
+    let t: Vec<char> = text.chars().collect();
+    let n = t.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+
+    for tok in toks {
+        curr.fill(false);
+        match tok {
+            Tok::Lit(c) => {
+                for j in 0..n {
+                    if prev[j] && t[j] == c {
+                        curr[j + 1] = true;
+                    }
+                }
+            }
+            Tok::AnyNonSep => {
+                for j in 0..n {
+                    if prev[j] && t[j] != '\\' {
+                        curr[j + 1] = true;
+                    }
+                }
+            }
+            Tok::Star => {
+                curr[0] = prev[0];
+                for j in 0..n {
+                    curr[j + 1] = prev[j + 1] || (curr[j] && t[j] != '\\');
+                }
+            }
+            Tok::GlobStar => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if prev[j] {
+                        seen = true;
+                    }
+                    curr[j] = seen;
+                }
+            }
+            Tok::GlobStarSep => {
+                // Match zero directory segments (prev[j]) or end right after any `\` preceded by a match.
+                let mut seen = false;
+                for j in 0..=n {
+                    if prev[j] {
+                        curr[j] = true;
+                        seen = true;
+                    }
+                    if seen && j > 0 && t[j - 1] == '\\' {
+                        curr[j] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    prev[n]
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -293,5 +446,53 @@ paths = ["log", "videos/"]
         // Pin overrides NeverCache
         assert_eq!(engine.evaluate("videos\\intro.ini"), CachePolicy::Pin);
         assert_eq!(engine.evaluate("videos\\intro.mkv"), CachePolicy::NeverCache);
+    }
+
+    #[test]
+    fn test_shared_rules_hot_reload() {
+        let shared = SharedRules::new(RuleEngine::empty());
+        assert_eq!(shared.evaluate("a.sav"), CachePolicy::Normal);
+        assert_eq!(shared.evaluate("b.iso"), CachePolicy::Normal);
+
+        let updated = RuleEngine::from_toml_str(
+            "[pin]\nextensions = [\".sav\"]\n[never_cache]\nextensions = [\".iso\"]\n",
+        )
+        .unwrap();
+        shared.replace(updated);
+
+        assert_eq!(shared.evaluate("a.sav"), CachePolicy::Pin);
+        assert_eq!(shared.evaluate("b.iso"), CachePolicy::NeverCache);
+        assert_eq!(shared.summary().pin_extensions, vec!["sav"]);
+        assert_eq!(shared.summary().never_cache_extensions, vec!["iso"]);
+    }
+
+    #[test]
+    fn test_glob_path_matching() {
+        let toml = r#"
+[pin]
+paths = ["saves/slot?.bin"]
+
+[never_cache]
+paths = [
+  "games/meta/*.txt",
+  "games/**/*.pak",
+]
+"#;
+        let engine = RuleEngine::from_toml_str(toml).unwrap();
+
+        // Single-segment wildcard `*`
+        assert_eq!(engine.evaluate("games\\meta\\readme.txt"), CachePolicy::NeverCache);
+        assert_eq!(engine.evaluate("games/meta/README.TXT"), CachePolicy::NeverCache);
+        assert_eq!(engine.evaluate("games\\meta\\config.ini"), CachePolicy::Normal);
+        assert_eq!(engine.evaluate("games\\meta\\sub\\readme.txt"), CachePolicy::Normal);
+
+        // Cross-directory wildcard `**`
+        assert_eq!(engine.evaluate("games\\a.pak"), CachePolicy::NeverCache);
+        assert_eq!(engine.evaluate("games\\meta\\sub\\data.pak"), CachePolicy::NeverCache);
+        assert_eq!(engine.evaluate("games\\meta\\sub\\data.dat"), CachePolicy::Normal);
+
+        // Single-char wildcard `?`
+        assert_eq!(engine.evaluate("saves\\slot1.bin"), CachePolicy::Pin);
+        assert_eq!(engine.evaluate("saves\\slot10.bin"), CachePolicy::Normal);
     }
 }
