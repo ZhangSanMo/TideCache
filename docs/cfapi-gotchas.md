@@ -1,0 +1,30 @@
+# Cloud Files API & Toolchain Gotchas
+
+Verified findings on Windows 10 Pro (Build 19045) with Rust `x86_64-pc-windows-gnu` and `windows` crate `0.58`. Consult before editing CFAPI calls or dependencies.
+
+## Session 0 restriction (`ERROR_CLOUD_FILE_ACCESS_DENIED` / os error 395)
+
+- `cldflt.sys` denies non-`%SystemRoot%` processes in **Session 0** (Windows Services / background agents) from triggering hydration on unhydrated placeholders, returning `os error 395` at `CreateFileW`.
+- Always run `tidecache` and its integration tests in an **interactive user desktop session** (e.g., user terminal or interactive scheduled task `/IT`).
+
+## `CfExecute` parameter sizing
+
+- `CF_OPERATION_PARAMETERS.ParamSize` is validated strictly by `cldapi.dll` per operation variant, not against `size_of::<CF_OPERATION_PARAMETERS>()`.
+- Always compute exact variant size via `offset_of!(CF_OPERATION_PARAMETERS, Anonymous) + size_of::<VariantStruct>()` (e.g., `TRANSFER_DATA_PARAM_SIZE`, `ACK_DEHYDRATE_PARAM_SIZE`). Passing the full union size fails `CfExecute` and stalls the calling read thread.
+- Register `CF_CALLBACK_TYPE_CANCEL_FETCH_DATA` alongside `CF_CALLBACK_TYPE_FETCH_DATA`.
+
+## Dehydration (`CfDehydratePlaceholder`)
+
+- Register the Sync Root with `CF_HYDRATION_POLICY_MODIFIER_AUTO_DEHYDRATION_ALLOWED` and handle `CF_CALLBACK_TYPE_NOTIFY_DEHYDRATE` by acknowledging via `CfExecute(CF_OPERATION_TYPE_ACK_DEHYDRATE, STATUS_SUCCESS)`.
+- Open the target placeholder with `CreateFileW` using `FILE_GENERIC_WRITE`, exclusive share mode (`FILE_SHARE_MODE(0)`), and `FILE_FLAG_OPEN_NO_RECALL`. Using `CfOpenFileWithOplock(..., CF_OPEN_FILE_FLAG_EXCLUSIVE)` without write access or while OS cache holds handles can block indefinitely.
+
+## Provider isolation & hard-kill behavior
+
+- Derive `ProviderId` GUID and `SyncRootIdentity` deterministically from the normalized `sync_root` path so multiple sandboxes or roots never collide.
+- Hard-killing (`TerminateProcess`) a `mount` process while an in-flight `CfExecute` callback is active can leave a kernel `WaitReason=Executive` thread on that volume's `cldflt.sys` instance until reboot. Use `--stop-file` for graceful `CfDisconnectSyncRoot` shutdown in normal operation, and wait for OS read-ahead callbacks to settle before testing crash recovery.
+- Offline reads of an already-hydrated range must stay inside hydrated bounds (e.g., leaving trailing margin) or OS sequential read-ahead will cross into unhydrated bytes and block waiting for a provider.
+
+## GNU toolchain (`x86_64-pc-windows-gnu`) & Cargo dependencies
+
+- Keep `clap` with `default-features = false` (omitting `color` / `anstream`) so Cargo does not pull `windows-sys v0.101+` with `raw-dylib`, which invokes `dlltool.exe` and fails without an external MinGW binutils setup.
+- `windows v0.58` links via bundled `windows-targets` import libraries and builds cleanly with zero MSVC / Build Tools installed. Required features: `Win32_Foundation`, `Win32_Security`, `Win32_Storage_CloudFilters`, `Win32_Storage_FileSystem`, `Win32_System_IO`, `Win32_System_Threading`, `Win32_System_CorrelationVector`.
