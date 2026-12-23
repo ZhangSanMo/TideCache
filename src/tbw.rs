@@ -4,14 +4,39 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Tracks daily cumulative SSD hydration writes and enforces a TBW budget.
-/// When `daily_limit_bytes > 0` and today's writes reach the limit, FetchEngine
-/// automatically disables sequential read-ahead amplification while keeping
-/// foreground demand reads functional.
+/// Multi-stage SSD TBW protection level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TbwLevel {
+    /// Below soft threshold (< 70% of daily limit, or unlimited).
+    Normal,
+    /// Soft threshold reached (70%..100%): shrink read-ahead cap and double min residency.
+    Soft,
+    /// Hard daily budget reached (>= 100%): disable read-ahead, drop alignment to 4 KiB,
+    /// and freeze non-emergency eviction churn.
+    Hard,
+}
+
+impl TbwLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TbwLevel::Normal => "normal",
+            TbwLevel::Soft => "soft",
+            TbwLevel::Hard => "hard",
+        }
+    }
+}
+
+/// Tracks daily cumulative SSD hydration writes and enforces a multi-stage TBW budget.
+/// - Soft limit (70%): halves/shrinks sequential read-ahead and doubles min residency.
+/// - Hard limit (100%): disables read-ahead, drops alignment to 4 KiB cluster size,
+///   and freezes non-emergency eviction while keeping foreground demand reads functional.
 pub struct TbwBudget {
     daily_limit_bytes: u64,
+    soft_limit_bytes: u64,
     day_key: AtomicU64,
     today_bytes: AtomicU64,
+    session_bytes: AtomicU64,
+    soft_logged: AtomicBool,
     exceeded_logged: AtomicBool,
     state_file: Option<PathBuf>,
     persist_lock: Mutex<()>,
@@ -30,10 +55,15 @@ impl TbwBudget {
             }
         }
 
+        let soft_limit_bytes = daily_limit_bytes.saturating_mul(70) / 100;
+
         Self {
             daily_limit_bytes,
+            soft_limit_bytes,
             day_key: AtomicU64::new(today),
             today_bytes: AtomicU64::new(initial_bytes),
+            session_bytes: AtomicU64::new(0),
+            soft_logged: AtomicBool::new(false),
             exceeded_logged: AtomicBool::new(false),
             state_file,
             persist_lock: Mutex::new(()),
@@ -44,6 +74,8 @@ impl TbwBudget {
         if bytes == 0 {
             return;
         }
+        self.session_bytes.fetch_add(bytes, Ordering::Relaxed);
+
         let today = current_utc_day();
         let prev_day = self.day_key.load(Ordering::Relaxed);
         if today != prev_day {
@@ -53,36 +85,63 @@ impl TbwBudget {
                 .is_ok()
             {
                 self.today_bytes.store(0, Ordering::SeqCst);
+                self.soft_logged.store(false, Ordering::SeqCst);
                 self.exceeded_logged.store(false, Ordering::SeqCst);
             }
         }
 
         let new_total = self.today_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if self.daily_limit_bytes > 0 && new_total >= self.daily_limit_bytes {
-            if !self.exceeded_logged.swap(true, Ordering::SeqCst) {
-                eprintln!(
-                    "[TideCache][TBW] Daily SSD write budget reached ({:.2} MiB / {:.2} MiB): disabling sequential read-ahead",
-                    new_total as f64 / (1024.0 * 1024.0),
-                    self.daily_limit_bytes as f64 / (1024.0 * 1024.0),
-                );
-                self.persist();
+        if self.daily_limit_bytes > 0 {
+            if new_total >= self.daily_limit_bytes {
+                if !self.exceeded_logged.swap(true, Ordering::SeqCst) {
+                    eprintln!(
+                        "[TideCache][TBW][HARD] Daily SSD write budget reached ({:.2} MiB / {:.2} MiB): disabling read-ahead, dropping to 4 KiB align, freezing routine eviction",
+                        new_total as f64 / (1024.0 * 1024.0),
+                        self.daily_limit_bytes as f64 / (1024.0 * 1024.0),
+                    );
+                    self.persist();
+                }
+            } else if self.soft_limit_bytes > 0 && new_total >= self.soft_limit_bytes {
+                if !self.soft_logged.swap(true, Ordering::SeqCst) {
+                    eprintln!(
+                        "[TideCache][TBW][SOFT] 70% daily SSD budget reached ({:.2} MiB / {:.2} MiB): shrinking read-ahead to 64 KiB and doubling min residency",
+                        new_total as f64 / (1024.0 * 1024.0),
+                        self.daily_limit_bytes as f64 / (1024.0 * 1024.0),
+                    );
+                    self.persist();
+                }
             }
         }
     }
 
-    pub fn is_budget_exceeded(&self) -> bool {
+    pub fn level(&self) -> TbwLevel {
         if self.daily_limit_bytes == 0 {
-            return false;
+            return TbwLevel::Normal;
         }
         let today = current_utc_day();
         if today != self.day_key.load(Ordering::Relaxed) {
-            return false;
+            return TbwLevel::Normal;
         }
-        self.today_bytes.load(Ordering::Relaxed) >= self.daily_limit_bytes
+        let written = self.today_bytes.load(Ordering::Relaxed);
+        if written >= self.daily_limit_bytes {
+            TbwLevel::Hard
+        } else if self.soft_limit_bytes > 0 && written >= self.soft_limit_bytes {
+            TbwLevel::Soft
+        } else {
+            TbwLevel::Normal
+        }
+    }
+
+    pub fn is_budget_exceeded(&self) -> bool {
+        self.level() == TbwLevel::Hard
     }
 
     pub fn today_written(&self) -> u64 {
         self.today_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn session_written(&self) -> u64 {
+        self.session_bytes.load(Ordering::Relaxed)
     }
 
     pub fn daily_limit(&self) -> u64 {
@@ -98,7 +157,12 @@ impl TbwBudget {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = fs::write(p, content);
+            let tmp = p.with_extension("tmp");
+            if fs::write(&tmp, &content).is_ok() {
+                let _ = fs::rename(&tmp, p);
+            } else {
+                let _ = fs::write(p, content);
+            }
         }
     }
 }

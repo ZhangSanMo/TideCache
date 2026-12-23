@@ -4,6 +4,7 @@ mod eviction;
 mod fetch_engine;
 mod phase1_test;
 mod phase2_test;
+mod phase4_test;
 mod placeholder;
 mod poc;
 mod reconcile;
@@ -17,13 +18,15 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bench::run_bench;
 use crate::callback::CallbackContext;
 use crate::eviction::{run_eviction_cycle, AccessTracker, EvictionConfig};
+use crate::fetch_engine::DEFAULT_RANDOM_ALIGN_KB;
 use crate::phase1_test::run_phase1_test;
 use crate::phase2_test::run_phase2_test;
+use crate::phase4_test::run_phase4_test;
 use crate::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder, sync_placeholders,
 };
@@ -70,6 +73,8 @@ enum Commands {
         sync_root: PathBuf,
         #[arg(long, default_value_t = 4)]
         workers: usize,
+        #[arg(long, default_value_t = DEFAULT_RANDOM_ALIGN_KB)]
+        random_align_kb: u64,
         #[arg(long, default_value_t = false)]
         enable_writeback: bool,
         #[arg(long, default_value_t = 1500)]
@@ -88,14 +93,20 @@ enum Commands {
         high_watermark: u8,
         #[arg(long, default_value_t = 70)]
         low_watermark: u8,
+        #[arg(long, default_value_t = 95)]
+        emergency_watermark: u8,
         #[arg(long, default_value_t = 60)]
         min_residency_secs: u64,
+        #[arg(long, default_value_t = 30)]
+        never_cache_idle_secs: u64,
         #[arg(long, default_value_t = 1000)]
         freq_cooldown_ms: u64,
         #[arg(long, default_value_t = 0)]
         daily_tbw_budget_mb: u64,
         #[arg(long)]
         tbw_state_file: Option<PathBuf>,
+        #[arg(long)]
+        heat_state_file: Option<PathBuf>,
         #[arg(long)]
         rules_file: Option<PathBuf>,
         #[arg(long)]
@@ -128,6 +139,10 @@ enum Commands {
         sandbox_dir: PathBuf,
     },
     Phase2Test {
+        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
+        sandbox_dir: PathBuf,
+    },
+    Phase4Test {
         #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
         sandbox_dir: PathBuf,
     },
@@ -175,6 +190,7 @@ fn main() -> Result<()> {
             cold_store,
             sync_root,
             workers,
+            random_align_kb,
             enable_writeback,
             debounce_ms,
             verbose,
@@ -184,16 +200,29 @@ fn main() -> Result<()> {
             max_cache_mb,
             high_watermark,
             low_watermark,
+            emergency_watermark,
             min_residency_secs,
+            never_cache_idle_secs,
             freq_cooldown_ms,
             daily_tbw_budget_mb,
             tbw_state_file,
+            heat_state_file,
             rules_file,
             evict_trigger,
             evict_interval_secs,
         } => {
             let dirty_tracker = DirtyTracker::new();
             let access_tracker = Arc::new(AccessTracker::new(freq_cooldown_ms));
+            if let Some(ref hf) = heat_state_file {
+                let loaded = access_tracker.load_from_file(hf);
+                if verbose && loaded > 0 {
+                    eprintln!(
+                        "[TideCache][HEAT] Restored {} tracked entries from {}",
+                        loaded,
+                        hf.display()
+                    );
+                }
+            }
             let rules = Arc::new(match rules_file {
                 Some(ref p) => RuleEngine::from_toml_file(p)?,
                 None => RuleEngine::empty(),
@@ -207,6 +236,8 @@ fn main() -> Result<()> {
                 high_watermark_pct: high_watermark,
                 low_watermark_pct: low_watermark,
                 min_residency_secs,
+                never_cache_idle_secs,
+                emergency_watermark_pct: emergency_watermark,
             };
 
             let mut wb_service = if enable_writeback {
@@ -224,6 +255,7 @@ fn main() -> Result<()> {
             let ctx = CallbackContext::new(
                 cold_store.clone(),
                 workers,
+                random_align_kb,
                 dirty_tracker.clone(),
                 access_tracker.clone(),
                 rules.clone(),
@@ -232,8 +264,11 @@ fn main() -> Result<()> {
             );
             let conn = SyncConnection::connect(&sync_root, ctx)?;
             println!("Mounted Sync Root: {}", sync_root.display());
-            let mut last_reconcile = std::time::Instant::now();
-            let mut last_evict = std::time::Instant::now();
+            let mut last_reconcile = Instant::now();
+            let mut last_evict = Instant::now();
+            let mut last_full_scan = Instant::now();
+            let mut last_evict_hydrated_bytes = 0u64;
+
             loop {
                 if let Some(ref sf) = stop_file {
                     if sf.exists() {
@@ -245,7 +280,7 @@ fn main() -> Result<()> {
                     && last_reconcile.elapsed() >= Duration::from_secs(reconcile_interval_secs);
 
                 if trigger_fired || interval_fired {
-                    last_reconcile = std::time::Instant::now();
+                    last_reconcile = Instant::now();
                     let res = reconcile_cold_to_sync(
                         &cold_store,
                         &sync_root,
@@ -278,44 +313,70 @@ fn main() -> Result<()> {
                 }
 
                 let evict_trig_fired = evict_trigger.as_ref().map(|p| p.exists()).unwrap_or(false);
-                let evict_int_fired = evict_cfg.is_enabled()
+                let evict_int_due = (evict_cfg.is_enabled() || evict_cfg.never_cache_idle_secs > 0)
                     && evict_interval_secs > 0
                     && last_evict.elapsed() >= Duration::from_secs(evict_interval_secs);
 
-                if evict_trig_fired || evict_int_fired {
-                    last_evict = std::time::Instant::now();
+                // Delta-gated eviction scan: skip periodic directory crawls when zero new bytes
+                // were hydrated since last scan and no NeverCache file has gone idle (with a 5-min safety rescan).
+                let cur_session_hydrated = tbw.session_written();
+                let should_run_periodic = evict_int_due
+                    && (cur_session_hydrated != last_evict_hydrated_bytes
+                        || access_tracker.has_idle_never_cache(&rules, evict_cfg.never_cache_idle_secs)
+                        || last_full_scan.elapsed() >= Duration::from_secs(300));
+
+                if evict_trig_fired || should_run_periodic {
+                    last_evict = Instant::now();
+                    last_full_scan = Instant::now();
+                    last_evict_hydrated_bytes = cur_session_hydrated;
+
+                    let tbw_level = tbw.level();
                     let res = run_eviction_cycle(
                         &sync_root,
                         &evict_cfg,
                         &access_tracker,
                         &dirty_tracker,
                         &rules,
+                        tbw_level,
                         verbose,
                     );
+                    if let Ok(ref st) = res {
+                        if (st.evicted_files > 0 || st.region_evicted > 0)
+                            && heat_state_file.is_some()
+                        {
+                            if let Some(ref hf) = heat_state_file {
+                                let _ = access_tracker.save_to_file(hf);
+                            }
+                        }
+                    }
                     if let Some(ref trig) = evict_trigger {
                         if evict_trig_fired {
                             let _ = std::fs::remove_file(trig);
                             let done_path = trig.with_extension("done");
-                            let seq_coal = conn
-                                .context()
-                                .fetch_engine
-                                .stats()
-                                .seq_coalesced
-                                .load(Ordering::Relaxed);
+                            let fstats = conn.context().fetch_engine.stats();
+                            let seq_coal = fstats.seq_coalesced.load(Ordering::Relaxed);
+                            let waf = fstats.waf();
+                            let ghost_hits = access_tracker.ghost_hits.load(Ordering::Relaxed);
                             let msg = match &res {
                                 Ok(st) => format!(
-                                    "OK triggered={} before={} after={} evicted={} reclaimed={} pinned={} dirty={} residency={} seq_coalesced={} tbw_written={} tbw_exceeded={}",
+                                    "OK triggered={} before={} after={} evicted={} region_evicted={} nc_idle_evicted={} reclaimed={} pinned={} dirty={} residency={} tbw_frozen={} seq_coalesced={} tbw_written={} tbw_exceeded={} tbw_level={} waf={:.2} ghost_hits={}",
                                     st.triggered,
                                     st.total_physical_before,
                                     st.total_physical_after,
                                     st.evicted_files,
+                                    st.region_evicted,
+                                    st.nc_idle_evicted,
                                     st.bytes_reclaimed,
                                     st.skipped_pinned,
                                     st.skipped_dirty,
                                     st.skipped_residency,
+                                    st.skipped_tbw_frozen,
                                     seq_coal,
                                     tbw.today_written(),
                                     tbw.is_budget_exceeded(),
+                                    tbw.level().as_str(),
+                                    waf,
+                                    ghost_hits,
                                 ),
                                 Err(e) => format!("ERR {:#}", e),
                             };
@@ -324,11 +385,13 @@ fn main() -> Result<()> {
                     }
                     if verbose {
                         if let Ok(st) = res {
-                            if st.triggered {
+                            if st.triggered || st.nc_idle_evicted > 0 {
                                 eprintln!("[TideCache][EVICT] {:?}", st);
                             }
                         }
                     }
+                } else if evict_int_due {
+                    last_evict = Instant::now();
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -336,17 +399,23 @@ fn main() -> Result<()> {
             // Drain fetch engine before disconnecting so no IRP is left dangling
             conn.context().fetch_engine.shutdown();
             tbw.persist();
+            if let Some(ref hf) = heat_state_file {
+                let _ = access_tracker.save_to_file(hf);
+            }
             let summary = conn.context().fetch_engine.stats().summary();
             if let Some(ref mut wb) = wb_service {
                 wb.stop();
             }
             conn.disconnect()?;
             println!(
-                "Disconnected Sync Root cleanly: {} | {} | tbw_today={} B (limit={} B)",
+                "Disconnected Sync Root cleanly: {} | {} | tbw_today={} B (limit={} B, level={}) | ghost_hits={} churn={}",
                 sync_root.display(),
                 summary,
                 tbw.today_written(),
                 tbw.daily_limit(),
+                tbw.level().as_str(),
+                access_tracker.ghost_hits.load(Ordering::Relaxed),
+                access_tracker.rehydration_churn.load(Ordering::Relaxed),
             );
         }
         Commands::Dehydrate {
@@ -382,6 +451,9 @@ fn main() -> Result<()> {
         }
         Commands::Phase2Test { sandbox_dir } => {
             run_phase2_test(&sandbox_dir)?;
+        }
+        Commands::Phase4Test { sandbox_dir } => {
+            run_phase4_test(&sandbox_dir)?;
         }
         Commands::Bench {
             cold_sandbox,

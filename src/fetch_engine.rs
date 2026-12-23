@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::mem::size_of;
@@ -17,10 +17,13 @@ use windows::Win32::Storage::CloudFilters::{
 
 use crate::eviction::AccessTracker;
 use crate::rules::{CachePolicy, RuleEngine};
-use crate::tbw::TbwBudget;
+use crate::tbw::{TbwBudget, TbwLevel};
 
-pub const ALIGN_SIZE: u64 = 64 * 1024; // 64 KiB HDD-friendly alignment
-pub const MAX_READAHEAD_BYTES: u64 = 1024 * 1024; // 1 MiB TBW-safe hard cap
+pub const CLUSTER_ALIGN_SIZE: u64 = 4 * 1024; // 4 KiB NTFS cluster (zero alignment waste)
+pub const SEQ_ALIGN_SIZE: u64 = 64 * 1024; // 64 KiB HDD-friendly sequential alignment
+pub const DEFAULT_RANDOM_ALIGN_KB: u64 = 16; // 16 KiB default random read alignment (4x less WAF than 64 KiB)
+pub const MAX_READAHEAD_BYTES: u64 = 256 * 1024; // 256 KiB TBW-safe hard cap (prevents OS+CFAPI readahead feedback amplification)
+pub const SOFT_MAX_READAHEAD_BYTES: u64 = 64 * 1024; // 64 KiB cap (Soft TBW >= 70%)
 const TRANSFER_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per CfExecute call
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
@@ -36,6 +39,7 @@ pub struct FetchJob {
     pub request_key: i64,
     pub required_offset: u64,
     pub required_len: u64,
+    pub submit_seq: u64,
 }
 
 #[derive(Default)]
@@ -49,19 +53,36 @@ pub struct FetchStats {
     pub total_requests: AtomicU64,
     pub aligned_requests: AtomicU64,
     pub seq_coalesced: AtomicU64,
+    pub requested_bytes: AtomicU64,
     pub bytes_transferred: AtomicU64,
+    pub in_flight_deduped: AtomicU64,
+    pub in_flight_canceled_bytes: AtomicU64,
     pub errors: AtomicU64,
     pub cancellations: AtomicU64,
 }
 
 impl FetchStats {
+    pub fn waf(&self) -> f64 {
+        let req = self.requested_bytes.load(Ordering::Relaxed);
+        let xfer = self.bytes_transferred.load(Ordering::Relaxed);
+        if req == 0 {
+            1.0
+        } else {
+            xfer as f64 / req as f64
+        }
+    }
+
     pub fn summary(&self) -> String {
         format!(
-            "requests={} aligned={} seq_coalesced={} bytes={} errors={} cancels={}",
+            "requests={} aligned={} seq_coalesced={} req_bytes={} xfer_bytes={} waf={:.2}x dedup={} cancel_saved={} errors={} cancels={}",
             self.total_requests.load(Ordering::Relaxed),
             self.aligned_requests.load(Ordering::Relaxed),
             self.seq_coalesced.load(Ordering::Relaxed),
+            self.requested_bytes.load(Ordering::Relaxed),
             self.bytes_transferred.load(Ordering::Relaxed),
+            self.waf(),
+            self.in_flight_deduped.load(Ordering::Relaxed),
+            self.in_flight_canceled_bytes.load(Ordering::Relaxed),
             self.errors.load(Ordering::Relaxed),
             self.cancellations.load(Ordering::Relaxed),
         )
@@ -72,13 +93,23 @@ struct SharedState {
     queue: VecDeque<FetchJob>,
     shutting_down: bool,
     seq_map: HashMap<String, SeqTracker>,
-    in_flight: HashSet<(String, u64, u64)>,
+    /// Active worker transfer ranges: (worker_slot_id, rel_path, start, end)
+    in_flight: Vec<(u64, String, u64, u64)>,
+    next_flight_id: u64,
+    /// Shared monotonic sequence counter ordering submit() vs cancel_range() so a
+    /// stale CANCEL_FETCH_DATA can never abort a newer FETCH_DATA on the same TransferKey.
+    event_seq: u64,
+    /// Recent CANCEL_FETCH_DATA ranges to abort in-flight speculative chunks mid-loop:
+    /// (transfer_key, cancel_start, cancel_end, cancel_event_seq, timestamp)
+    canceled_ranges: Vec<(i64, u64, u64, u64, Instant)>,
 }
 
 pub struct FetchEngine {
     cold_store: PathBuf,
+    random_align_bytes: u64,
     verbose: bool,
     state: Arc<(Mutex<SharedState>, Condvar)>,
+    has_active_cancels: AtomicBool,
     stats: Arc<FetchStats>,
     access_tracker: Arc<AccessTracker>,
     rules: Arc<RuleEngine>,
@@ -91,18 +122,26 @@ impl FetchEngine {
     pub fn new(
         cold_store: PathBuf,
         num_workers: usize,
+        random_align_kb: u64,
         access_tracker: Arc<AccessTracker>,
         rules: Arc<RuleEngine>,
         tbw: Arc<TbwBudget>,
         verbose: bool,
     ) -> Arc<Self> {
         let num_workers = num_workers.clamp(1, 8);
+        // Clamp random alignment to [4 KiB, 64 KiB] on 4 KiB cluster boundaries
+        let clamped_kb = random_align_kb.clamp(4, 64);
+        let random_align_bytes = ((clamped_kb + 3) / 4) * 4 * 1024;
+
         let state = Arc::new((
             Mutex::new(SharedState {
                 queue: VecDeque::new(),
                 shutting_down: false,
                 seq_map: HashMap::new(),
-                in_flight: HashSet::new(),
+                in_flight: Vec::new(),
+                next_flight_id: 1,
+                event_seq: 1,
+                canceled_ranges: Vec::new(),
             }),
             Condvar::new(),
         ));
@@ -110,8 +149,10 @@ impl FetchEngine {
 
         let engine = Arc::new(Self {
             cold_store,
+            random_align_bytes,
             verbose,
             state,
+            has_active_cancels: AtomicBool::new(false),
             stats,
             access_tracker,
             rules,
@@ -138,30 +179,72 @@ impl FetchEngine {
         &self.stats
     }
 
-    pub fn submit(&self, job: FetchJob) -> bool {
+    pub fn submit(&self, mut job: FetchJob) -> bool {
         let (lock, cv) = &*self.state;
         let mut guard = lock.lock().unwrap();
         if guard.shutting_down {
             return false;
         }
+        guard.event_seq = guard.event_seq.saturating_add(1);
+        job.submit_seq = guard.event_seq;
         guard.queue.push_back(job);
         cv.notify_one();
         true
     }
 
-    /// Cancel queued FETCH_DATA jobs matching exact (TransferKey, offset, len) range.
+    /// Cancel queued FETCH_DATA jobs matching exact (TransferKey, offset, len) range,
+    /// AND record the cancel range with a monotonic sequence number so any in-flight
+    /// worker submitted *before* this cancel aborts remaining speculative chunks.
     /// Note: RequestKey is 0 for FETCH_DATA on Windows 10, so never match by RequestKey.
     pub fn cancel_range(&self, transfer_key: i64, cancel_offset: u64, cancel_len: u64) {
         let cancel_end = cancel_offset.saturating_add(cancel_len);
+        let now = Instant::now();
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap();
+        guard.event_seq = guard.event_seq.saturating_add(1);
+        let cancel_seq = guard.event_seq;
         guard.queue.retain(|j| {
             let job_end = j.required_offset.saturating_add(j.required_len);
             !(j.transfer_key == transfer_key
                 && j.required_offset >= cancel_offset
                 && job_end <= cancel_end)
         });
+        guard
+            .canceled_ranges
+            .retain(|(_, _, _, _, ts)| now.duration_since(*ts) < Duration::from_secs(5));
+        if guard.canceled_ranges.len() >= 64 {
+            guard.canceled_ranges.remove(0);
+        }
+        guard
+            .canceled_ranges
+            .push((transfer_key, cancel_offset, cancel_end, cancel_seq, now));
+        self.has_active_cancels.store(true, Ordering::Release);
         self.stats.cancellations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn is_chunk_canceled(
+        &self,
+        transfer_key: i64,
+        submit_seq: u64,
+        chunk_start: u64,
+        chunk_end: u64,
+    ) -> bool {
+        if !self.has_active_cancels.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = Instant::now();
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        guard
+            .canceled_ranges
+            .retain(|(_, _, _, _, ts)| now.duration_since(*ts) < Duration::from_secs(5));
+        if guard.canceled_ranges.is_empty() {
+            self.has_active_cancels.store(false, Ordering::Release);
+            return false;
+        }
+        guard.canceled_ranges.iter().any(|&(tk, cs, ce, cseq, _)| {
+            tk == transfer_key && cseq > submit_seq && chunk_start >= cs && chunk_end <= ce
+        })
     }
 
     /// Stop accepting new jobs and wait for all queued/in-flight transfers to complete.
@@ -204,6 +287,10 @@ impl FetchEngine {
             };
 
             self.stats.total_requests.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .requested_bytes
+                .fetch_add(job.required_len, Ordering::Relaxed);
+
             if let Err(err) = self.execute_fetch(&job, &mut transfer_buf, &mut handle_cache) {
                 // 0x8007018E = HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_REQUEST_CANCELED):
                 // Normal kernel cancellation during concurrent/overlapping read-ahead.
@@ -233,60 +320,120 @@ impl FetchEngine {
         }
     }
 
-    fn plan_aligned_range(&self, rel_path: &str, req_offset: u64, req_len: u64, file_size: u64) -> (u64, u64) {
+    /// Plan aligned hydration range with adaptive SSD-wear-aware alignment, tiered TBW
+    /// read-ahead caps, and in-flight speculative tail deduplication.
+    /// Returns `(flight_id, aligned_start, final_len)`.
+    fn plan_and_register_flight(
+        &self,
+        rel_path: &str,
+        req_offset: u64,
+        req_len: u64,
+        file_size: u64,
+    ) -> (u64, u64, u64) {
         if file_size == 0 || req_offset >= file_size {
-            return (req_offset, req_len);
+            let (lock, _) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            let id = guard.next_flight_id;
+            guard.next_flight_id += 1;
+            return (id, req_offset, req_len);
         }
 
-        // Align down to 64 KiB boundary; align end up to 64 KiB (clamped to EOF)
-        let aligned_start = (req_offset / ALIGN_SIZE) * ALIGN_SIZE;
+        let policy = self.rules.evaluate(rel_path);
+        let tbw_level = self.tbw.level();
         let req_end = req_offset.saturating_add(req_len).min(file_size);
-        let mut aligned_end = req_end.div_ceil(ALIGN_SIZE).saturating_mul(ALIGN_SIZE).min(file_size);
 
-        // Sequential stream detection with TBW-safe 1 MiB readahead cap.
-        // Disabled for NeverCache files or once daily TBW write budget is exceeded.
-        let suppress_readahead =
-            self.rules.evaluate(rel_path) == CachePolicy::NeverCache || self.tbw.is_budget_exceeded();
+        let max_ra = if policy == CachePolicy::NeverCache || tbw_level == TbwLevel::Hard {
+            0
+        } else if tbw_level == TbwLevel::Soft {
+            SOFT_MAX_READAHEAD_BYTES
+        } else {
+            MAX_READAHEAD_BYTES
+        };
 
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap();
-        let entry = guard.seq_map.entry(rel_path.to_string()).or_default();
-        let is_seq = req_offset >= entry.last_end.saturating_sub(ALIGN_SIZE)
-            && req_offset <= entry.last_end.saturating_add(ALIGN_SIZE);
 
-        if is_seq && !suppress_readahead {
-            entry.streak = entry.streak.saturating_add(1);
-            if entry.streak >= 2 {
-                let extra = match entry.streak {
-                    2 => 256 * 1024,
-                    3 => 512 * 1024,
-                    _ => MAX_READAHEAD_BYTES,
-                };
-                let max_end = aligned_start
-                    .saturating_add(req_len.max(ALIGN_SIZE))
-                    .saturating_add(extra)
-                    .min(aligned_start.saturating_add(MAX_READAHEAD_BYTES + req_len))
-                    .min(file_size);
-                // Keep extra readahead strictly capped at MAX_READAHEAD_BYTES above aligned_end
-                let capped_end = aligned_end
-                    .saturating_add(extra.min(MAX_READAHEAD_BYTES))
-                    .min(max_end)
-                    .min(file_size);
-                if capped_end > aligned_end {
-                    aligned_end = capped_end;
-                    self.stats.seq_coalesced.fetch_add(1, Ordering::Relaxed);
+        let (is_seq, streak) = {
+            let entry = guard.seq_map.entry(rel_path.to_string()).or_default();
+            let seq = req_offset >= entry.last_end.saturating_sub(SEQ_ALIGN_SIZE)
+                && req_offset <= entry.last_end.saturating_add(SEQ_ALIGN_SIZE);
+            if seq && max_ra > 0 {
+                entry.streak = entry.streak.saturating_add(1);
+            } else {
+                entry.streak = 1;
+            }
+            (seq && max_ra > 0, entry.streak)
+        };
+
+        // Adaptive alignment:
+        // - NeverCache or TBW Hard: 4 KiB exact NTFS cluster (eliminates 16x random WAF)
+        // - Sequential stream (streak >= 2): 64 KiB HDD-optimal alignment
+        // - Random first read (streak == 1): configurable random_align_bytes (default 16 KiB)
+        let align_size = if policy == CachePolicy::NeverCache || tbw_level == TbwLevel::Hard {
+            CLUSTER_ALIGN_SIZE
+        } else if is_seq && streak >= 2 {
+            SEQ_ALIGN_SIZE
+        } else {
+            self.random_align_bytes
+        };
+
+        let aligned_start = (req_offset / align_size) * align_size;
+        let base_aligned_end = req_end
+            .div_ceil(align_size)
+            .saturating_mul(align_size)
+            .min(file_size);
+        let mut aligned_end = base_aligned_end;
+
+        if is_seq && streak >= 2 && max_ra > 0 {
+            // Proportional + bounded read-ahead: scale with requested length (<= 2x req_len)
+            // so small 4 KiB kernel callbacks never trigger 256x runaway hydration feedback loops.
+            let streak_cap = match streak {
+                2 => (64 * 1024).min(max_ra),
+                3 => (128 * 1024).min(max_ra),
+                _ => max_ra,
+            };
+            let proportional = req_len.saturating_mul(2).min(streak_cap);
+            let extra = (proportional / CLUSTER_ALIGN_SIZE) * CLUSTER_ALIGN_SIZE;
+            let capped_end = aligned_end.saturating_add(extra).min(file_size);
+            if capped_end > aligned_end {
+                aligned_end = capped_end;
+                self.stats.seq_coalesced.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // In-flight overlap trimming: never trim below base_aligned_end (required range),
+        // but trim speculative read-ahead tail if another worker is already hydrating it.
+        if aligned_end > base_aligned_end {
+            let mut trimmed_end = aligned_end;
+            for (_, other_path, other_s, other_e) in &guard.in_flight {
+                if other_path == rel_path && *other_e > base_aligned_end && *other_s < trimmed_end {
+                    let candidate = (*other_s).max(base_aligned_end);
+                    if candidate < trimmed_end {
+                        trimmed_end = candidate;
+                    }
                 }
             }
-        } else {
-            entry.streak = 1;
+            if trimmed_end < aligned_end {
+                aligned_end = trimmed_end;
+                self.stats.in_flight_deduped.fetch_add(1, Ordering::Relaxed);
+            }
         }
-        entry.last_end = aligned_end;
+
+        if let Some(entry) = guard.seq_map.get_mut(rel_path) {
+            entry.last_end = aligned_end;
+        }
+
+        let flight_id = guard.next_flight_id;
+        guard.next_flight_id += 1;
+        guard
+            .in_flight
+            .push((flight_id, rel_path.to_string(), aligned_start, aligned_end));
 
         let final_len = aligned_end.saturating_sub(aligned_start);
-        if final_len >= req_len && (aligned_start % ALIGN_SIZE == 0) {
+        if final_len >= req_len && (aligned_start % align_size == 0) {
             self.stats.aligned_requests.fetch_add(1, Ordering::Relaxed);
         }
-        (aligned_start, final_len)
+        (flight_id, aligned_start, final_len)
     }
 
     fn execute_fetch(
@@ -295,7 +442,6 @@ impl FetchEngine {
         transfer_buf: &mut [u8],
         handle_cache: &mut HashMap<String, (File, u64, Instant)>,
     ) -> Result<()> {
-        self.access_tracker.record_fetch(&job.rel_path);
         let source_path = self.cold_store.join(&job.rel_path);
         let now = Instant::now();
         let req_end = job.required_offset.saturating_add(job.required_len);
@@ -318,19 +464,16 @@ impl FetchEngine {
         let (file, file_size, _) = handle_cache.get_mut(&job.rel_path).unwrap();
         let file_size = *file_size;
 
-        let (start, total_len) = self.plan_aligned_range(
+        let (flight_id, start, total_len) = self.plan_and_register_flight(
             &job.rel_path,
             job.required_offset,
             job.required_len,
             file_size,
         );
 
-        let key = (job.rel_path.clone(), start, total_len);
-        {
-            let (lock, _) = &*self.state;
-            let mut guard = lock.lock().unwrap();
-            guard.in_flight.insert(key.clone());
-        }
+        // Record both file-level and 16 MiB region-level heat for S3-FIFO / partial dehydration
+        self.access_tracker
+            .record_fetch_range(&job.rel_path, start, total_len, file_size);
 
         let res = (|| -> Result<()> {
             if self.verbose {
@@ -346,6 +489,26 @@ impl FetchEngine {
 
             while remaining > 0 {
                 let to_read = (remaining as usize).min(transfer_buf.len());
+                let chunk_end = current_offset.saturating_add(to_read as u64);
+
+                // Mid-transfer cancellation check (only for speculative tail chunks beyond
+                // required_end, and only from a CANCEL_FETCH_DATA newer than submit_seq).
+                let req_end = job.required_offset.saturating_add(job.required_len);
+                if current_offset >= req_end
+                    && self.is_chunk_canceled(
+                        job.transfer_key,
+                        job.submit_seq,
+                        current_offset,
+                        chunk_end,
+                    )
+                {
+                    self.stats
+                        .in_flight_canceled_bytes
+                        .fetch_add(remaining, Ordering::Relaxed);
+                    self.stats.cancellations.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+
                 let mut filled = 0usize;
                 while filled < to_read {
                     let n = file.read(&mut transfer_buf[filled..to_read])?;
@@ -402,7 +565,7 @@ impl FetchEngine {
         {
             let (lock, _) = &*self.state;
             let mut guard = lock.lock().unwrap();
-            guard.in_flight.remove(&key);
+            guard.in_flight.retain(|(id, _, _, _)| *id != flight_id);
         }
 
         res

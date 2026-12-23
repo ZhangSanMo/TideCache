@@ -309,6 +309,8 @@ pub fn flush_one_file(
     );
     let tmp_path = cold_path.with_file_name(tmp_name);
 
+    let src_mtime = fs::metadata(&sync_path).ok().and_then(|m| m.modified().ok());
+
     {
         let mut src = File::open(&sync_path)
             .with_context(|| format!("failed to open dirty sync file {}", sync_path.display()))?;
@@ -321,6 +323,12 @@ pub fn flush_one_file(
                 break;
             }
             dst.write_all(&buf[..n])?;
+        }
+        // Preserve SSD file's LastWriteTime on the HDD copy so subsequent reconcile
+        // passes do not mistake the freshly flushed file for an external HDD update
+        // and falsely dehydrate it (eliminating 2x writeback->rehydrate amplification).
+        if let Some(mtime) = src_mtime {
+            let _ = dst.set_modified(mtime);
         }
         dst.sync_all()?;
     }

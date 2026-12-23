@@ -32,6 +32,7 @@ impl CallbackContext {
     pub fn new(
         cold_store: PathBuf,
         num_workers: usize,
+        random_align_kb: u64,
         dirty_tracker: Arc<DirtyTracker>,
         access_tracker: Arc<AccessTracker>,
         rules: Arc<RuleEngine>,
@@ -41,6 +42,7 @@ impl CallbackContext {
         let fetch_engine = FetchEngine::new(
             cold_store,
             num_workers,
+            random_align_kb,
             access_tracker,
             Arc::clone(&rules),
             tbw,
@@ -110,6 +112,7 @@ pub unsafe extern "system" fn fetch_data_callback(
             request_key: info.RequestKey,
             required_offset,
             required_len,
+            submit_seq: 0,
         };
 
         if !ctx.fetch_engine.submit(job) {

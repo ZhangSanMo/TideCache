@@ -4,7 +4,7 @@
 
 - **零自定义内核驱动、零 UAC 提权**：直接依托原生 `cldflt.sys` 与 NTFS 稀疏占位符，规避驱动签名与反作弊拦截。
 - **字节区间级局部水合（Partial Hydration）**：大体积资源包（如 10–50 GB `.pak`）仅将实际读取的热区间水合到 SSD，其余区间保持稀疏空洞。
-- **HDD 为唯一真相源 & 保护 SSD TBW**：内置 S3-FIFO 防扫盘淘汰、迟滞水位控制、最小驻留时间、每日 SSD 写入预算（超限自动关闭顺序预读）、Pin/Never-Cache 规则以及脏文件双保险回写。
+- **HDD 为唯一真相源 & 保护 SSD TBW**：内置 S3-FIFO（含 Ghost 队列与 `16 MiB` 局部脱水）、HDD 侧热度持久化、`NeverCache` 空闲主动回收、自适应 `4K/16K/64K` 对齐、等比预读上限、分级 TBW 熔断（70% 软限 / 100% 硬限）、`NOT_CONTENT_INDEXED` 防索引以及脏文件双保险回写。
 
 ## 环境要求
 
@@ -26,13 +26,18 @@ cargo build --release
   --cold-store F:\Games `
   --sync-root E:\TideCacheRoot `
   --workers 4 `
+  --random-align-kb 16 `
   --enable-writeback `
   --reconcile-interval-secs 60 `
   --max-cache-mb 51200 `
   --high-watermark 85 `
   --low-watermark 70 `
+  --emergency-watermark 95 `
   --min-residency-secs 120 `
+  --never-cache-idle-secs 30 `
   --daily-tbw-budget-mb 20480 `
+  --tbw-state-file F:\Games\.tidecache_tbw.state `
+  --heat-state-file F:\Games\.tidecache_heat.state `
   --rules-file .\rules.example.toml
 ```
 
@@ -49,10 +54,11 @@ cargo build --release
 ## 集成验收与基准命令
 
 ```powershell
-# Phase 0 / Phase 1 / Phase 2 自动化门禁验收（严格限定在 .sandbox 目录内）
+# Phase 0 / Phase 1 / Phase 2 / Phase 4 自动化门禁验收（严格限定在 .sandbox 目录内）
 .\target\release\tidecache.exe poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024
 .\target\release\tidecache.exe phase1-test --sandbox-dir E:\TideCache\.sandbox_poc
 .\target\release\tidecache.exe phase2-test --sandbox-dir E:\TideCache\.sandbox_poc
+.\target\release\tidecache.exe phase4-test --sandbox-dir E:\TideCache\.sandbox_poc
 
 # Phase 3 真实磁盘基准测试（自动清理临时沙盒）
 .\target\release\tidecache.exe bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256

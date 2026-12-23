@@ -4,15 +4,15 @@ Non-obvious design contracts shared across modules. Consult before changing I/O,
 
 ## Read & hydration path (`callback.rs` → `fetch_engine.rs`)
 
-- **FFI isolation**: Every `cldflt.sys` callback wraps its body in `catch_unwind` and dispatches work onto the bounded worker pool (`FetchEngine`) so kernel callbacks return immediately.
+- **FFI isolation & ordered cancellation**: Every `cldflt.sys` callback wraps its body in `catch_unwind` and dispatches work onto the bounded worker pool (`FetchEngine`). `submit()` and `cancel_range()` share a monotonic `event_seq`; mid-transfer abort only skips **speculative tail chunks** beyond `required_end` for cancels newer than `job.submit_seq`, ensuring reused `TransferKey` values never stall fresh `FETCH_DATA` requests.
 - **Per-worker pooling**: Each HDD worker owns a reusable `512 KiB` transfer buffer and a bounded open-handle cache (`<= 16` handles, `2 s` TTL + EOF check) to avoid per-request allocation and `CreateFileW` churn while staying fresh across file updates.
-- **TBW-bounded read-ahead**: Requests align to `64 KiB`; sequential streaks coalesce up to `1 MiB` extra. Read-ahead disables automatically for `NeverCache` files (`rules.rs`) and whenever `TbwBudget::is_budget_exceeded()` is true (`tbw.rs`).
+- **Adaptive alignment & proportional TBW-bounded read-ahead**: Random first reads align to `--random-align-kb` (default `16 KiB`), sequential streaks (`streak >= 2`) align to `64 KiB` with proportional read-ahead (`<= 2× req_len`, capped at `256 KiB` in Normal / `64 KiB` in Soft TBW); `NeverCache` files (`rules.rs`) and Hard TBW mode (`tbw.rs`) drop alignment to `4 KiB` (NTFS cluster) with zero read-ahead. Active `in_flight` ranges trim overlapping speculative tails, and the `512 KiB` transfer loop aborts mid-transfer on `CANCEL_FETCH_DATA`.
 - **Graceful drain**: `mount` calls `FetchEngine::shutdown()` before `WritebackService::stop()` and `CfDisconnectSyncRoot` so no in-flight IRP is orphaned in `cldflt.sys`.
 
 ## Write-back & dual-guard dirty protection (`writeback.rs`, `placeholder.rs`, `callback.rs`)
 
 - **Dirty detection**: `ReadDirectoryChangesW` watches the Sync Root and marks files dirty only when kernel `CF_IN_SYNC_STATE != IN_SYNC` (ignoring hydration writes performed by `cldflt.sys`).
-- **Atomic flush**: After `--debounce-ms`, dirty files stream to `.<name>.tidecache.tmp` on HDD, `sync_all()`, atomically rename over the cold target, and restore `InSync` (via `CfSetInSyncState`, or `CfConvertToPlaceholder` for newly created plain files).
+- **Atomic flush**: After `--debounce-ms`, dirty files stream to `.<name>.tidecache.tmp` on HDD, preserve the SSD file's `LastWriteTime` (`File::set_modified`) before `sync_all()` + atomic rename (preventing false `reconcile` dehydration), and restore `InSync` (via `CfSetInSyncState`, or `CfConvertToPlaceholder` for newly created plain files).
 - **Dual-guard dehydration**: Both `safe_dehydrate_placeholder` (user-mode eviction) and `notify_dehydrate_callback` (kernel callback) refuse dehydration if a file is tracked dirty, `NotInSync`, or matched by `[pin]`.
 
 ## Live reconcile (`reconcile.rs`, `main.rs`)
@@ -22,6 +22,8 @@ Non-obvious design contracts shared across modules. Consult before changing I/O,
 
 ## Watermark eviction & S3-FIFO (`eviction.rs`, `rules.rs`, `tbw.rs`)
 
-- **Real physical accounting**: Quota checks sum `GetCompressedFileSizeW` across the Sync Root; eviction triggers at `high_watermark` and stops at `low_watermark`.
-- **Burst-coalesced S3-FIFO**: `AccessTracker` promotes a file from `Small` to `Main` only when re-accessed after `--freq-cooldown-ms`, keeping one-hit sequential scans in `Small`. Eviction order: `NeverCache` → `Small` → `Main` (lowest `freq`, oldest access first), skipping `Pin`, dirty/`NotInSync`, and files younger than `--min-residency-secs`.
+- **Real physical accounting & delta-gated scans**: Periodic eviction skips full `GetCompressedFileSizeW` directory walks when zero new bytes were hydrated since the last scan and no `NeverCache` file is idle (with a 5-min safety rescan). Watermark eviction triggers at `high_watermark` and stops at `low_watermark`.
+- **Proactive `NeverCache` & region-level S3-FIFO**: `NeverCache` files dehydrate proactively after `--never-cache-idle-secs` (even below high watermark). Large files (`>= 64 MiB`) track `16 MiB` region heat and dehydrate cold regions partially via `CfDehydratePlaceholder(offset, len)` without wiping hot regions. `AccessTracker` includes a bounded Ghost queue (re-accessed evicted items promote straight to `Main`) and optional HDD-side heat persistence (`--heat-state-file`).
+- **Tiered TBW protection**: `TbwBudget` applies 70% Soft throttling (`64 KiB` read-ahead cap, `2× min_residency_secs`) and 100% Hard throttling (`4 KiB` alignment, zero read-ahead, routine eviction frozen below `--emergency-watermark`).
+- **Anti-indexer guard**: Newly created placeholders set `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` via `SetFileAttributesW` to block Windows Search Indexer silent hydration.
 - **Rule precedence**: `[pin]` always overrides `[never_cache]` when a path matches both (`rules.example.toml`).

@@ -15,10 +15,11 @@ use windows::Win32::Storage::CloudFilters::{
     CF_UPDATE_FLAG_MARK_IN_SYNC,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetCompressedFileSizeW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_BASIC_INFO, FILE_FLAG_OPEN_NO_RECALL, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-    INVALID_FILE_SIZE, OPEN_EXISTING,
+    CreateFileW, GetCompressedFileSizeW, GetFileAttributesW, SetFileAttributesW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+    FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, OPEN_EXISTING,
 };
 
 use crate::sync_root::to_wide;
@@ -30,6 +31,7 @@ pub struct SyncStats {
 }
 
 pub fn sync_placeholders(cold_store: &Path, sync_root: &Path) -> Result<SyncStats> {
+    mark_not_content_indexed(sync_root);
     let mut stats = SyncStats {
         dirs_created: 0,
         files_created: 0,
@@ -92,7 +94,7 @@ pub fn create_dir_placeholder(
                 LastAccessTime: meta.last_access_time() as i64,
                 LastWriteTime: meta.last_write_time() as i64,
                 ChangeTime: meta.last_write_time() as i64,
-                FileAttributes: FILE_ATTRIBUTE_DIRECTORY.0,
+                FileAttributes: (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0,
             },
             FileSize: 0,
         },
@@ -120,6 +122,7 @@ pub fn create_dir_placeholder(
             create_info[0].Result
         );
     }
+    mark_not_content_indexed(&parent_sync_dir.join(file_name));
     Ok(())
 }
 
@@ -141,7 +144,7 @@ pub fn create_file_placeholder(
                 LastAccessTime: meta.last_access_time() as i64,
                 LastWriteTime: meta.last_write_time() as i64,
                 ChangeTime: meta.last_write_time() as i64,
-                FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+                FileAttributes: (FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0,
             },
             FileSize: meta.len() as i64,
         },
@@ -168,7 +171,24 @@ pub fn create_file_placeholder(
             create_info[0].Result
         );
     }
+    mark_not_content_indexed(&parent_sync_dir.join(file_name));
     Ok(())
+}
+
+/// Set `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` via Win32 `SetFileAttributesW` because
+/// `CfCreatePlaceholders` strips this bit from `CF_FS_METADATA.BasicInfo.FileAttributes`.
+/// Prevents Windows Search Indexer from crawling and silently hydrating placeholders.
+pub fn mark_not_content_indexed(path: &Path) {
+    let path_wide = to_wide(path);
+    unsafe {
+        let cur = GetFileAttributesW(PCWSTR(path_wide.as_ptr()));
+        if cur != INVALID_FILE_ATTRIBUTES && (cur & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0) == 0 {
+            let _ = SetFileAttributesW(
+                PCWSTR(path_wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(cur | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0),
+            );
+        }
+    }
 }
 
 /// Query kernel Cloud Files placeholder InSync state without triggering hydration.
@@ -284,7 +304,7 @@ pub fn update_placeholder_from_cold(
             LastAccessTime: meta.last_access_time() as i64,
             LastWriteTime: meta.last_write_time() as i64,
             ChangeTime: meta.last_write_time() as i64,
-            FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+            FileAttributes: (FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0,
         },
         FileSize: meta.len() as i64,
     };

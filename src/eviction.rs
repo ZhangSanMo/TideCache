@@ -1,7 +1,8 @@
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,15 @@ use crate::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder,
 };
 use crate::rules::{CachePolicy, RuleEngine};
+use crate::tbw::TbwLevel;
 use crate::writeback::DirtyTracker;
+
+/// Region granularity for partial dehydration of large files (16 MiB, 4 KiB & 64 KiB aligned).
+pub const REGION_SIZE: u64 = 16 * 1024 * 1024;
+/// Files >= 64 MiB use region-level heat tracking and partial dehydration to avoid
+/// evicting hot chunks alongside cold chunks inside huge .pak/.iso archives.
+pub const REGION_MIN_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GHOST_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct EvictionConfig {
@@ -17,6 +26,10 @@ pub struct EvictionConfig {
     pub high_watermark_pct: u8,
     pub low_watermark_pct: u8,
     pub min_residency_secs: u64,
+    /// Proactively dehydrate idle NeverCache files after this many seconds (0 = disabled).
+    pub never_cache_idle_secs: u64,
+    /// Emergency watermark (%) that still allows eviction even when TBW Hard budget is active.
+    pub emergency_watermark_pct: u8,
 }
 
 impl EvictionConfig {
@@ -34,6 +47,11 @@ impl EvictionConfig {
         let low_pct = self.low_watermark_pct.min(self.high_watermark_pct);
         self.max_cache_bytes.saturating_mul(low_pct as u64) / 100
     }
+
+    pub fn emergency_bytes(&self) -> u64 {
+        let pct = self.emergency_watermark_pct.max(self.high_watermark_pct).clamp(1, 100);
+        self.max_cache_bytes.saturating_mul(pct as u64) / 100
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,26 +62,72 @@ pub enum QueueTier {
     Main,
 }
 
+impl QueueTier {
+    fn as_char(self) -> char {
+        match self {
+            QueueTier::Small => 'S',
+            QueueTier::Main => 'M',
+        }
+    }
+
+    fn from_char(c: &str) -> Self {
+        match c {
+            "M" => QueueTier::Main,
+            _ => QueueTier::Small,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-pub struct AccessEntry {
+pub struct RegionEntry {
     pub tier: QueueTier,
     pub freq: u32,
     pub first_hydrated: Instant,
     pub last_access: Instant,
 }
 
-/// S3-FIFO access tracker with burst-coalescing cooldown so a single sequential
-/// scan firing multiple FETCH_DATA callbacks stays in Small (freq=1).
+#[derive(Debug, Clone)]
+pub struct AccessEntry {
+    pub rel_orig: String,
+    pub tier: QueueTier,
+    pub freq: u32,
+    pub first_hydrated: Instant,
+    pub last_access: Instant,
+    pub file_size: u64,
+    pub regions: HashMap<u64, RegionEntry>,
+}
+
+struct TrackerInner {
+    entries: HashMap<String, AccessEntry>,
+    /// Bounded S3-FIFO Ghost queue for recently evicted Small/Main keys (metadata-only).
+    /// Re-accessing a ghost key promotes it directly to Main instead of thrashing in Small.
+    ghost_order: VecDeque<String>,
+    ghost_set: HashSet<String>,
+}
+
+/// S3-FIFO access tracker with:
+/// - Burst-coalescing cooldown (keeps one-hit sequential scans in Small)
+/// - Bounded Ghost queue (promotes re-accessed evicted items straight to Main)
+/// - Region-level heat tracking (16 MiB regions for files >= 64 MiB)
+/// - HDD-side persistence to eliminate post-reboot cache amnesia
 pub struct AccessTracker {
-    entries: Mutex<HashMap<String, AccessEntry>>,
+    inner: Mutex<TrackerInner>,
     freq_cooldown: Duration,
+    pub ghost_hits: AtomicU64,
+    pub rehydration_churn: AtomicU64,
 }
 
 impl AccessTracker {
     pub fn new(freq_cooldown_ms: u64) -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            inner: Mutex::new(TrackerInner {
+                entries: HashMap::new(),
+                ghost_order: VecDeque::new(),
+                ghost_set: HashSet::new(),
+            }),
             freq_cooldown: Duration::from_millis(freq_cooldown_ms),
+            ghost_hits: AtomicU64::new(0),
+            rehydration_churn: AtomicU64::new(0),
         }
     }
 
@@ -71,47 +135,307 @@ impl AccessTracker {
         rel.replace('/', "\\").trim_start_matches('\\').to_lowercase()
     }
 
+    fn ghost_region_key(norm_rel: &str, region_idx: u64) -> String {
+        format!("{}#r{}", norm_rel, region_idx)
+    }
+
+    fn push_ghost(inner: &mut TrackerInner, key: String) {
+        if inner.ghost_set.contains(&key) {
+            return;
+        }
+        while inner.ghost_order.len() >= MAX_GHOST_ENTRIES {
+            if let Some(old) = inner.ghost_order.pop_front() {
+                inner.ghost_set.remove(&old);
+            }
+        }
+        inner.ghost_set.insert(key.clone());
+        inner.ghost_order.push_back(key);
+    }
+
+    fn take_ghost(inner: &mut TrackerInner, key: &str) -> bool {
+        if inner.ghost_set.remove(key) {
+            inner.ghost_order.retain(|k| k != key);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn record_fetch(&self, rel_path: &str) {
+        self.record_fetch_range(rel_path, 0, 0, 0);
+    }
+
+    pub fn record_fetch_range(&self, rel_path: &str, offset: u64, len: u64, file_size: u64) {
         let key = Self::normalize(rel_path);
         if key.is_empty() {
             return;
         }
         let now = Instant::now();
-        let mut guard = self.entries.lock().unwrap();
-        match guard.get_mut(&key) {
-            None => {
-                guard.insert(
-                    key,
-                    AccessEntry {
-                        tier: QueueTier::Small,
-                        freq: 1,
-                        first_hydrated: now,
-                        last_access: now,
-                    },
-                );
+        let mut inner = self.inner.lock().unwrap();
+
+        let was_ghost = if !inner.entries.contains_key(&key) {
+            Self::take_ghost(&mut inner, &key)
+        } else {
+            false
+        };
+
+        if was_ghost {
+            self.ghost_hits.fetch_add(1, Ordering::Relaxed);
+            self.rehydration_churn.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let entry = inner.entries.entry(key.clone()).or_insert_with(|| {
+            let (tier, freq) = if was_ghost {
+                (QueueTier::Main, 2)
+            } else {
+                (QueueTier::Small, 1)
+            };
+            AccessEntry {
+                rel_orig: rel_path.replace('/', "\\"),
+                tier,
+                freq,
+                first_hydrated: now,
+                last_access: now,
+                file_size,
+                regions: HashMap::new(),
             }
-            Some(entry) => {
-                // Only increment frequency after cooldown to prevent a single
-                // sequential scan burst from promoting one-hit files into Main.
-                if now.duration_since(entry.last_access) >= self.freq_cooldown {
-                    entry.freq = (entry.freq + 1).min(3);
-                    if entry.tier == QueueTier::Small && entry.freq >= 2 {
-                        entry.tier = QueueTier::Main;
+        });
+
+        if file_size > 0 {
+            entry.file_size = file_size;
+        }
+
+        // Only increment file-level frequency after cooldown to prevent a single
+        // sequential scan burst from promoting one-hit files into Main.
+        if now.duration_since(entry.last_access) >= self.freq_cooldown {
+            entry.freq = (entry.freq + 1).min(3);
+            if entry.tier == QueueTier::Small && entry.freq >= 2 {
+                entry.tier = QueueTier::Main;
+            }
+            entry.last_access = now;
+        }
+
+        // Track 16 MiB regions for large files (>= 64 MiB)
+        if file_size >= REGION_MIN_FILE_BYTES && len > 0 {
+            let start_reg = offset / REGION_SIZE;
+            let end_reg = offset.saturating_add(len).saturating_sub(1) / REGION_SIZE;
+            // Collect ghost hits first to avoid borrowing inner mutably twice
+            let mut reg_ghosts = Vec::new();
+            for r in start_reg..=end_reg {
+                let rkey = Self::ghost_region_key(&key, r);
+                if inner.ghost_set.contains(&rkey) {
+                    reg_ghosts.push((r, rkey));
+                }
+            }
+            for (_, rkey) in &reg_ghosts {
+                Self::take_ghost(&mut inner, rkey);
+                self.ghost_hits.fetch_add(1, Ordering::Relaxed);
+                self.rehydration_churn.fetch_add(1, Ordering::Relaxed);
+            }
+            let entry = inner.entries.get_mut(&key).unwrap();
+            for r in start_reg..=end_reg {
+                let r_was_ghost = reg_ghosts.iter().any(|(idx, _)| *idx == r);
+                match entry.regions.get_mut(&r) {
+                    None => {
+                        let (tier, freq) = if r_was_ghost {
+                            (QueueTier::Main, 2)
+                        } else {
+                            (QueueTier::Small, 1)
+                        };
+                        entry.regions.insert(
+                            r,
+                            RegionEntry {
+                                tier,
+                                freq,
+                                first_hydrated: now,
+                                last_access: now,
+                            },
+                        );
                     }
-                    entry.last_access = now;
+                    Some(re) => {
+                        if now.duration_since(re.last_access) >= self.freq_cooldown {
+                            re.freq = (re.freq + 1).min(3);
+                            if re.tier == QueueTier::Small && re.freq >= 2 {
+                                re.tier = QueueTier::Main;
+                            }
+                            re.last_access = now;
+                        }
+                    }
                 }
             }
         }
     }
 
-    pub fn record_evicted(&self, rel_path: &str) {
+    pub fn record_evicted(&self, rel_path: &str, add_to_ghost: bool) {
         let key = Self::normalize(rel_path);
-        let mut guard = self.entries.lock().unwrap();
-        guard.remove(&key);
+        let mut inner = self.inner.lock().unwrap();
+        inner.entries.remove(&key);
+        if add_to_ghost && !key.is_empty() {
+            Self::push_ghost(&mut inner, key);
+        }
+    }
+
+    pub fn record_region_evicted(&self, rel_path: &str, region_idx: u64, add_to_ghost: bool) {
+        let key = Self::normalize(rel_path);
+        let mut inner = self.inner.lock().unwrap();
+        let remove_entry = if let Some(entry) = inner.entries.get_mut(&key) {
+            entry.regions.remove(&region_idx);
+            entry.regions.is_empty()
+        } else {
+            false
+        };
+        if remove_entry {
+            inner.entries.remove(&key);
+        }
+        if add_to_ghost && !key.is_empty() {
+            let rkey = Self::ghost_region_key(&key, region_idx);
+            Self::push_ghost(&mut inner, rkey);
+        }
     }
 
     pub fn snapshot(&self) -> HashMap<String, AccessEntry> {
-        self.entries.lock().unwrap().clone()
+        self.inner.lock().unwrap().entries.clone()
+    }
+
+    /// Fast in-memory check for whether any tracked NeverCache file has gone idle.
+    pub fn has_idle_never_cache(&self, rules: &RuleEngine, idle_secs: u64) -> bool {
+        if idle_secs == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let threshold = Duration::from_secs(idle_secs);
+        let inner = self.inner.lock().unwrap();
+        inner.entries.values().any(|e| {
+            rules.evaluate(&e.rel_orig) == CachePolicy::NeverCache
+                && now.duration_since(e.last_access) >= threshold
+        })
+    }
+
+    /// Persist heat metadata & ghost queue atomically (recommended path: on HDD cold_store
+    /// so state persistence causes zero SSD writes).
+    pub fn save_to_file(&self, path: &Path) -> Result<()> {
+        let now = Instant::now();
+        let mut out = String::from("version=1\n");
+        {
+            let inner = self.inner.lock().unwrap();
+            for entry in inner.entries.values() {
+                let first_age = now.duration_since(entry.first_hydrated).as_secs();
+                let last_age = now.duration_since(entry.last_access).as_secs();
+                out.push_str(&format!(
+                    "E|{}|{}|{}|{}|{}|{}\n",
+                    entry.tier.as_char(),
+                    entry.freq,
+                    first_age,
+                    last_age,
+                    entry.file_size,
+                    entry.rel_orig
+                ));
+                for (ridx, re) in &entry.regions {
+                    let r_first = now.duration_since(re.first_hydrated).as_secs();
+                    let r_last = now.duration_since(re.last_access).as_secs();
+                    out.push_str(&format!(
+                        "R|{}|{}|{}|{}|{}|{}\n",
+                        ridx,
+                        re.tier.as_char(),
+                        re.freq,
+                        r_first,
+                        r_last,
+                        entry.rel_orig
+                    ));
+                }
+            }
+            for g in &inner.ghost_order {
+                out.push_str(&format!("G|{}\n", g));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("tmp");
+        if fs::write(&tmp, &out).is_ok() {
+            fs::rename(&tmp, path)?;
+        } else {
+            fs::write(path, out)?;
+        }
+        Ok(())
+    }
+
+    /// Restore heat metadata & ghost queue on startup to eliminate post-reboot cache amnesia.
+    pub fn load_from_file(&self, path: &Path) -> usize {
+        let text = match fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(_) => return 0,
+        };
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        let mut loaded = 0usize;
+
+        for line in text.lines() {
+            let parts: Vec<&str> = line.splitn(7, '|').collect();
+            match parts.first().copied() {
+                Some("E") if parts.len() == 7 => {
+                    let tier = QueueTier::from_char(parts[1]);
+                    let freq = parts[2].parse::<u32>().unwrap_or(1);
+                    let first_age = parts[3].parse::<u64>().unwrap_or(0);
+                    let last_age = parts[4].parse::<u64>().unwrap_or(0);
+                    let file_size = parts[5].parse::<u64>().unwrap_or(0);
+                    let rel_orig = parts[6].to_string();
+                    let key = Self::normalize(&rel_orig);
+                    if !key.is_empty() {
+                        inner.entries.insert(
+                            key,
+                            AccessEntry {
+                                rel_orig,
+                                tier,
+                                freq,
+                                first_hydrated: now
+                                    .checked_sub(Duration::from_secs(first_age))
+                                    .unwrap_or(now),
+                                last_access: now
+                                    .checked_sub(Duration::from_secs(last_age))
+                                    .unwrap_or(now),
+                                file_size,
+                                regions: HashMap::new(),
+                            },
+                        );
+                        loaded += 1;
+                    }
+                }
+                Some("R") if parts.len() == 7 => {
+                    if let Ok(ridx) = parts[1].parse::<u64>() {
+                        let tier = QueueTier::from_char(parts[2]);
+                        let freq = parts[3].parse::<u32>().unwrap_or(1);
+                        let first_age = parts[4].parse::<u64>().unwrap_or(0);
+                        let last_age = parts[5].parse::<u64>().unwrap_or(0);
+                        let key = Self::normalize(parts[6]);
+                        if let Some(entry) = inner.entries.get_mut(&key) {
+                            entry.regions.insert(
+                                ridx,
+                                RegionEntry {
+                                    tier,
+                                    freq,
+                                    first_hydrated: now
+                                        .checked_sub(Duration::from_secs(first_age))
+                                        .unwrap_or(now),
+                                    last_access: now
+                                        .checked_sub(Duration::from_secs(last_age))
+                                        .unwrap_or(now),
+                                },
+                            );
+                        }
+                    }
+                }
+                Some("G") if parts.len() >= 2 => {
+                    let gkey = parts[1..].join("|");
+                    if !gkey.is_empty() {
+                        Self::push_ghost(&mut inner, gkey);
+                    }
+                }
+                _ => {}
+            }
+        }
+        loaded
     }
 }
 
@@ -122,41 +446,105 @@ pub struct EvictionStats {
     pub total_physical_before: u64,
     pub total_physical_after: u64,
     pub evicted_files: usize,
+    pub region_evicted: usize,
+    pub nc_idle_evicted: usize,
     pub bytes_reclaimed: u64,
     pub skipped_pinned: usize,
     pub skipped_dirty: usize,
     pub skipped_residency: usize,
+    pub skipped_tbw_frozen: usize,
 }
 
 struct Candidate {
     path: PathBuf,
     rel: String,
-    physical_bytes: u64,
+    offset: i64,
+    length: i64,
+    region_idx: Option<u64>,
+    is_never_cache: bool,
     priority_bucket: u8, // 0 = NeverCache, 1 = Small (scan/one-hit), 2 = Main (hot)
     freq: u32,
     last_access: Instant,
 }
 
-/// Scan Sync Root real physical footprint (`GetCompressedFileSizeW`).
-/// If above high watermark, evict coldest eligible InSync files in S3-FIFO priority
-/// order down to low watermark, respecting Pin rules, dirty-file guards, and min residency.
+/// Run proactive NeverCache idle reclamation + watermark S3-FIFO eviction (with region-level
+/// partial dehydration for large files >= 64 MiB and TBW-level churn dampening).
 pub fn run_eviction_cycle(
     sync_root: &Path,
     config: &EvictionConfig,
     tracker: &AccessTracker,
     dirty: &DirtyTracker,
     rules: &RuleEngine,
+    tbw_level: TbwLevel,
     verbose: bool,
 ) -> Result<EvictionStats> {
     let mut stats = EvictionStats::default();
-    if !config.is_enabled() || !sync_root.exists() {
+    if !sync_root.exists() {
         return Ok(stats);
     }
 
-    let mut hydrated: Vec<(PathBuf, String, u64)> = Vec::new();
+    let now = Instant::now();
+
+    // =========================================================================
+    // Phase A: Proactive NeverCache idle dehydration (independent of watermark)
+    // Reclaims streaming/archive files shortly after use so SSD keeps ample free
+    // blocks for low internal FTL/GC write amplification.
+    // =========================================================================
+    if config.never_cache_idle_secs > 0 {
+        let idle_dur = Duration::from_secs(config.never_cache_idle_secs);
+        let snap = tracker.snapshot();
+        for entry in snap.values() {
+            if rules.evaluate(&entry.rel_orig) != CachePolicy::NeverCache {
+                continue;
+            }
+            if now.duration_since(entry.last_access) < idle_dur {
+                continue;
+            }
+            let full_path = sync_root.join(&entry.rel_orig);
+            if !full_path.exists() {
+                tracker.record_evicted(&entry.rel_orig, false);
+                continue;
+            }
+            if dirty.is_dirty(&entry.rel_orig) || !is_placeholder_in_sync(&full_path).unwrap_or(false)
+            {
+                stats.skipped_dirty += 1;
+                continue;
+            }
+            let before = get_compressed_file_size(&full_path).unwrap_or(0);
+            if before == 0 {
+                tracker.record_evicted(&entry.rel_orig, false);
+                continue;
+            }
+            if safe_dehydrate_placeholder(&full_path, 0, -1, Some(&entry.rel_orig), Some(dirty))
+                .is_ok()
+            {
+                let after = get_compressed_file_size(&full_path).unwrap_or(0);
+                let freed = before.saturating_sub(after);
+                stats.nc_idle_evicted += 1;
+                stats.evicted_files += 1;
+                stats.bytes_reclaimed += freed;
+                tracker.record_evicted(&entry.rel_orig, false);
+                if verbose {
+                    eprintln!(
+                        "[TideCache][EVICT][NEVER_CACHE_IDLE] dehydrated {} (freed={} B)",
+                        entry.rel_orig, freed
+                    );
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Phase B: Watermark-driven S3-FIFO eviction (whole-file + 16 MiB regions)
+    // =========================================================================
+    if !config.is_enabled() {
+        return Ok(stats);
+    }
+
+    let mut hydrated: Vec<(PathBuf, String, u64, u64)> = Vec::new();
     collect_physical_files(sync_root, sync_root, &mut hydrated, &mut stats.scanned_files)?;
 
-    let total_before: u64 = hydrated.iter().map(|(_, _, sz)| *sz).sum();
+    let total_before: u64 = hydrated.iter().map(|(_, _, phys, _)| *phys).sum();
     stats.total_physical_before = total_before;
     stats.total_physical_after = total_before;
 
@@ -167,12 +555,24 @@ pub fn run_eviction_cycle(
     }
 
     stats.triggered = true;
-    let now = Instant::now();
-    let min_residency = Duration::from_secs(config.min_residency_secs);
-    let access_map = tracker.snapshot();
 
+    // TBW-aware churn dampening:
+    // - Soft (>= 70%): double min_residency_secs
+    // - Hard (>= 100%): freeze routine eviction unless SSD exceeds emergency watermark (95%)
+    let effective_min_res_secs = match tbw_level {
+        TbwLevel::Soft => config.min_residency_secs.saturating_mul(2),
+        _ => config.min_residency_secs,
+    };
+    let min_residency = Duration::from_secs(effective_min_res_secs);
+    let hard_freeze = tbw_level == TbwLevel::Hard && total_before < config.emergency_bytes();
+
+    let access_map = tracker.snapshot();
+    let mut live_phys_by_path: HashMap<PathBuf, u64> = HashMap::new();
     let mut candidates: Vec<Candidate> = Vec::new();
-    for (path, rel, phys) in hydrated {
+
+    for (path, rel, phys, logical_size) in hydrated {
+        live_phys_by_path.insert(path.clone(), phys);
+
         let policy = rules.evaluate(&rel);
         if policy == CachePolicy::Pin {
             stats.skipped_pinned += 1;
@@ -182,9 +582,55 @@ pub fn run_eviction_cycle(
             stats.skipped_dirty += 1;
             continue;
         }
+        if hard_freeze && policy != CachePolicy::NeverCache {
+            stats.skipped_tbw_frozen += 1;
+            continue;
+        }
 
         let norm = AccessTracker::normalize(&rel);
-        let (tier, freq, first_hydrated, last_access) = match access_map.get(&norm) {
+        let tracked = access_map.get(&norm);
+
+        // Large files (>= 64 MiB) with tracked region heat: emit per-region candidates
+        // so cold 16 MiB slices dehydrate without wiping hot slices of the same .pak!
+        if policy != CachePolicy::NeverCache && logical_size >= REGION_MIN_FILE_BYTES {
+            if let Some(entry) = tracked {
+                if !entry.regions.is_empty() {
+                    for (&ridx, re) in &entry.regions {
+                        if now.duration_since(re.first_hydrated) < min_residency {
+                            stats.skipped_residency += 1;
+                            continue;
+                        }
+                        let reg_off = ridx.saturating_mul(REGION_SIZE);
+                        if reg_off >= logical_size {
+                            continue;
+                        }
+                        let reg_len = if reg_off.saturating_add(REGION_SIZE) >= logical_size {
+                            -1i64
+                        } else {
+                            REGION_SIZE as i64
+                        };
+                        let bucket = match re.tier {
+                            QueueTier::Small => 1,
+                            QueueTier::Main => 2,
+                        };
+                        candidates.push(Candidate {
+                            path: path.clone(),
+                            rel: rel.clone(),
+                            offset: reg_off as i64,
+                            length: reg_len,
+                            region_idx: Some(ridx),
+                            is_never_cache: false,
+                            priority_bucket: bucket,
+                            freq: re.freq,
+                            last_access: re.last_access,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
+        let (tier, freq, first_hydrated, last_access) = match tracked {
             Some(e) => (e.tier, e.freq, e.first_hydrated, e.last_access),
             None => (
                 QueueTier::Small,
@@ -209,7 +655,10 @@ pub fn run_eviction_cycle(
         candidates.push(Candidate {
             path,
             rel,
-            physical_bytes: phys,
+            offset: 0,
+            length: -1,
+            region_idx: None,
+            is_never_cache: policy == CachePolicy::NeverCache,
             priority_bucket,
             freq,
             last_access,
@@ -230,19 +679,42 @@ pub fn run_eviction_cycle(
         if current_physical <= low_bytes {
             break;
         }
-        match safe_dehydrate_placeholder(&cand.path, 0, -1, Some(&cand.rel), Some(dirty)) {
+        let before_file_phys = *live_phys_by_path.get(&cand.path).unwrap_or(&0);
+        if before_file_phys == 0 {
+            continue;
+        }
+        match safe_dehydrate_placeholder(
+            &cand.path,
+            cand.offset,
+            cand.length,
+            Some(&cand.rel),
+            Some(dirty),
+        ) {
             Ok(()) => {
                 let after = get_compressed_file_size(&cand.path).unwrap_or(0);
-                let freed = cand.physical_bytes.saturating_sub(after);
+                let freed = before_file_phys.saturating_sub(after);
+                live_phys_by_path.insert(cand.path.clone(), after);
                 current_physical = current_physical.saturating_sub(freed);
-                stats.evicted_files += 1;
                 stats.bytes_reclaimed += freed;
-                tracker.record_evicted(&cand.rel);
-                if verbose {
-                    eprintln!(
-                        "[TideCache][EVICT] dehydrated {} (bucket={}, freq={}, freed={} B)",
-                        cand.rel, cand.priority_bucket, cand.freq, freed
-                    );
+
+                if let Some(ridx) = cand.region_idx {
+                    stats.region_evicted += 1;
+                    tracker.record_region_evicted(&cand.rel, ridx, !cand.is_never_cache);
+                    if verbose {
+                        eprintln!(
+                            "[TideCache][EVICT][REGION] dehydrated {} region={} (off={}, bucket={}, freq={}, freed={} B)",
+                            cand.rel, ridx, cand.offset, cand.priority_bucket, cand.freq, freed
+                        );
+                    }
+                } else {
+                    stats.evicted_files += 1;
+                    tracker.record_evicted(&cand.rel, !cand.is_never_cache);
+                    if verbose {
+                        eprintln!(
+                            "[TideCache][EVICT] dehydrated {} (bucket={}, freq={}, freed={} B)",
+                            cand.rel, cand.priority_bucket, cand.freq, freed
+                        );
+                    }
                 }
             }
             Err(err) => {
@@ -260,7 +732,7 @@ pub fn run_eviction_cycle(
 fn collect_physical_files(
     sync_root: &Path,
     cur: &Path,
-    out: &mut Vec<(PathBuf, String, u64)>,
+    out: &mut Vec<(PathBuf, String, u64, u64)>,
     scanned: &mut usize,
 ) -> Result<()> {
     for entry in fs::read_dir(cur)? {
@@ -277,7 +749,7 @@ fn collect_physical_files(
                     .strip_prefix(sync_root)?
                     .to_string_lossy()
                     .replace('/', "\\");
-                out.push((path, rel, phys));
+                out.push((path, rel, phys, meta.len()));
             }
         }
     }
