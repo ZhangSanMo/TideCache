@@ -28,4 +28,5 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
   - `tidecache phase4-test --sandbox-dir E:\TideCache\.sandbox_poc`
   - `tidecache phase5-test --sandbox-dir E:\TideCache\.sandbox_poc`
   - `tidecache phase6-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache phase7-test --sandbox-dir E:\TideCache\.sandbox_poc`
   - `tidecache bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256`

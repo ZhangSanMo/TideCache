@@ -7,6 +7,7 @@ mod phase2_test;
 mod phase4_test;
 mod phase5_test;
 mod phase6_test;
+mod phase7_test;
 mod placeholder;
 mod poc;
 mod reconcile;
@@ -31,6 +32,7 @@ use crate::phase2_test::run_phase2_test;
 use crate::phase4_test::run_phase4_test;
 use crate::phase5_test::run_phase5_test;
 use crate::phase6_test::run_phase6_test;
+use crate::phase7_test::run_phase7_test;
 use crate::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder, sync_placeholders,
 };
@@ -161,6 +163,10 @@ enum Commands {
         sandbox_dir: PathBuf,
     },
     Phase6Test {
+        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
+        sandbox_dir: PathBuf,
+    },
+    Phase7Test {
         #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
         sandbox_dir: PathBuf,
     },
@@ -508,6 +514,9 @@ fn main() -> Result<()> {
         }
         Commands::Phase6Test { sandbox_dir } => {
             run_phase6_test(&sandbox_dir)?;
+        }
+        Commands::Phase7Test { sandbox_dir } => {
+            run_phase7_test(&sandbox_dir)?;
         }
         Commands::Bench {
             cold_sandbox,

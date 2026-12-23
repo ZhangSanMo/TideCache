@@ -69,3 +69,12 @@ Verified all 7 Phase 6 micro-footprint gates (`< 0.5 MiB` SSD writes), `cargo te
 5. **Real NTFS Junction skip (`phase6_test.rs`)**: Verified `mklink /J` targets never leak into `sync_root`.
 6. **Missing cold source fast-fail (`phase6_test.rs`)**: Verified removed cold files fail cleanly in `~0.8 ms` with zero hang.
 7. **Offline UX (`phase6_test.rs`)**: Verified already-hydrated files remain readable after graceful stop while unhydrated reads fail cleanly with `os error 362` (`ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING`).
+
+## Phase 7: Low-Wear Production Stress & Resilience Verification (Completed)
+
+Verified all 4 stress gates in interactive Session 1 (`0` warnings, `0` errors, `~3.9 MiB` total SSD writes, `0` leftover processes):
+
+1. **Event storm (`phase7_test.rs` Gate 1)**: 60 burst file create/edit/rename/delete operations settled in `1.82s` with all 40 survivors byte-exact on HDD and 20 deletes clean (`wb=101`).
+2. **Concurrent reads vs live eviction churn (`phase7_test.rs` Gate 2)**: 72 concurrent range reads across 4 threads under live eviction hammering returned 100% byte-exact data (`errors=0`, `cancels=27`).
+3. **Real OS `CTRL_BREAK_EVENT` drain (`phase7_test.rs` Gate 3)**: Sent Win32 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` 250ms after writing 3 dirty files (with 5s debounce); all 3 drained, flushed to HDD (`wb=3`), restored `InSync`, and exited with code `0`.
+4. **Live reconcile under active caching (`phase7_test.rs` Gate 4)**: Verified external HDD updates serve fresh bytes immediately (zero stale cached handles), new files hydrate cleanly, and dirty SSD conflicts are never overwritten.
