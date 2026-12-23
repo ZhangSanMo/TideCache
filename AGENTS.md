@@ -9,6 +9,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 - **TBW discipline**: Reuse existing `.sandbox*` fixtures instead of regenerating large test files; bound read-ahead proportionally (`<= 2× req_len`, max `256 KiB`) and prefer `4 KiB` / `16 KiB` alignment over `64 KiB` on random reads.
 - **Sandbox boundary**: Confine unattended tests and benchmarks to `.sandbox*` / `.tidecache_bench_sandbox` directories and clean up temporary mounts and registrations on exit.
 - **Closed-loop verification**: Every new IPC action, trigger flag, or health signal needs an end-to-end test driving a live `run_mount_engine` and asserting the observable downstream effect (`/api/status` or disk state), rather than unit-testing `DummyProvider` or flag writes alone.
+- **Upgrade & cache compatibility**: Before every upgrade or behavioral change, assess impact on existing `Sync Root` placeholders, hydrated data, and persisted state files (`config.toml`, TBW/heat state). Compatible runtime-only changes upgrade in place after graceful shutdown (`CfDisconnectSyncRoot`). Any breaking change (e.g., Sync Root registration flags, `ProviderId` GUID, `FileIdentity` format, or incompatible state schema) MUST explicitly warn the user first and require confirmation before running a guided migration or clean reset—never silently wipe or break live caches.
 - **Phase-gated changes**: Before starting a new phase or major feature, present a short design proposal with checkable acceptance criteria and wait for user approval.
 
 ## Context pointers

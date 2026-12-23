@@ -106,6 +106,10 @@ impl EvictionSummary {
 pub struct TimeSeriesPoint {
     pub ts_ms: u64,
     pub hydrated_delta_bytes: u64,
+    #[serde(default)]
+    pub req_bytes_delta: u64,
+    #[serde(default)]
+    pub req_count_delta: u64,
     pub interval_waf: f64,
     pub dirty_pending: usize,
     pub estimated_cache_bytes: u64,
@@ -114,6 +118,7 @@ pub struct TimeSeriesPoint {
 
 struct TimeSeriesState {
     points: VecDeque<TimeSeriesPoint>,
+    last_req_count: u64,
     last_req_bytes: u64,
     last_xfer_bytes: u64,
     last_errors: u64,
@@ -173,6 +178,7 @@ impl RuntimeMetrics {
             last_evict: Mutex::new(None),
             ts: Mutex::new(TimeSeriesState {
                 points: VecDeque::with_capacity(TIMESERIES_CAPACITY),
+                last_req_count: 0,
                 last_req_bytes: 0,
                 last_xfer_bytes: 0,
                 last_errors: 0,
@@ -346,6 +352,7 @@ impl RuntimeMetrics {
 
     pub fn sample_timeseries(
         &self,
+        total_req_count: u64,
         total_req_bytes: u64,
         total_xfer_bytes: u64,
         total_errors: u64,
@@ -353,9 +360,11 @@ impl RuntimeMetrics {
         estimated_cache_bytes: u64,
     ) {
         let mut st = self.ts.lock().unwrap_or_else(|e| e.into_inner());
+        let d_count = total_req_count.saturating_sub(st.last_req_count);
         let d_req = total_req_bytes.saturating_sub(st.last_req_bytes);
         let d_xfer = total_xfer_bytes.saturating_sub(st.last_xfer_bytes);
         let d_err = total_errors.saturating_sub(st.last_errors);
+        st.last_req_count = total_req_count;
         st.last_req_bytes = total_req_bytes;
         st.last_xfer_bytes = total_xfer_bytes;
         st.last_errors = total_errors;
@@ -372,6 +381,8 @@ impl RuntimeMetrics {
         st.points.push_back(TimeSeriesPoint {
             ts_ms: unix_now_ms(),
             hydrated_delta_bytes: d_xfer,
+            req_bytes_delta: d_req,
+            req_count_delta: d_count,
             interval_waf: waf,
             dirty_pending,
             estimated_cache_bytes,
@@ -443,7 +454,7 @@ mod tests {
 
         for i in 0..(TIMESERIES_CAPACITY + 20) {
             let v = (i as u64) * 100;
-            m.sample_timeseries(v, v * 2, i as u64, 1, 4096);
+            m.sample_timeseries(i as u64, v, v * 2, i as u64, 1, 4096);
         }
         let pts = m.timeseries(TIMESERIES_CAPACITY + 50);
         assert_eq!(pts.len(), TIMESERIES_CAPACITY);

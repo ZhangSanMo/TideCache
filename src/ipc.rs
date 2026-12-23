@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::fetch_engine::{FetchSizeBucketDto, TopFetchPathDto};
 use crate::logging::{unix_now_ms, LogLevel, Logger};
 use crate::metrics::{EvictionSummary, ReconcileSummary, RuntimeMetrics, TimeSeriesPoint};
 use crate::sync_root::provider_guid_for_path;
@@ -33,6 +34,17 @@ pub struct RulesSummary {
     pub pin_paths: Vec<String>,
     pub never_cache_extensions: Vec<String>,
     pub never_cache_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfigSummary {
+    pub workers: usize,
+    pub random_align_kb: u64,
+    pub debounce_ms: u64,
+    pub min_residency_secs: u64,
+    pub never_cache_idle_secs: u64,
+    pub reconcile_interval_secs: u64,
+    pub evict_interval_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +97,28 @@ pub struct StatusSnapshot {
     pub config_file: Option<String>,
     #[serde(default)]
     pub can_restart: bool,
+    #[serde(default)]
+    pub wb_deferred_locked: u64,
+    #[serde(default)]
+    pub wb_toctou_retries: u64,
+    #[serde(default)]
+    pub wb_bytes_written: u64,
+    #[serde(default)]
+    pub fetch_align_pad_bytes: u64,
+    #[serde(default)]
+    pub fetch_readahead_bytes: u64,
+    #[serde(default)]
+    pub fetch_overlap_bytes: u64,
+    #[serde(default)]
+    pub fetch_optional_hint_requests: u64,
+    #[serde(default)]
+    pub fetch_optional_hint_bytes: u64,
+    #[serde(default)]
+    pub fetch_size_buckets: Vec<FetchSizeBucketDto>,
+    #[serde(default)]
+    pub top_fetch_paths: Vec<TopFetchPathDto>,
+    #[serde(default)]
+    pub runtime_config: Option<RuntimeConfigSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -681,6 +715,17 @@ mod tests {
                 last_rules_reload_error: None,
                 config_file: None,
                 can_restart: false,
+                wb_deferred_locked: 0,
+                wb_toctou_retries: 0,
+                wb_bytes_written: 0,
+                fetch_align_pad_bytes: 0,
+                fetch_readahead_bytes: 0,
+                fetch_overlap_bytes: 0,
+                fetch_optional_hint_requests: 0,
+                fetch_optional_hint_bytes: 0,
+                fetch_size_buckets: vec![],
+                top_fetch_paths: vec![],
+                runtime_config: None,
             }
         }
     }

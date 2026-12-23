@@ -386,6 +386,42 @@ pub fn set_in_sync_with_usn(path: &Path, in_sync: bool, expected_usn: Option<i64
     Ok(())
 }
 
+/// Probe whether a newly created plain file can be opened with `FILE_GENERIC_WRITE`
+/// (as required by `CfConvertToPlaceholder`) before spending HDD I/O copying it.
+/// Returns `Ok(true)` if lock-free, `Ok(false)` if another process holds a conflicting lock
+/// (`ERROR_SHARING_VIOLATION` / `0x80070020` / `os error 32`).
+pub fn probe_convert_lock(path: &Path) -> Result<bool> {
+    let path_wide = to_wide_path(path);
+    unsafe {
+        match CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        ) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                Ok(true)
+            }
+            Err(err) => {
+                let code = err.code().0 as u32;
+                // 0x80070020 = HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION)
+                // 0x80070021 = HRESULT_FROM_WIN32(ERROR_LOCK_VIOLATION)
+                if code == 0x8007_0020 || code == 0x8007_0021 {
+                    Ok(false)
+                } else {
+                    Err(err).with_context(|| {
+                        format!("CreateFileW probe failed for {}", path.display())
+                    })
+                }
+            }
+        }
+    }
+}
+
 /// Convert a newly created plain file in Sync Root into an InSync placeholder
 /// after its contents have been safely written back to HDD.
 pub fn convert_to_in_sync_placeholder(path: &Path, rel_str: &str) -> Result<()> {

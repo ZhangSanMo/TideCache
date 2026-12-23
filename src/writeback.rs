@@ -22,7 +22,7 @@ use windows::Win32::System::IO::CancelIoEx;
 
 use crate::placeholder::{
     convert_to_in_sync_placeholder, get_placeholder_identity, is_placeholder_in_sync,
-    read_file_usn, set_in_sync_with_usn, update_placeholder_identity,
+    probe_convert_lock, read_file_usn, set_in_sync_with_usn, update_placeholder_identity,
 };
 use crate::sync_root::to_wide_path;
 
@@ -40,6 +40,9 @@ pub struct DirtyTracker {
     pending_renames: Mutex<Vec<(String, String, Instant)>>,
     pub writebacks_completed: AtomicU64,
     pub writeback_errors: AtomicU64,
+    pub writebacks_deferred_locked: AtomicU64,
+    pub writebacks_toctou_retries: AtomicU64,
+    pub writeback_bytes_written: AtomicU64,
     pub dehydrates_blocked: AtomicU64,
     pub deletes_propagated: AtomicU64,
     pub renames_propagated: AtomicU64,
@@ -54,6 +57,9 @@ impl DirtyTracker {
             pending_renames: Mutex::new(Vec::new()),
             writebacks_completed: AtomicU64::new(0),
             writeback_errors: AtomicU64::new(0),
+            writebacks_deferred_locked: AtomicU64::new(0),
+            writebacks_toctou_retries: AtomicU64::new(0),
+            writeback_bytes_written: AtomicU64::new(0),
             dehydrates_blocked: AtomicU64::new(0),
             deletes_propagated: AtomicU64::new(0),
             renames_propagated: AtomicU64::new(0),
@@ -94,15 +100,24 @@ impl DirtyTracker {
         }
         let now = Instant::now();
         let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            key,
-            DirtyEntry {
-                orig_rel: Self::clean_orig(rel_path),
-                dirty_at: now,
-                retry_count: 0,
-                next_retry_at: now,
-            },
-        );
+        let orig_rel = Self::clean_orig(rel_path);
+        // Preserve existing retry_count & next_retry_at when an already-tracked file
+        // receives continuous appends (e.g., active game logs), so exponential backoff
+        // is not defeated on every write.
+        if let Some(existing) = guard.get_mut(&key) {
+            existing.orig_rel = orig_rel;
+            existing.dirty_at = now;
+        } else {
+            guard.insert(
+                key,
+                DirtyEntry {
+                    orig_rel,
+                    dirty_at: now,
+                    retry_count: 0,
+                    next_retry_at: now,
+                },
+            );
+        }
     }
 
     pub fn mark_deleted(&self, rel_path: &str) {
@@ -201,13 +216,13 @@ impl DirtyTracker {
         }
     }
 
-    /// Apply exponential backoff (1s -> 2s -> 4s -> 8s -> 15s cap) when a file is locked.
-    /// Returns the new retry_count so callers can throttle error logging.
+    /// Apply exponential backoff (2s -> 4s -> 8s -> 16s -> 32s -> 60s cap) when a file is locked.
+    /// Returns the new retry_count so callers can throttle logging.
     pub fn record_retry_backoff(&self, norm_key: &str) -> u32 {
         let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(norm_key) {
             entry.retry_count = entry.retry_count.saturating_add(1);
-            let secs = (1u64 << entry.retry_count.min(4)).min(15);
+            let secs = (1u64 << entry.retry_count.min(6)).min(60);
             entry.next_retry_at = Instant::now() + Duration::from_secs(secs);
             entry.retry_count
         } else {
@@ -533,13 +548,42 @@ fn process_pending_ops(
     let ready = tracker.take_ready(debounce, ignore_backoff);
     for (norm_key, orig_rel, ts) in ready {
         match flush_one_file(sync_root, cold_store, &orig_rel, verbose) {
-            Ok(FlushOutcome::Flushed) => {
+            Ok(FlushOutcome::Flushed(bytes_written)) => {
                 tracker.clear_if_unchanged(&norm_key, ts);
                 tracker.writebacks_completed.fetch_add(1, Ordering::Relaxed);
+                if bytes_written > 0 {
+                    tracker
+                        .writeback_bytes_written
+                        .fetch_add(bytes_written, Ordering::Relaxed);
+                }
                 tracker.report_cold_health(None);
                 cold_changed = true;
             }
-            Ok(FlushOutcome::ModifiedDuringFlush) => {
+            Ok(FlushOutcome::DeferredLocked) => {
+                tracker
+                    .writebacks_deferred_locked
+                    .fetch_add(1, Ordering::Relaxed);
+                let retries = tracker.record_retry_backoff(&norm_key);
+                // Local app lock (ERROR_SHARING_VIOLATION) is normal while a game/app holds
+                // its log open; do NOT pollute wb_errors or cold_store_health.
+                if retries == 1 || retries % 20 == 0 {
+                    crate::tc_debug!(
+                        "WRITEBACK",
+                        "deferred locked file (0 HDD I/O, attempt {}): {}",
+                        retries,
+                        orig_rel
+                    );
+                }
+            }
+            Ok(FlushOutcome::ModifiedDuringFlush(bytes_written)) => {
+                tracker
+                    .writebacks_toctou_retries
+                    .fetch_add(1, Ordering::Relaxed);
+                if bytes_written > 0 {
+                    tracker
+                        .writeback_bytes_written
+                        .fetch_add(bytes_written, Ordering::Relaxed);
+                }
                 // File changed mid-copy; keep dirty so next pass flushes the latest bytes
                 crate::tc_debug!(
                     "WRITEBACK",
@@ -811,8 +855,24 @@ fn flusher_loop(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlushOutcome {
-    Flushed,
-    ModifiedDuringFlush,
+    Flushed(u64),
+    ModifiedDuringFlush(u64),
+    DeferredLocked,
+}
+
+fn is_sharing_violation_err(err: &anyhow::Error) -> bool {
+    if let Some(ioe) = err.downcast_ref::<std::io::Error>() {
+        if matches!(ioe.raw_os_error(), Some(32) | Some(33)) {
+            return true;
+        }
+    }
+    if let Some(we) = err.downcast_ref::<windows::core::Error>() {
+        let code = we.code().0 as u32;
+        if code == 0x8007_0020 || code == 0x8007_0021 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Atomically write a dirty file from Sync Root back to HDD cold_store,
@@ -826,8 +886,52 @@ pub fn flush_one_file(
 ) -> Result<FlushOutcome> {
     let sync_path = sync_root.join(rel_path);
     if !sync_path.exists() {
-        return Ok(FlushOutcome::Flushed);
+        return Ok(FlushOutcome::Flushed(0));
     }
+
+    // Pre-copy lock probe for newly created plain files: if another process holds a
+    // conflicting write lock, `CfConvertToPlaceholder` is guaranteed to fail with
+    // `ERROR_SHARING_VIOLATION (0x80070020)`. Defer immediately with zero HDD I/O.
+    let existing_id = get_placeholder_identity(&sync_path).ok().flatten();
+    if existing_id.is_none() {
+        match probe_convert_lock(&sync_path) {
+            Ok(false) => return Ok(FlushOutcome::DeferredLocked),
+            Ok(true) => {}
+            Err(e) => {
+                if !sync_path.exists() {
+                    return Ok(FlushOutcome::Flushed(0));
+                }
+                if is_sharing_violation_err(&e) {
+                    return Ok(FlushOutcome::DeferredLocked);
+                }
+            }
+        }
+    }
+
+    // Snapshot pre-copy metadata + NTFS USN for TOCTOU optimistic lock
+    let pre_meta = match fs::metadata(&sync_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FlushOutcome::Flushed(0)),
+        Err(e) => return Err(e.into()),
+    };
+    let pre_len = pre_meta.len();
+    let pre_mtime_100ns = pre_meta.last_write_time();
+    let pre_mtime_sys = pre_meta.modified().ok();
+    let pre_usn = read_file_usn(&sync_path);
+
+    let mut src = match File::open(&sync_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FlushOutcome::Flushed(0)),
+        Err(e) if matches!(e.raw_os_error(), Some(32) | Some(33)) => {
+            return Ok(FlushOutcome::DeferredLocked);
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("failed to open dirty sync file {}", sync_path.display())
+            });
+        }
+    };
+
     let cold_path = cold_store.join(rel_path);
     if let Some(parent) = cold_path.parent() {
         fs::create_dir_all(parent)?;
@@ -842,16 +946,8 @@ pub fn flush_one_file(
     );
     let tmp_path = cold_path.with_file_name(tmp_name);
 
-    // Snapshot pre-copy metadata + NTFS USN for TOCTOU optimistic lock
-    let pre_meta = fs::metadata(&sync_path)?;
-    let pre_len = pre_meta.len();
-    let pre_mtime_100ns = pre_meta.last_write_time();
-    let pre_mtime_sys = pre_meta.modified().ok();
-    let pre_usn = read_file_usn(&sync_path);
-
+    let mut bytes_written = 0u64;
     {
-        let mut src = File::open(&sync_path)
-            .with_context(|| format!("failed to open dirty sync file {}", sync_path.display()))?;
         let mut dst = File::create(&tmp_path)
             .with_context(|| format!("failed to create tmp file {}", tmp_path.display()))?;
         let mut buf = vec![0u8; 256 * 1024];
@@ -861,6 +957,7 @@ pub fn flush_one_file(
                 break;
             }
             dst.write_all(&buf[..n])?;
+            bytes_written += n as u64;
         }
         // Preserve SSD file's LastWriteTime on the HDD copy so subsequent reconcile
         // passes do not mistake the freshly flushed file for an external HDD update.
@@ -869,6 +966,7 @@ pub fn flush_one_file(
         }
         dst.sync_all()?;
     }
+    drop(src);
 
     // Atomic replace on NTFS
     fs::rename(&tmp_path, &cold_path).with_context(|| {
@@ -882,7 +980,7 @@ pub fn flush_one_file(
     // TOCTOU check: verify file wasn't modified while we were streaming it to HDD
     if let Ok(post_meta) = fs::metadata(&sync_path) {
         if post_meta.len() != pre_len || post_meta.last_write_time() != pre_mtime_100ns {
-            return Ok(FlushOutcome::ModifiedDuringFlush);
+            return Ok(FlushOutcome::ModifiedDuringFlush(bytes_written));
         }
     }
 
@@ -901,23 +999,36 @@ pub fn flush_one_file(
                     .map(|e| (e.code().0 as u32) == 0x8007_018C)
                     .unwrap_or(false);
                 if is_conflict {
-                    return Ok(FlushOutcome::ModifiedDuringFlush);
+                    return Ok(FlushOutcome::ModifiedDuringFlush(bytes_written));
+                }
+                if is_sharing_violation_err(&err) {
+                    return Ok(FlushOutcome::DeferredLocked);
                 }
                 return Err(err);
             }
         }
         Ok(None) => {
-            convert_to_in_sync_placeholder(&sync_path, rel_path)?;
+            if let Err(err) = convert_to_in_sync_placeholder(&sync_path, rel_path) {
+                if is_sharing_violation_err(&err) {
+                    return Ok(FlushOutcome::DeferredLocked);
+                }
+                return Err(err);
+            }
         }
         Err(_) => {
             if set_in_sync_with_usn(&sync_path, true, pre_usn).is_err() {
-                convert_to_in_sync_placeholder(&sync_path, rel_path)?;
+                if let Err(err) = convert_to_in_sync_placeholder(&sync_path, rel_path) {
+                    if is_sharing_violation_err(&err) {
+                        return Ok(FlushOutcome::DeferredLocked);
+                    }
+                    return Err(err);
+                }
             }
         }
     }
 
     crate::tc_debug!("WRITEBACK", "flushed {} -> HDD & marked InSync", rel_path);
-    Ok(FlushOutcome::Flushed)
+    Ok(FlushOutcome::Flushed(bytes_written))
 }
 
 #[cfg(test)]
@@ -940,6 +1051,43 @@ mod tests {
         // Backoff defers retries unless ignore_backoff=true (shutdown drain)
         assert_eq!(tracker.record_retry_backoff(&ready[0].0), 1);
         assert!(tracker.take_ready(Duration::ZERO, false).is_empty());
+        // Continuous appends (mark_dirty) MUST NOT reset retry_count or clear next_retry_at
+        tracker.mark_dirty("Saves\\Slot1.Sav");
+        assert!(tracker.take_ready(Duration::ZERO, false).is_empty());
+        assert_eq!(tracker.record_retry_backoff(&ready[0].0), 2);
         assert_eq!(tracker.take_ready(Duration::ZERO, true).len(), 1);
+    }
+
+    #[test]
+    fn test_locked_plain_file_defers_with_zero_cold_io() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("tidecache_wb_lock_test_{}", std::process::id()));
+        let sync_dir = base.join("sync");
+        let cold_dir = base.join("cold");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sync_dir).unwrap();
+        fs::create_dir_all(&cold_dir).unwrap();
+
+        let log_path = sync_dir.join("active.log");
+        // Simulate a game holding an exclusive-write handle (share read only, deny write)
+        let mut locked = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only -> denies FILE_GENERIC_WRITE
+            .open(&log_path)
+            .unwrap();
+        locked.write_all(b"live game log line\n").unwrap();
+        locked.flush().unwrap();
+
+        let outcome = flush_one_file(&sync_dir, &cold_dir, "active.log", false).unwrap();
+        assert_eq!(outcome, FlushOutcome::DeferredLocked);
+        // Zero cold-store writes: neither target nor .tmp should be created!
+        assert!(!cold_dir.join("active.log").exists());
+        assert!(!cold_dir.join(".active.log.tidecache.tmp").exists());
+
+        drop(locked);
+        let _ = fs::remove_dir_all(&base);
     }
 }

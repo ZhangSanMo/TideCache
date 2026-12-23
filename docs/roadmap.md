@@ -94,3 +94,26 @@ Design & handoff spec: [`docs/phase8-logging-ui-plan.md`](phase8-logging-ui-plan
   - `tidecache.exe`: CLI + `init-config` / `status` / `stop` / `trigger` / `autostart` / `phase8-test`.
   - `tidecache-tray.exe`: in-process mount engine + `127.0.0.1` HTTP/JSON IPC + Win32 `Shell_NotifyIconW` tray (`WM_QUERYENDSESSION`/`WM_ENDSESSION` + `ShutdownBlockReasonCreate` + `TaskbarCreated`).
   - `tidecache-ui.exe`: isolated `ui/` crate (`iced 0.13.1` + `tiny-skia` + `canvas` + `tokio`, `softbuffer 0.4.6`). Note: interactive UI/tray checks remain pending after rebuilding `release` binaries.
+
+## Phase 9: Real-World WAF Elimination, Writeback Efficiency & Diagnostic Positive Loop (Implemented, Unit Verified)
+
+Motivated by real-world field diagnostics (`F:\Game` / League of Legends `diag-bundle.json`: `WAF=6.15x`, `17.99x` peaks on 4 KiB sparse/`mmap` reads, `13.91 GiB` physical SSD footprint for `2.54 GiB` requested, and `599` writeback `0x80070020` sharing-violation retries each causing a wasted full HDD copy + `sync_all()`). **Cache compatibility**: 100% compatible with existing `Sync Root` placeholders and hydrated files (in-place upgrade after graceful shutdown; no cache wipe required).
+
+Verified `cargo test` **28/28 PASS**, `cargo test --manifest-path ui/Cargo.toml` **6/6 PASS**, and `cargo build --release` (**0 warnings**). Pending live game-session `diag-bundle.json` verification.
+
+Planned workstreams & acceptance criteria:
+
+1. **Real WAF reduction (`fetch_engine.rs`)**:
+   - Recognize that OS RAM Page Cache already coalesces sequential HDD reads on `cold_store`, so CFAPI hydration must not spend SSD TBW on 64 KiB alignment for small/sparse reads.
+   - Tighten `is_seq` to strict monotonic forward progress (tracking `last_req_end`, not expanded `aligned_end`), eliminate backward overlap re-hydration, and prevent speculative tails from straddling a new 64 KiB NTFS sparse boundary (no `64 KiB + 8 KiB = 72 KiB` double-sparse-unit penalty).
+   - Ensure TBW `Soft` (70%) genuinely reduces `align_size` (not just `extra`).
+   - **Gate**: Mixed 4 KiB sparse/`mmap` + sequential workload achieves overall WAF `<= 1.5x` (vs `6.15x`–`17.99x`), with zero `72 KiB` sparse-straddle amplification.
+2. **Zero-waste locked-file writeback (`writeback.rs`, `placeholder.rs`)**:
+   - Probe write/convert lockability on `sync_path` *before* copying to HDD `.tmp` and calling `sync_all()`, returning `FlushOutcome::DeferredLocked` on `ERROR_SHARING_VIOLATION` (`32` / `0x80070020`).
+   - Preserve existing `retry_count` / `next_retry_at` inside `DirtyTracker::mark_dirty()` when an entry is already tracked so continuously appended game logs cannot defeat exponential backoff.
+   - Stop misattributing local SSD sharing violations to `wb_errors` or `cold_store_health = degraded`.
+   - **Gate**: Open exclusive-write file under continuous appends incurs `0` wasted HDD copies, `0` `wb_errors`, `cold_store_health == healthy`, and flushes cleanly in one pass once the app closes the handle.
+3. **Observability positive loop (`fetch_engine.rs`, `writeback.rs`, `metrics.rs`, `ipc.rs`)**:
+   - Add zero-disk-I/O diagnostics to `StatusSnapshot` / `diag-bundle.json`: `RequiredLength` bucket histogram (`req_bytes` / `xfer_bytes`), WAF breakdown (alignment vs. read-ahead vs. overlap bytes), bounded Top-10 high-WAF/high-xfer paths, `wb_deferred_locked` / `wb_bytes_written` / `wb_toctou_retries`, `req_bytes_delta` & `req_count_delta` in `TimeSeriesPoint`, and active runtime config parameters.
+   - **Gate**: `diag-bundle.json` directly surfaces per-bucket WAF, Top-N contributor paths, and writeback efficiency counters with zero extra disk I/O.
+

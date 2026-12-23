@@ -35,3 +35,28 @@ Non-obvious design contracts shared across modules. Consult before changing I/O,
 - **Passive `cold_store_health`**: `FetchEngine` and `DirtyTracker` (write-back flush and delete propagation) share a `set_cold_health_cb` wired to `RuntimeMetrics::record_cold_io_ok` / `record_cold_io_err`; `reconcile` reports `Degraded` on `errors_skipped > 0`. Status and timeseries handlers perform zero HDD probes.
 - **Discovery & timeseries contract**: `find_active_discovery` verifies PID liveness (`OpenProcess` + `GetExitCodeProcess`) and removes stale discovery JSON files automatically. `GET /api/timeseries` accepts both `?window=` (`5m`/`10m`/`15m`/`30m`/`1h`) and `?limit=`.
 - **Tray shutdown drain**: `WM_QUERYENDSESSION` registers `ShutdownBlockReasonCreate` before returning `LRESULT(1)`, holding the block until `engine_handle.join()` completes inside `WM_ENDSESSION`.
+
+## Upgrade & Existing Cache Compatibility Contract
+
+- **Compatible (in-place) upgrades**: Changes confined to in-memory runtime scheduling (alignment/read-ahead policy, write-back lock probing/backoff, eviction scoring, IPC/UI/telemetry) keep existing `Sync Root` placeholders, hydrated SSD extents, and HDD data intact. Always stop the running instance gracefully (IPC `shutdown` / tray safe exit so `WritebackService` drains dirty files and `CfDisconnectSyncRoot` completes cleanly) before replacing binaries; never `TerminateProcess` while `CfExecute` is active.
+- **Incompatible (breaking) upgrades**: Changes to `CF_SYNC_REGISTRATION` / `CF_SYNC_POLICIES`, deterministic `ProviderId` GUID derivation, placeholder `FileIdentity` encoding, or breaking `config.toml` / state-file schemas require:
+  1. Explicitly notifying the user of the incompatibility, affected paths, and whether hydrated cache or dirty files are impacted.
+  2. Waiting for user confirmation before performing either a safe migration (drain dirty files → unregister/re-register or re-stamp) or a clean cache reset (ensure zero `NOT_IN_SYNC` dirty files first, then clear/re-reconcile `Sync Root`).
+- **Dirty-file safety gate**: Never clear or recreate a `Sync Root` while `NOT_IN_SYNC` / un-flushed dirty files exist; flush and verify `InSync` on HDD first.
+
+## Diagnostic Telemetry & Optimization Feedback Loop (`ipc.rs`, `metrics.rs`, `fetch_engine.rs`, `writeback.rs`)
+
+Diagnostic bundles (`diag-bundle.json`) and logs should expose zero-extra-disk-I/O counters sufficient to separate **real physical waste** from **accounting artifacts** without guesswork:
+
+- **Hydration / WAF attribution**:
+  - `RequiredLength` size-bucket histogram (`<=4K`, `4K-16K`, `16K-64K`, `64K-256K`, `>256K`) with per-bucket `req_bytes` and `xfer_bytes` (separates true sequential reads from 4 KiB sparse/`mmap` amplification).
+  - WAF breakdown counters: alignment-padding bytes vs. speculative read-ahead bytes vs. overlap/re-transfer bytes (detects repeated writes inside the same 64 KiB window).
+  - Bounded Top-N hot/high-WAF relative paths (e.g., top 10 by `xfer_bytes` and extra amplified bytes) to pinpoint which game assets (`.wad`, `.pak`, etc.) drive TBW.
+  - `OptionalLength` presence/total from `CF_CALLBACK_PARAMETERS.FetchData` to observe kernel read-ahead hints.
+  - Per-interval `req_bytes_delta` and `req_count_delta` in `TimeSeriesPoint` alongside `hydrated_delta_bytes` and `interval_waf`.
+- **Write-back efficiency attribution**:
+  - Separate `wb_deferred_locked` (skipped pre-copy due to `ERROR_SHARING_VIOLATION` / `os error 32` while an app holds the file open) from real `wb_errors` (HDD I/O, permission, or unexpected CFAPI failures).
+  - Track `wb_bytes_written` and `wb_copy_aborted_toctou` (`ModifiedDuringFlush` count) so wasted HDD copies/fsyncs are immediately visible.
+  - Never attribute local SSD sharing violations (`0x80070020` / `os error 32`) on `sync_path` to `cold_store_health = degraded`.
+- **Active runtime config snapshot**: Include effective runtime parameters (`random_align_kb`, `workers`, `debounce_ms`, `min_residency_secs`, `reconcile_interval_secs`) in `StatusSnapshot` / `diag-bundle.json` so every bundle is self-describing.
+

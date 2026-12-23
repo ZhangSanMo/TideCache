@@ -76,6 +76,7 @@ pub unsafe extern "system" fn fetch_data_callback(
         let fetch = params.Anonymous.FetchData;
         let required_offset = fetch.RequiredFileOffset as u64;
         let required_len = fetch.RequiredLength as u64;
+        let optional_len = fetch.OptionalLength.max(0) as u64;
 
         if info.FileIdentity.is_null() || info.FileIdentityLength == 0 {
             let _ = send_transfer_error_raw(
@@ -113,6 +114,7 @@ pub unsafe extern "system" fn fetch_data_callback(
             request_key: info.RequestKey,
             required_offset,
             required_len,
+            optional_len,
             submit_seq: 0,
         };
 

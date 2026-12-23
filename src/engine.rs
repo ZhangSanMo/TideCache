@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::callback::CallbackContext;
 use crate::config::TideConfig;
 use crate::eviction::{run_eviction_cycle, AccessTracker, EvictionConfig};
-use crate::ipc::{IpcServer, RulesSummary, StatusProvider, StatusSnapshot};
+use crate::ipc::{IpcServer, RulesSummary, RuntimeConfigSummary, StatusProvider, StatusSnapshot};
 use crate::logging::{resolve_log_file, unix_now_ms, LogLevel, LoggerConfig};
 use crate::metrics::{ColdStoreHealth, EvictionSummary, ReconcileSummary, RuntimeMetrics};
 use crate::reconcile::reconcile_cold_to_sync;
@@ -46,6 +46,7 @@ struct EngineStatusProvider {
     config_file: Option<String>,
     rules_file: Option<String>,
     evict_cfg: EvictionConfig,
+    runtime_cfg: RuntimeConfigSummary,
     fetch_engine: Arc<crate::fetch_engine::FetchEngine>,
     dirty_tracker: Arc<DirtyTracker>,
     access_tracker: Arc<AccessTracker>,
@@ -119,6 +120,26 @@ impl StatusProvider for EngineStatusProvider {
             last_rules_reload_error: self.metrics.last_rules_reload_error(),
             config_file: self.config_file.clone(),
             can_restart: self.metrics.can_restart(),
+            wb_deferred_locked: self
+                .dirty_tracker
+                .writebacks_deferred_locked
+                .load(Ordering::Relaxed),
+            wb_toctou_retries: self
+                .dirty_tracker
+                .writebacks_toctou_retries
+                .load(Ordering::Relaxed),
+            wb_bytes_written: self
+                .dirty_tracker
+                .writeback_bytes_written
+                .load(Ordering::Relaxed),
+            fetch_align_pad_bytes: fstats.align_pad_bytes.load(Ordering::Relaxed),
+            fetch_readahead_bytes: fstats.readahead_bytes.load(Ordering::Relaxed),
+            fetch_overlap_bytes: fstats.overlap_retransfer_bytes.load(Ordering::Relaxed),
+            fetch_optional_hint_requests: fstats.optional_hint_requests.load(Ordering::Relaxed),
+            fetch_optional_hint_bytes: fstats.optional_hint_bytes.load(Ordering::Relaxed),
+            fetch_size_buckets: fstats.size_buckets(),
+            top_fetch_paths: self.fetch_engine.top_fetch_paths(10),
+            runtime_config: Some(self.runtime_cfg.clone()),
         }
     }
 }
@@ -246,12 +267,23 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         None
     };
 
+    let runtime_cfg = RuntimeConfigSummary {
+        workers: cfg.mount.workers,
+        random_align_kb: cfg.mount.random_align_kb,
+        debounce_ms: cfg.writeback.debounce_ms,
+        min_residency_secs: cfg.cache.min_residency_secs,
+        never_cache_idle_secs: cfg.cache.never_cache_idle_secs,
+        reconcile_interval_secs: cfg.reconcile.interval_secs,
+        evict_interval_secs: cfg.cache.evict_interval_secs,
+    };
+
     let status_provider: Arc<dyn StatusProvider> = Arc::new(EngineStatusProvider {
         sync_root: sync_root.clone(),
         cold_store: cold_store.clone(),
         config_file: args.config_path.as_ref().map(|p| p.display().to_string()),
         rules_file: cfg.mount.rules_file.as_ref().map(|p| p.display().to_string()),
         evict_cfg: evict_cfg.clone(),
+        runtime_cfg,
         fetch_engine: Arc::clone(&fetch_engine_ref),
         dirty_tracker: dirty_tracker.clone(),
         access_tracker: access_tracker.clone(),
@@ -305,6 +337,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             last_ts_sample = Instant::now();
             let fs = fetch_engine_ref.stats();
             metrics.sample_timeseries(
+                fs.total_requests.load(Ordering::Relaxed),
                 fs.requested_bytes.load(Ordering::Relaxed),
                 fs.bytes_transferred.load(Ordering::Relaxed),
                 fs.errors.load(Ordering::Relaxed),
