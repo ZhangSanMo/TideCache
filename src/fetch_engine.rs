@@ -119,6 +119,7 @@ pub struct FetchEngine {
     access_tracker: Arc<AccessTracker>,
     rules: Arc<SharedRules>,
     tbw: Arc<TbwBudget>,
+    cold_health_cb: std::sync::OnceLock<Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stopped: AtomicBool,
 }
@@ -163,6 +164,7 @@ impl FetchEngine {
             access_tracker,
             rules,
             tbw,
+            cold_health_cb: std::sync::OnceLock::new(),
             workers: Mutex::new(Vec::with_capacity(num_workers)),
             stopped: AtomicBool::new(false),
         });
@@ -179,6 +181,13 @@ impl FetchEngine {
         drop(handles);
 
         engine
+    }
+
+    pub fn set_cold_health_cb(
+        &self,
+        cb: Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>,
+    ) {
+        let _ = self.cold_health_cb.set(cb);
     }
 
     pub fn stats(&self) -> &FetchStats {
@@ -314,36 +323,49 @@ impl FetchEngine {
                 .requested_bytes
                 .fetch_add(job.required_len, Ordering::Relaxed);
 
-            if let Err(err) = self.execute_fetch(&job, &mut transfer_buf, &mut handle_cache) {
-                // 0x8007018E = HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_REQUEST_CANCELED):
-                // Normal kernel cancellation during concurrent/overlapping read-ahead.
-                let is_canceled = err
-                    .downcast_ref::<windows::core::Error>()
-                    .map(|e| (e.code().0 as u32) == 0x8007_018E)
-                    .unwrap_or(false);
-                if is_canceled {
-                    self.stats.cancellations.fetch_add(1, Ordering::Relaxed);
-                    continue;
+            match self.execute_fetch(&job, &mut transfer_buf, &mut handle_cache) {
+                Ok(()) => {
+                    if let Some(cb) = self.cold_health_cb.get() {
+                        cb(None);
+                    }
                 }
-                self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                let dedup_key = format!("fetch_err:{}", job.rel_path);
-                crate::tc_log_dedup!(
-                    crate::logging::LogLevel::Error,
-                    "FETCH",
-                    &dedup_key,
-                    "{} offset={} len={}: {err:#}",
-                    job.rel_path,
-                    job.required_offset,
-                    job.required_len
-                );
-                unsafe {
-                    let _ = send_transfer_error_raw(
-                        job.connection_key,
-                        job.transfer_key,
-                        job.request_key,
-                        job.required_offset as i64,
-                        job.required_len as i64,
+                Err(err) => {
+                    // 0x8007018E = HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_REQUEST_CANCELED):
+                    // Normal kernel cancellation during concurrent/overlapping read-ahead.
+                    let is_canceled = err
+                        .downcast_ref::<windows::core::Error>()
+                        .map(|e| (e.code().0 as u32) == 0x8007_018E)
+                        .unwrap_or(false);
+                    if is_canceled {
+                        self.stats.cancellations.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                    let os_code = err
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(|ioe| ioe.raw_os_error());
+                    if let Some(cb) = self.cold_health_cb.get() {
+                        cb(Some((os_code, format!("{:#}", err))));
+                    }
+                    let dedup_key = format!("fetch_err:{}", job.rel_path);
+                    crate::tc_log_dedup!(
+                        crate::logging::LogLevel::Error,
+                        "FETCH",
+                        &dedup_key,
+                        "{} offset={} len={}: {err:#}",
+                        job.rel_path,
+                        job.required_offset,
+                        job.required_len
                     );
+                    unsafe {
+                        let _ = send_transfer_error_raw(
+                            job.connection_key,
+                            job.transfer_key,
+                            job.request_key,
+                            job.required_offset as i64,
+                            job.required_len as i64,
+                        );
+                    }
                 }
             }
         }

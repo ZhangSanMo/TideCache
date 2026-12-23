@@ -36,6 +36,7 @@ pub struct MountRuntimeArgs {
     pub reconcile_trigger: Option<PathBuf>,
     pub evict_trigger: Option<PathBuf>,
     pub external_shutdown: Arc<AtomicBool>,
+    pub can_restart: bool,
     pub on_ready: Option<Box<dyn FnOnce(ReadyHandle) + Send>>,
 }
 
@@ -114,7 +115,10 @@ impl StatusProvider for EngineStatusProvider {
             last_evict: self.metrics.last_evict(),
             rules: rules_sum,
             rules_file: self.rules_file.clone(),
+            rules_reload_seq: self.metrics.rules_reload_seq(),
+            last_rules_reload_error: self.metrics.last_rules_reload_error(),
             config_file: self.config_file.clone(),
+            can_restart: self.metrics.can_restart(),
         }
     }
 }
@@ -127,6 +131,13 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let sync_root = cfg.mount.sync_root.clone().ok_or_else(|| {
         anyhow::anyhow!("--sync-root is required (or set [mount].sync_root in config.toml)")
     })?;
+
+    if !cold_store.exists() || !cold_store.is_dir() {
+        anyhow::bail!(
+            "Cold store directory does not exist or is not a directory: {}",
+            cold_store.display()
+        );
+    }
 
     let _instance_guard = InstanceGuard::acquire(&sync_root)?;
 
@@ -194,6 +205,18 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         emergency_watermark_pct: cfg.cache.emergency_watermark,
     };
 
+    let metrics = Arc::new(RuntimeMetrics::new());
+    metrics.set_has_rules_file(cfg.mount.rules_file.is_some());
+    metrics.set_can_restart(args.can_restart);
+    let cold_health_cb: Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync> = {
+        let m = Arc::clone(&metrics);
+        Arc::new(move |err| match err {
+            None => m.record_cold_io_ok(),
+            Some((code, msg)) => m.record_cold_io_err(code, msg),
+        })
+    };
+    dirty_tracker.set_cold_health_cb(Arc::clone(&cold_health_cb));
+
     let ctx = CallbackContext::new(
         cold_store.clone(),
         cfg.mount.workers,
@@ -204,6 +227,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         tbw.clone(),
         args.verbose,
     );
+    ctx.fetch_engine.set_cold_health_cb(cold_health_cb);
     let fetch_engine_ref = Arc::clone(&ctx.fetch_engine);
     let conn = SyncConnection::connect(&sync_root, ctx)?;
 
@@ -222,7 +246,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         None
     };
 
-    let metrics = Arc::new(RuntimeMetrics::new());
     let status_provider: Arc<dyn StatusProvider> = Arc::new(EngineStatusProvider {
         sync_root: sync_root.clone(),
         cold_store: cold_store.clone(),
@@ -296,6 +319,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                     Ok(new_engine) => {
                         let sum = new_engine.summary();
                         rules.replace(new_engine);
+                        metrics.record_rules_reload_ok();
                         crate::tc_info!(
                             "RULES",
                             "hot-reloaded from {}: pin_ext={:?} pin_paths={:?} nc_ext={:?} nc_paths={:?}",
@@ -307,15 +331,18 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                         );
                     }
                     Err(e) => {
+                        let msg = format!("{:#}", e);
+                        metrics.record_rules_reload_err(msg.clone());
                         crate::tc_error!(
                             "RULES",
-                            "hot-reload failed for {} (keeping previous rules): {:#}",
+                            "hot-reload failed for {} (keeping previous rules): {}",
                             p.display(),
-                            e
+                            msg
                         );
                     }
                 },
                 None => {
+                    metrics.record_rules_reload_err("no rules_file configured".to_string());
                     crate::tc_warn!("RULES", "reload-rules requested but no rules_file configured");
                 }
             }
@@ -346,6 +373,11 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                     metrics.set_last_reconcile(ReconcileSummary::from_stats(st));
                     if st.errors_skipped == 0 {
                         metrics.record_cold_io_ok();
+                    } else {
+                        metrics.record_cold_io_err(
+                            None,
+                            format!("reconcile skipped {} error(s)", st.errors_skipped),
+                        );
                     }
                 }
                 Err(e) => {

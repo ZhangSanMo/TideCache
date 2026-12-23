@@ -129,7 +129,6 @@ pub struct RuntimeMetrics {
     last_scanned_physical_bytes: AtomicU64,
     last_scan_ts_ms: AtomicU64,
     hydrated_at_last_scan: AtomicU64,
-    reclaimed_since_scan: AtomicU64,
 
     // Single-flight action flags
     pub reconcile_running: AtomicBool,
@@ -138,6 +137,12 @@ pub struct RuntimeMetrics {
     pub pending_evict: AtomicBool,
     pub pending_reload_rules: AtomicBool,
     pub pending_shutdown: AtomicBool,
+    pub pending_restart: AtomicBool,
+    can_restart: AtomicBool,
+
+    has_rules_file: AtomicBool,
+    rules_reload_seq: AtomicU64,
+    last_rules_reload_error: Mutex<Option<String>>,
 
     last_reconcile: Mutex<Option<ReconcileSummary>>,
     last_evict: Mutex<Option<EvictionSummary>>,
@@ -153,13 +158,17 @@ impl RuntimeMetrics {
             last_scanned_physical_bytes: AtomicU64::new(0),
             last_scan_ts_ms: AtomicU64::new(0),
             hydrated_at_last_scan: AtomicU64::new(0),
-            reclaimed_since_scan: AtomicU64::new(0),
             reconcile_running: AtomicBool::new(false),
             evict_running: AtomicBool::new(false),
             pending_reconcile: AtomicBool::new(false),
             pending_evict: AtomicBool::new(false),
             pending_reload_rules: AtomicBool::new(false),
             pending_shutdown: AtomicBool::new(false),
+            pending_restart: AtomicBool::new(false),
+            can_restart: AtomicBool::new(false),
+            has_rules_file: AtomicBool::new(false),
+            rules_reload_seq: AtomicU64::new(0),
+            last_rules_reload_error: Mutex::new(None),
             last_reconcile: Mutex::new(None),
             last_evict: Mutex::new(None),
             ts: Mutex::new(TimeSeriesState {
@@ -213,23 +222,51 @@ impl RuntimeMetrics {
             .store(physical_bytes, Ordering::Relaxed);
         self.hydrated_at_last_scan
             .store(current_session_hydrated, Ordering::Relaxed);
-        self.reclaimed_since_scan.store(0, Ordering::Relaxed);
         self.last_scan_ts_ms
             .store(unix_now_ms(), Ordering::Relaxed);
     }
 
-    #[allow(dead_code)]
-    pub fn record_reclaimed(&self, bytes: u64) {
-        self.reclaimed_since_scan.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    /// Zero-I/O estimate: `last_scanned + hydrated_since_scan - reclaimed_since_scan`.
+    /// Zero-I/O estimate: `last_scanned + hydrated_since_scan`.
     pub fn estimated_physical_bytes(&self, current_session_hydrated: u64) -> u64 {
         let base = self.last_scanned_physical_bytes.load(Ordering::Relaxed);
         let at_scan = self.hydrated_at_last_scan.load(Ordering::Relaxed);
         let delta_hyd = current_session_hydrated.saturating_sub(at_scan);
-        let reclaimed = self.reclaimed_since_scan.load(Ordering::Relaxed);
-        base.saturating_add(delta_hyd).saturating_sub(reclaimed)
+        base.saturating_add(delta_hyd)
+    }
+
+    pub fn set_has_rules_file(&self, has: bool) {
+        self.has_rules_file.store(has, Ordering::SeqCst);
+    }
+
+    pub fn has_rules_file(&self) -> bool {
+        self.has_rules_file.load(Ordering::SeqCst)
+    }
+
+    pub fn record_rules_reload_ok(&self) {
+        *self
+            .last_rules_reload_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.rules_reload_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn record_rules_reload_err(&self, msg: String) {
+        *self
+            .last_rules_reload_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        self.rules_reload_seq.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn rules_reload_seq(&self) -> u64 {
+        self.rules_reload_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn last_rules_reload_error(&self) -> Option<String> {
+        self.last_rules_reload_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn last_scan_ts_ms(&self) -> u64 {
@@ -285,6 +322,28 @@ impl RuntimeMetrics {
         self.pending_shutdown.store(true, Ordering::SeqCst);
     }
 
+    pub fn set_can_restart(&self, can: bool) {
+        self.can_restart.store(can, Ordering::SeqCst);
+    }
+
+    pub fn can_restart(&self) -> bool {
+        self.can_restart.load(Ordering::SeqCst)
+    }
+
+    /// Request a graceful engine restart (only accepted when hosted by a supervisor such as `tidecache-tray`).
+    pub fn trigger_restart(&self) -> bool {
+        if !self.can_restart.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.pending_restart.store(true, Ordering::SeqCst);
+        self.pending_shutdown.store(true, Ordering::SeqCst);
+        true
+    }
+
+    pub fn restart_requested(&self) -> bool {
+        self.pending_restart.load(Ordering::SeqCst)
+    }
+
     pub fn sample_timeseries(
         &self,
         total_req_bytes: u64,
@@ -338,8 +397,24 @@ mod tests {
         m.record_scan_baseline(10_000, 1_000);
         assert_eq!(m.estimated_physical_bytes(1_000), 10_000);
         assert_eq!(m.estimated_physical_bytes(3_500), 12_500);
-        m.record_reclaimed(2_000);
-        assert_eq!(m.estimated_physical_bytes(3_500), 10_500);
+        m.record_scan_baseline(8_000, 3_500);
+        assert_eq!(m.estimated_physical_bytes(3_500), 8_000);
+    }
+
+    #[test]
+    fn test_rules_reload_status_tracking() {
+        let m = RuntimeMetrics::new();
+        assert!(!m.has_rules_file());
+        assert_eq!(m.rules_reload_seq(), 0);
+        assert!(m.last_rules_reload_error().is_none());
+        m.set_has_rules_file(true);
+        assert!(m.has_rules_file());
+        m.record_rules_reload_err("parse failed".into());
+        assert_eq!(m.rules_reload_seq(), 1);
+        assert_eq!(m.last_rules_reload_error().as_deref(), Some("parse failed"));
+        m.record_rules_reload_ok();
+        assert_eq!(m.rules_reload_seq(), 2);
+        assert!(m.last_rules_reload_error().is_none());
     }
 
     #[test]

@@ -43,6 +43,7 @@ pub struct DirtyTracker {
     pub dehydrates_blocked: AtomicU64,
     pub deletes_propagated: AtomicU64,
     pub renames_propagated: AtomicU64,
+    cold_health_cb: std::sync::OnceLock<Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>>,
 }
 
 impl DirtyTracker {
@@ -56,7 +57,21 @@ impl DirtyTracker {
             dehydrates_blocked: AtomicU64::new(0),
             deletes_propagated: AtomicU64::new(0),
             renames_propagated: AtomicU64::new(0),
+            cold_health_cb: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn set_cold_health_cb(
+        &self,
+        cb: Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>,
+    ) {
+        let _ = self.cold_health_cb.set(cb);
+    }
+
+    fn report_cold_health(&self, err: Option<(Option<i32>, String)>) {
+        if let Some(cb) = self.cold_health_cb.get() {
+            cb(err);
+        }
     }
 
     pub fn normalize(rel: &str) -> String {
@@ -521,6 +536,7 @@ fn process_pending_ops(
             Ok(FlushOutcome::Flushed) => {
                 tracker.clear_if_unchanged(&norm_key, ts);
                 tracker.writebacks_completed.fetch_add(1, Ordering::Relaxed);
+                tracker.report_cold_health(None);
                 cold_changed = true;
             }
             Ok(FlushOutcome::ModifiedDuringFlush) => {
@@ -535,6 +551,10 @@ fn process_pending_ops(
             Err(err) => {
                 tracker.writeback_errors.fetch_add(1, Ordering::Relaxed);
                 let retries = tracker.record_retry_backoff(&norm_key);
+                let os_code = err
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|ioe| ioe.raw_os_error());
+                tracker.report_cold_health(Some((os_code, format!("{:#}", err))));
                 let dedup_key = format!("wb_err:{}", orig_rel);
                 crate::tc_log_dedup!(
                     crate::logging::LogLevel::Error,
@@ -565,10 +585,27 @@ fn process_pending_ops(
             } else {
                 fs::remove_file(&cold_path)
             };
-            if res.is_ok() {
-                tracker.deletes_propagated.fetch_add(1, Ordering::Relaxed);
-                cold_changed = true;
-                crate::tc_debug!("WRITEBACK", "propagated delete -> HDD: {}", orig_rel);
+            match res {
+                Ok(()) => {
+                    tracker.deletes_propagated.fetch_add(1, Ordering::Relaxed);
+                    tracker.report_cold_health(None);
+                    cold_changed = true;
+                    crate::tc_debug!("WRITEBACK", "propagated delete -> HDD: {}", orig_rel);
+                }
+                Err(err) => {
+                    tracker.writeback_errors.fetch_add(1, Ordering::Relaxed);
+                    let os_code = err.raw_os_error();
+                    tracker.report_cold_health(Some((os_code, format!("delete {}: {}", orig_rel, err))));
+                    let dedup_key = format!("del_err:{}", orig_rel);
+                    crate::tc_log_dedup!(
+                        crate::logging::LogLevel::Warn,
+                        "WRITEBACK",
+                        &dedup_key,
+                        "delete propagation failed for {}: {}",
+                        orig_rel,
+                        err
+                    );
+                }
             }
         }
     }

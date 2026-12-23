@@ -78,7 +78,13 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub rules_file: Option<String>,
     #[serde(default)]
+    pub rules_reload_seq: u64,
+    #[serde(default)]
+    pub last_rules_reload_error: Option<String>,
+    #[serde(default)]
     pub config_file: Option<String>,
+    #[serde(default)]
+    pub can_restart: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,11 +149,44 @@ pub fn read_discovery(path: &Path) -> Result<InstanceDiscovery> {
     Ok(info)
 }
 
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if pid == std::process::id() {
+        return true;
+    }
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut exit_code: u32 = 0;
+        let ok = GetExitCodeProcess(handle, &mut exit_code).is_ok();
+        let _ = CloseHandle(handle);
+        // STILL_ACTIVE == 259
+        ok && exit_code == 259
+    }
+}
+
 /// Find a running instance discovery file (matching `sync_root` if given, or the sole active one).
+/// Cleans up stale discovery JSON files left behind by dead PIDs.
 pub fn find_active_discovery(sync_root: Option<&Path>) -> Result<InstanceDiscovery> {
     if let Some(sr) = sync_root {
         let p = discovery_path_for(sr);
-        return read_discovery(&p);
+        let info = read_discovery(&p)?;
+        if !is_pid_alive(info.pid) {
+            let _ = fs::remove_file(&p);
+            bail!(
+                "Stale TideCache discovery file removed for dead PID {} ({})",
+                info.pid,
+                sr.display()
+            );
+        }
+        return Ok(info);
     }
     let dir = instances_dir();
     if !dir.exists() {
@@ -159,7 +198,11 @@ pub fn find_active_discovery(sync_root: Option<&Path>) -> Result<InstanceDiscove
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
             if let Ok(info) = read_discovery(&path) {
-                found.push(info);
+                if is_pid_alive(info.pid) {
+                    found.push(info);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
             }
         }
     }
@@ -431,8 +474,17 @@ fn handle_connection(
             write_json(&mut stream, 200, "OK", &body);
         }
         ("GET", "/api/timeseries") => {
+            let window_limit = parse_query_param(query, "window").and_then(|w| match w.to_ascii_lowercase().as_str() {
+                "5m" => Some(30usize),
+                "10m" => Some(60usize),
+                "15m" => Some(90usize),
+                "30m" => Some(180usize),
+                "1h" | "60m" => Some(360usize),
+                _ => None,
+            });
             let limit = parse_query_param(query, "limit")
                 .and_then(|s| s.parse::<usize>().ok())
+                .or(window_limit)
                 .unwrap_or(360)
                 .clamp(1, 360);
             let pts = metrics.timeseries(limit);
@@ -460,13 +512,21 @@ fn handle_connection(
             write_json(&mut stream, if accepted { 202 } else { 409 }, "OK", &body);
         }
         ("POST", "/api/actions/reload-rules") => {
-            metrics.trigger_reload_rules();
-            write_json(
-                &mut stream,
-                202,
-                "Accepted",
-                r#"{"accepted":true,"action":"reload-rules"}"#,
-            );
+            if !metrics.has_rules_file() {
+                write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    r#"{"accepted":false,"action":"reload-rules","error":"no rules_file configured on daemon"}"#,
+                );
+            } else {
+                metrics.trigger_reload_rules();
+                let body = format!(
+                    r#"{{"accepted":true,"action":"reload-rules","prev_seq":{}}}"#,
+                    metrics.rules_reload_seq()
+                );
+                write_json(&mut stream, 202, "Accepted", &body);
+            }
         }
         ("POST", "/api/actions/shutdown") => {
             metrics.trigger_shutdown();
@@ -476,6 +536,23 @@ fn handle_connection(
                 "Accepted",
                 r#"{"accepted":true,"action":"shutdown"}"#,
             );
+        }
+        ("POST", "/api/actions/restart") => {
+            if metrics.trigger_restart() {
+                write_json(
+                    &mut stream,
+                    202,
+                    "Accepted",
+                    r#"{"accepted":true,"action":"restart"}"#,
+                );
+            } else {
+                write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    r#"{"accepted":false,"action":"restart","error":"restart is only supported when running under tidecache-tray"}"#,
+                );
+            }
         }
         _ => {
             write_json(&mut stream, 404, "Not Found", r#"{"error":"not found"}"#);
@@ -600,7 +677,10 @@ mod tests {
                     never_cache_paths: vec![],
                 },
                 rules_file: None,
+                rules_reload_seq: 0,
+                last_rules_reload_error: None,
                 config_file: None,
+                can_restart: false,
             }
         }
     }
@@ -666,6 +746,27 @@ mod tests {
         let (c2, _) = send_ipc_request(&srv.discovery, "POST", "/api/actions/reconcile").unwrap();
         assert_eq!(c1, 202);
         assert_eq!(c2, 409);
+
+        // 5. reload-rules rejected with 409 when no rules_file configured, accepted (202) when set
+        let (cr1, _) = send_ipc_request(&srv.discovery, "POST", "/api/actions/reload-rules").unwrap();
+        assert_eq!(cr1, 409);
+        metrics.set_has_rules_file(true);
+        let (cr2, body2) =
+            send_ipc_request(&srv.discovery, "POST", "/api/actions/reload-rules").unwrap();
+        assert_eq!(cr2, 202);
+        assert!(body2.contains("\"prev_seq\":0"));
+
+        // 6. restart rejected with 409 when can_restart=false, accepted (202) when true
+        let (rr1, _) = send_ipc_request(&srv.discovery, "POST", "/api/actions/restart").unwrap();
+        assert_eq!(rr1, 409);
+        assert!(!metrics.restart_requested());
+        metrics.set_can_restart(true);
+        let (rr2, body_r2) =
+            send_ipc_request(&srv.discovery, "POST", "/api/actions/restart").unwrap();
+        assert_eq!(rr2, 202);
+        assert!(body_r2.contains("\"action\":\"restart\""));
+        assert!(metrics.restart_requested());
+        assert!(metrics.pending_shutdown.load(Ordering::SeqCst));
 
         srv.stop();
     }
