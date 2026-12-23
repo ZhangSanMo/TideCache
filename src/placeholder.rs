@@ -12,13 +12,14 @@ use windows::Win32::Storage::CloudFilters::{
     CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
     CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
     CF_PLACEHOLDER_INFO_BASIC, CF_SET_IN_SYNC_FLAG_NONE, CF_UPDATE_FLAG_DEHYDRATE,
-    CF_UPDATE_FLAG_MARK_IN_SYNC,
+    CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_NONE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetCompressedFileSizeW, GetFileAttributesW, SetFileAttributesW,
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_NO_RECALL,
     FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE,
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
     INVALID_FILE_SIZE, OPEN_EXISTING,
@@ -316,7 +317,7 @@ pub fn get_placeholder_identity(path: &Path) -> Result<Option<String>> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_NO_RECALL,
+            FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_BACKUP_SEMANTICS,
             None,
         )
         .with_context(|| format!("CreateFileW failed for placeholder id {}", path.display()))?;
@@ -419,9 +420,21 @@ pub fn convert_to_in_sync_placeholder(path: &Path, rel_str: &str) -> Result<()> 
 
 /// Update only a renamed placeholder's `FileIdentity` (without dehydrating hot SSD data)
 /// so future dehydrate/rehydrate cycles fetch from the new HDD path.
-pub fn update_placeholder_identity(sync_path: &Path, new_rel_str: &str) -> Result<()> {
+/// Works for both file and directory placeholders (`FILE_FLAG_BACKUP_SEMANTICS`).
+/// When `preserve_dirty` is true, omits `CF_UPDATE_FLAG_MARK_IN_SYNC` so unsaved edits
+/// are never silently cleared.
+pub fn update_placeholder_identity(
+    sync_path: &Path,
+    new_rel_str: &str,
+    preserve_dirty: bool,
+) -> Result<()> {
     let path_wide = to_wide_path(sync_path);
     let rel_bytes = new_rel_str.as_bytes();
+    let flags = if preserve_dirty {
+        CF_UPDATE_FLAG_NONE
+    } else {
+        CF_UPDATE_FLAG_MARK_IN_SYNC
+    };
     unsafe {
         let handle = CreateFileW(
             PCWSTR(path_wide.as_ptr()),
@@ -429,7 +442,7 @@ pub fn update_placeholder_identity(sync_path: &Path, new_rel_str: &str) -> Resul
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_NO_RECALL,
+            FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_BACKUP_SEMANTICS,
             None,
         )
         .with_context(|| format!("CreateFileW failed for rename identity {}", sync_path.display()))?;
@@ -440,7 +453,7 @@ pub fn update_placeholder_identity(sync_path: &Path, new_rel_str: &str) -> Resul
             Some(rel_bytes.as_ptr() as *const _),
             rel_bytes.len() as u32,
             None,
-            CF_UPDATE_FLAG_MARK_IN_SYNC,
+            flags,
             None,
             None,
         );

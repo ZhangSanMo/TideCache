@@ -31,6 +31,15 @@ Verified findings on Windows 10 Pro (Build 19045) with Rust `x86_64-pc-windows-g
 - Unbounded `1 MiB` read-ahead per `FETCH_DATA` callback interacts with Windows Cache Manager prefetch to create a runaway hydration feedback loop (`42.81 MiB` hydrated for an `8 MiB` read). Cap speculative read-ahead proportionally (`<= 2× req_len`, max `256 KiB`).
 - Hard-killing (`TerminateProcess`) a `mount` process while an in-flight `CfExecute` callback is active can leave a kernel `WaitReason=Executive` thread on that volume's `cldflt.sys` instance until reboot. Use `--stop-file` for graceful `CfDisconnectSyncRoot` shutdown in normal operation, and wait for OS read-ahead callbacks to settle before testing crash recovery.
 - Offline reads of an already-hydrated range must stay inside hydrated bounds (e.g., leaving trailing margin) or OS sequential read-ahead will cross into unhydrated bytes and block waiting for a provider.
+- While offline (provider stopped), `CreateFileW` / `File::open` on an unhydrated placeholder still succeeds (so Explorer can inspect metadata/icons); it is **reading bytes** that fails cleanly with `ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING (os error 362)`.
+
+## Writeback watcher, directory renames, `mmap`, and long paths
+
+- `ReadDirectoryChangesW` requires `FILE_NOTIFY_CHANGE_DIR_NAME` to receive directory rename events (`FILE_ACTION_RENAMED_OLD_NAME`/`NEW_NAME`), and `FILE_NOTIFY_CHANGE_ATTRIBUTES` to detect pure memory-mapped (`CreateFileMappingW` / `MapViewOfFile` / `FlushViewOfFile`) dirty writes where `FILE_NOTIFY_CHANGE_LAST_WRITE` is delayed or omitted on Windows 10.
+- Cached idle read-only HDD handles inside `FetchEngine` block directory renames on Windows with `os error 5 (Access Denied)`. Calling `invalidate_handles()` (which notifies the worker condvar to immediately `handle_cache.clear()`) plus a brief yield *before* `fs::rename` / `fs::remove_*` releases them in `< 1ms`.
+- Unhydrated (`0 B`) cross-directory moves often arrive as `FILE_ACTION_REMOVED` + `FILE_ACTION_ADDED` rather than `RENAMED_OLD_NAME`/`NEW_NAME`. `flush_one_file()` compares `get_placeholder_identity()` against the current `rel_path` and refreshes stale identities via `update_placeholder_identity()`.
+- Updating a directory placeholder's `FileIdentity` requires `FILE_FLAG_BACKUP_SEMANTICS`; cascading updates to child files inside a renamed directory should use `preserve_dirty = true` (`CF_UPDATE_FLAG_NONE`) so unsaved dirty child edits are never falsely marked `InSync`.
+- When adding `\\?\` extended-length prefixes during recursive `reconcile_cold_to_sync`, strip `\\?\` (or `\\?\UNC\`) from both sides before calling `strip_prefix` — otherwise deep entries silently fail `strip_prefix` and disappear from `cold_rel_paths`. As a fail-safe, never run `reconcile_deletions` when `stats.errors_skipped > 0`.
 
 ## Unbuffered direct disk I/O (`FILE_FLAG_NO_BUFFERING`)
 
@@ -39,4 +48,4 @@ Verified findings on Windows 10 Pro (Build 19045) with Rust `x86_64-pc-windows-g
 ## GNU toolchain (`x86_64-pc-windows-gnu`) & Cargo dependencies
 
 - Keep `clap` with `default-features = false` (omitting `color` / `anstream`) so Cargo does not pull `windows-sys v0.101+` with `raw-dylib`, which invokes `dlltool.exe` and fails without an external MinGW binutils setup.
-- `windows v0.58` links via bundled `windows-targets` import libraries and builds cleanly with zero MSVC / Build Tools installed. Required features: `Win32_Foundation`, `Win32_Security`, `Win32_Storage_CloudFilters`, `Win32_Storage_FileSystem`, `Win32_System_IO`, `Win32_System_Threading`, `Win32_System_CorrelationVector`, `Win32_System_Console`, `Win32_System_Ioctl`.
+- `windows v0.58` links via bundled `windows-targets` import libraries and builds cleanly with zero MSVC / Build Tools installed. Required features: `Win32_Foundation`, `Win32_Security`, `Win32_Storage_CloudFilters`, `Win32_Storage_FileSystem`, `Win32_System_IO`, `Win32_System_Threading`, `Win32_System_CorrelationVector`, `Win32_System_Console`, `Win32_System_Ioctl`, `Win32_System_Memory`.

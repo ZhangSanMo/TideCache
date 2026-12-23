@@ -21,4 +21,5 @@ features = [
     "Win32_System_CorrelationVector",
     "Win32_System_Console",
     "Win32_System_Ioctl",
+    "Win32_System_Memory",
 ]

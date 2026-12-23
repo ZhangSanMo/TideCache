@@ -184,10 +184,13 @@ impl FetchEngine {
         &self.stats
     }
 
-    /// Invalidate all per-worker cached HDD file handles (e.g., after reconcile or writeback
-    /// replaces/renames/deletes a file on HDD) so workers never serve stale inode data.
+    /// Invalidate all per-worker cached HDD file handles (e.g., before/after reconcile or
+    /// writeback renames/deletes/replaces a file or directory on HDD) so workers immediately
+    /// release open OS handles and never block directory renames or serve stale inode data.
     pub fn invalidate_handles(&self) {
         self.handle_gen.fetch_add(1, Ordering::Release);
+        let (_, cv) = &*self.state;
+        cv.notify_all();
     }
 
     pub fn submit(&self, mut job: FetchJob) -> bool {
@@ -284,16 +287,24 @@ impl FetchEngine {
         // (eliminates per-request heap zeroing and CreateFileW/CloseHandle churn).
         let mut transfer_buf = vec![0u8; TRANSFER_CHUNK_SIZE];
         let mut handle_cache: HashMap<String, (File, u64, Instant, u64)> = HashMap::new();
+        let mut seen_gen = self.handle_gen.load(Ordering::Acquire);
 
         loop {
             let job = {
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                while guard.queue.is_empty() && !guard.shutting_down {
+                loop {
+                    let cur_gen = self.handle_gen.load(Ordering::Acquire);
+                    if cur_gen != seen_gen {
+                        handle_cache.clear();
+                        seen_gen = cur_gen;
+                    }
+                    if let Some(j) = guard.queue.pop_front() {
+                        break j;
+                    }
+                    if guard.shutting_down {
+                        return;
+                    }
                     guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                }
-                match guard.queue.pop_front() {
-                    Some(j) => j,
-                    None => return, // shutting_down and queue drained
                 }
             };
 

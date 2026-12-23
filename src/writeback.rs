@@ -13,8 +13,9 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
     FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::CancelIoEx;
@@ -117,6 +118,31 @@ impl DirtyTracker {
         let key = Self::normalize(rel_path);
         let guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         guard.contains_key(&key)
+    }
+
+    /// Remap any tracked dirty entries under `old_prefix\` to `new_prefix\` when a
+    /// directory placeholder is renamed while files inside it have unsaved edits.
+    pub fn migrate_prefix(&self, old_rel: &str, new_rel: &str) {
+        let old_prefix = format!("{}\\", Self::normalize(old_rel).trim_end_matches('\\'));
+        let new_orig_prefix = format!("{}\\", Self::clean_orig(new_rel).trim_end_matches('\\'));
+        let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        let to_move: Vec<(String, DirtyEntry)> = guard
+            .iter()
+            .filter(|(k, _)| k.starts_with(&old_prefix))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (old_k, mut entry) in to_move {
+            guard.remove(&old_k);
+            let suffix_orig = entry
+                .orig_rel
+                .get(old_prefix.len()..)
+                .unwrap_or("")
+                .to_string();
+            let new_orig = format!("{}{}", new_orig_prefix, suffix_orig);
+            let new_k = Self::normalize(&new_orig);
+            entry.orig_rel = new_orig;
+            guard.insert(new_k, entry);
+        }
     }
 
     pub fn record_blocked_dehydrate(&self) {
@@ -365,6 +391,8 @@ fn watcher_loop(
                 buf.len() as u32,
                 true,
                 FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_ATTRIBUTES
                     | FILE_NOTIFY_CHANGE_SIZE
                     | FILE_NOTIFY_CHANGE_LAST_WRITE,
                 Some(&mut bytes_returned),
@@ -467,6 +495,12 @@ fn process_pending_ops(
 
     // 1. Renames first (so placeholder FileIdentity updates before any dirty flush or delete)
     for (old_rel, new_rel) in tracker.take_ready_renames(debounce) {
+        // Release any cached HDD handles BEFORE renaming so Windows does not fail with
+        // ERROR_ACCESS_DENIED (os error 5) when renaming a directory containing a hot file.
+        if let Some(cb) = on_cold_change {
+            cb();
+            thread::sleep(Duration::from_millis(25));
+        }
         if handle_rename(sync_root, cold_store, &old_rel, &new_rel, tracker, verbose) {
             tracker.renames_propagated.fetch_add(1, Ordering::Relaxed);
             cold_changed = true;
@@ -513,6 +547,10 @@ fn process_pending_ops(
         }
         let cold_path = cold_store.join(&orig_rel);
         if cold_path.exists() {
+            if let Some(cb) = on_cold_change {
+                cb();
+                thread::sleep(Duration::from_millis(25));
+            }
             let res = if cold_path.is_dir() {
                 fs::remove_dir_all(&cold_path)
             } else {
@@ -535,6 +573,55 @@ fn process_pending_ops(
     }
 }
 
+fn cascade_dir_identities(
+    sync_root: &Path,
+    cur_dir: &Path,
+    tracker: &DirtyTracker,
+    verbose: bool,
+) -> usize {
+    let mut updated = 0usize;
+    let Ok(rd) = fs::read_dir(cur_dir) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel_path) = path.strip_prefix(sync_root) else {
+            continue;
+        };
+        let rel_str = rel_path.to_string_lossy().replace('/', "\\");
+        let is_dirty = ft.is_file()
+            && (tracker.is_dirty(&rel_str) || !is_placeholder_in_sync(&path).unwrap_or(false));
+
+        if let Ok(Some(cur_id)) = get_placeholder_identity(&path) {
+            if DirtyTracker::normalize(&cur_id) != DirtyTracker::normalize(&rel_str) {
+                match update_placeholder_identity(&path, &rel_str, is_dirty) {
+                    Ok(()) => {
+                        updated += 1;
+                    }
+                    Err(e) => {
+                        if verbose {
+                            eprintln!(
+                                "[TideCache][RENAME][WARN] cascade identity {} failed: {:#}",
+                                rel_str, e
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if ft.is_dir() {
+            updated += cascade_dir_identities(sync_root, &path, tracker, verbose);
+        }
+    }
+    updated
+}
+
 fn handle_rename(
     sync_root: &Path,
     cold_store: &Path,
@@ -549,6 +636,40 @@ fn handle_rename(
     }
     let old_cold = cold_store.join(old_rel);
     let new_cold = cold_store.join(new_rel);
+    let is_dir = new_sync.is_dir();
+
+    if is_dir {
+        tracker.migrate_prefix(old_rel, new_rel);
+        let mut hdd_mirrored = false;
+        if old_cold.exists() && DirtyTracker::normalize(old_rel) != DirtyTracker::normalize(new_rel) {
+            if let Some(parent) = new_cold.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Err(e) = fs::rename(&old_cold, &new_cold) {
+                if verbose {
+                    eprintln!(
+                        "[TideCache][RENAME][WARN] HDD dir rename {} -> {} failed: {}",
+                        old_rel, new_rel, e
+                    );
+                }
+                return false;
+            }
+            hdd_mirrored = true;
+        }
+        if let Ok(Some(cur_id)) = get_placeholder_identity(&new_sync) {
+            if DirtyTracker::normalize(&cur_id) != DirtyTracker::normalize(new_rel) {
+                let _ = update_placeholder_identity(&new_sync, new_rel, false);
+            }
+        }
+        let cascaded = cascade_dir_identities(sync_root, &new_sync, tracker, verbose);
+        if verbose {
+            eprintln!(
+                "[TideCache][RENAME][DIR] {} -> {} (hdd_mirrored={}, child_ids_updated={})",
+                old_rel, new_rel, hdd_mirrored, cascaded
+            );
+        }
+        return hdd_mirrored || cascaded > 0;
+    }
 
     match get_placeholder_identity(&new_sync) {
         Ok(Some(cur_id)) => {
@@ -572,7 +693,9 @@ fn handle_rename(
                         return false;
                     }
                 }
-                if let Err(e) = update_placeholder_identity(&new_sync, new_rel) {
+                let preserve_dirty = tracker.is_dirty(new_rel)
+                    || !is_placeholder_in_sync(&new_sync).unwrap_or(false);
+                if let Err(e) = update_placeholder_identity(&new_sync, new_rel, preserve_dirty) {
                     if verbose {
                         eprintln!(
                             "[TideCache][RENAME][WARN] update_placeholder_identity {} failed: {:#}",
@@ -721,8 +844,12 @@ pub fn flush_one_file(
     // Mark InSync with kernel USN optimistic lock; if it's a brand-new plain file,
     // convert it to an InSync placeholder (preserving original filename casing in FileIdentity).
     match get_placeholder_identity(&sync_path) {
-        Ok(Some(_)) => {
-            if let Err(err) = set_in_sync_with_usn(&sync_path, true, pre_usn) {
+        Ok(Some(cur_id)) => {
+            if DirtyTracker::normalize(&cur_id) != DirtyTracker::normalize(rel_path) {
+                // Cross-directory move emitted REMOVED + ADDED instead of RENAME:
+                // refresh FileIdentity to match the new path while marking InSync.
+                update_placeholder_identity(&sync_path, rel_path, false)?;
+            } else if let Err(err) = set_in_sync_with_usn(&sync_path, true, pre_usn) {
                 // If kernel rejected due to USN conflict (0x8007018C), treat as ModifiedDuringFlush
                 let is_conflict = err
                     .downcast_ref::<windows::core::Error>()

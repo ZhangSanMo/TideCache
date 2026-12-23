@@ -20,6 +20,28 @@ pub struct ReconcileStats {
     pub errors_skipped: usize,
 }
 
+fn strip_extended_prefix(p: &Path) -> std::path::PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{}", rest))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+fn ensure_long_prefix(p: &Path) -> std::path::PathBuf {
+    let s = p.to_string_lossy();
+    if s.len() < 240 || s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+        p.to_path_buf()
+    } else if let Some(rest) = s.strip_prefix(r"\\") {
+        std::path::PathBuf::from(format!(r"\\?\UNC\{}", rest))
+    } else {
+        std::path::PathBuf::from(format!(r"\\?\{}", s))
+    }
+}
+
 /// Incrementally synchronize HDD cold_store -> SSD sync_root placeholders.
 /// Dirty SSD files (NotInSync or tracked dirty) are never overwritten or deleted.
 /// Per-file errors (e.g. sharing violations) are skipped without aborting the pass.
@@ -41,7 +63,10 @@ pub fn reconcile_cold_to_sync(
         &mut stats,
     );
 
-    reconcile_deletions(sync_root, sync_root, &cold_rel_paths, dirty, &mut stats);
+    // Fail-safe: never run deletion sweep if forward scan encountered any read/stat/prefix error.
+    if stats.errors_skipped == 0 {
+        reconcile_deletions(sync_root, sync_root, &cold_rel_paths, dirty, &mut stats);
+    }
 
     if stats.files_updated > 0 || stats.files_deleted > 0 {
         if let Some(cb) = on_cold_change {
@@ -87,7 +112,7 @@ fn reconcile_forward(
             continue;
         }
 
-        let cold_path = entry.path();
+        let cold_path = ensure_long_prefix(&entry.path());
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
         if name_str.ends_with(".tidecache.tmp") {
@@ -98,14 +123,16 @@ fn reconcile_forward(
             stats.errors_skipped += 1;
             continue;
         };
-        let Ok(rel_path) = cold_path.strip_prefix(cold_root) else {
+        let raw_cold_path = strip_extended_prefix(&entry.path());
+        let clean_cold_root = strip_extended_prefix(cold_root);
+        let Ok(rel_path) = raw_cold_path.strip_prefix(&clean_cold_root) else {
             stats.errors_skipped += 1;
             continue;
         };
         let rel_str = rel_path.to_string_lossy().replace('/', "\\");
         cold_rel_paths.insert(rel_str.to_lowercase());
 
-        let sync_target = cur_sync.join(&file_name);
+        let sync_target = ensure_long_prefix(&cur_sync.join(&file_name));
 
         if ft.is_dir() {
             if sync_target.exists() && sync_target.is_file() {
@@ -119,12 +146,12 @@ fn reconcile_forward(
                 }
             }
             if !sync_target.exists() {
-                if create_dir_placeholder(cur_sync, &file_name, &cold_meta, &rel_str).is_ok() {
-                    stats.dirs_added += 1;
-                } else {
+                if let Err(e) = create_dir_placeholder(cur_sync, &file_name, &cold_meta, &rel_str) {
+                    eprintln!("[TideCache][RECONCILE][DIR_ERR] {}: {:#}", rel_str, e);
                     stats.errors_skipped += 1;
                     continue;
                 }
+                stats.dirs_added += 1;
             }
             reconcile_forward(
                 cold_root,
@@ -142,10 +169,11 @@ fn reconcile_forward(
                 }
             }
             if !sync_target.exists() {
-                if create_file_placeholder(cur_sync, &file_name, &cold_meta, &rel_str).is_ok() {
-                    stats.files_added += 1;
-                } else {
+                if let Err(e) = create_file_placeholder(cur_sync, &file_name, &cold_meta, &rel_str) {
+                    eprintln!("[TideCache][RECONCILE][FILE_ERR] {}: {:#}", rel_str, e);
                     stats.errors_skipped += 1;
+                } else {
+                    stats.files_added += 1;
                 }
             } else {
                 let Ok(sync_meta) = fs::metadata(&sync_target) else {
