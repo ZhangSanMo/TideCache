@@ -1,4 +1,5 @@
 /target/
+/ui/target/
 /target_run/
 /.sandbox*/
 /.tmp/
