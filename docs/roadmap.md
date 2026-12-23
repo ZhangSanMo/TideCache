@@ -12,11 +12,14 @@ Verified all 5 binary gates on both 16 MiB and 1 GiB (`1,073,741,824 B`) files i
 4. **Dehydration & re-hydration**: `CfDehydratePlaceholder` dropped `physical` back to `0 B`; re-reading the same 4 MiB range transparently re-hydrated to `4.00 MiB` with matching SHA-256.
 5. **Crash recovery**: After hard-killing `mount`, the hydrated range remained readable offline; restarting `mount` resumed `FETCH_DATA` for `offset = 512 MiB` (4 MiB) with matching SHA-256 and `physical = 8,388,608 B (8.00 MiB)`.
 
-## Phase 1: High-Performance I/O Loop & Data Safety
+## Phase 1: High-Performance I/O Loop & Data Safety (Completed)
 
-1. **Concurrent fetch & aligned reads**: Multithreaded `FETCH_DATA` handling with block alignment (64 KiB–1 MiB) and sequential read-ahead coalescing to minimize HDD seeks.
-2. **Write path & dirty protection**: Monitor Sync Root mutations (`ReadDirectoryChangesW` / USN / `CF_IN_SYNC_STATE`). Block dehydration on dirty files until asynchronously flushed back to HDD and marked `InSync`.
-3. **Incremental sync**: Propagate HDD additions, updates, and deletions into SSD placeholders.
+Verified all 4 integration gates on the reused 1 GiB `world_1024mb.pak` fixture (`0 B` big-file regeneration) in interactive Session 1 with `0` errors and `0` leftover processes:
+
+1. **Concurrent fetch & aligned reads (`fetch_engine.rs`)**: 4-worker HDD pool with 64 KiB block alignment and TBW-safe sequential read-ahead coalescing (`<= 1 MiB` cap). 8-thread concurrent test (32 mixed 4K–256K ranges + 4 sequential 256 KiB segments) passed 100% SHA-256 verification with `10.56 MiB / 1024 MiB` SSD footprint (`requests=132, aligned=132, seq_coalesced=13, errors=0`).
+2. **Write path & dirty protection (`writeback.rs`)**: `ReadDirectoryChangesW` watcher + dual-guard dehydration blocker (`DirtyTracker` + kernel `CF_IN_SYNC_STATE`) + debounced atomic `.tidecache.tmp` → rename write-back to HDD + `CfSetInSyncState` / `CfConvertToPlaceholder`. Verified dirty files refuse dehydration, flush cleanly to HDD with matching SHA-256, restore `InSync`, and dehydrate to `0 B`.
+3. **Incremental sync & conflict protection (`reconcile.rs`)**: In-process HDD → SSD incremental add/update/delete (`dirs=0, added=1, updated=3, deleted=1, conflicts=1`) with two-sided conflict preservation (never overwrites dirty SSD edits).
+4. **Graceful drain & shutdown**: `FetchEngine::shutdown()` drains in-flight I/O before `WritebackService::stop()` and `CfDisconnectSyncRoot` / `CfUnregisterSyncRoot` under concurrent read load.
 
 ## Phase 2: Automatic Cold/Hot Watermark Management (TBW-Aware)
 
