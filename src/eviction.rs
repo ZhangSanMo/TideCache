@@ -188,7 +188,9 @@ impl AccessTracker {
             self.rehydration_churn.fetch_add(1, Ordering::Relaxed);
         }
 
+        let mut is_new = false;
         let entry = inner.entries.entry(key.clone()).or_insert_with(|| {
+            is_new = true;
             let (tier, freq) = if was_ghost {
                 (QueueTier::Main, 2)
             } else {
@@ -209,12 +211,15 @@ impl AccessTracker {
             entry.file_size = file_size;
         }
 
-        // Only increment file-level frequency after cooldown to prevent a single
-        // sequential scan burst from promoting one-hit files into Main.
-        if now.duration_since(entry.last_access) >= self.freq_cooldown {
-            entry.freq = (entry.freq + 1).min(3);
-            if entry.tier == QueueTier::Small && entry.freq >= 2 {
-                entry.tier = QueueTier::Main;
+        // Idle-gap promotion: only treat a callback as a distinct revisit when the file
+        // has been quiet for at least `freq_cooldown`. Always refresh `last_access` on
+        // every callback so a single continuous slow read never self-promotes to Main.
+        if !is_new {
+            if now.duration_since(entry.last_access) >= self.freq_cooldown {
+                entry.freq = (entry.freq + 1).min(3);
+                if entry.tier == QueueTier::Small && entry.freq >= 2 {
+                    entry.tier = QueueTier::Main;
+                }
             }
             entry.last_access = now;
         }
@@ -261,8 +266,8 @@ impl AccessTracker {
                             if re.tier == QueueTier::Small && re.freq >= 2 {
                                 re.tier = QueueTier::Main;
                             }
-                            re.last_access = now;
                         }
+                        re.last_access = now;
                     }
                 }
             }
@@ -819,5 +824,52 @@ mod tests {
         let inner = tracker.inner.lock().unwrap();
         assert_eq!(inner.ghost_order.len(), MAX_GHOST_ENTRIES);
         assert_eq!(inner.ghost_set.len(), MAX_GHOST_ENTRIES);
+    }
+
+    #[test]
+    fn test_idle_gap_prevents_slow_continuous_read_promotion() {
+        let tracker = AccessTracker::new(80);
+        let small_file_size = 40 * 1024 * 1024;
+        let big_file_size = 128 * 1024 * 1024;
+
+        // Simulate a slow continuous read lasting ~240ms (> 3x 80ms cooldown)
+        // with callbacks every 30ms: neither whole-file nor 16 MiB region should promote.
+        for i in 0..8u64 {
+            tracker.record_fetch_range("slow_40m.bin", i * 64 * 1024, 64 * 1024, small_file_size);
+            tracker.record_fetch_range(
+                "slow_128m.pak",
+                i * 64 * 1024,
+                64 * 1024,
+                big_file_size,
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        {
+            let snap = tracker.snapshot();
+            let e_small = snap.get("slow_40m.bin").unwrap();
+            assert_eq!(e_small.tier, QueueTier::Small);
+            assert_eq!(e_small.freq, 1);
+
+            let e_big = snap.get("slow_128m.pak").unwrap();
+            let reg0 = e_big.regions.get(&0).unwrap();
+            assert_eq!(reg0.tier, QueueTier::Small);
+            assert_eq!(reg0.freq, 1);
+        }
+
+        // After a real idle gap (> 80ms), a subsequent callback MUST promote to Main.
+        std::thread::sleep(Duration::from_millis(120));
+        tracker.record_fetch_range("slow_40m.bin", 1024 * 1024, 64 * 1024, small_file_size);
+        tracker.record_fetch_range("slow_128m.pak", 1024 * 1024, 64 * 1024, big_file_size);
+
+        let snap2 = tracker.snapshot();
+        let e_small2 = snap2.get("slow_40m.bin").unwrap();
+        assert_eq!(e_small2.tier, QueueTier::Main);
+        assert_eq!(e_small2.freq, 2);
+
+        let e_big2 = snap2.get("slow_128m.pak").unwrap();
+        let reg0_2 = e_big2.regions.get(&0).unwrap();
+        assert_eq!(reg0_2.tier, QueueTier::Main);
+        assert_eq!(reg0_2.freq, 2);
     }
 }

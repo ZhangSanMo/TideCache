@@ -580,11 +580,12 @@ extensions = ["nocache"]
                 &args,
             )?;
 
-            // Hydrate a, b, c (all Small, 12 MiB >= 8 MiB)
+            // Hydrate a, b, c (all Small, 12 MiB >= 8 MiB) with wide spacing so
+            // worker concurrency cannot invert their Small-queue last_access order.
             let _ = sha256_file(&sync_root.join("file_a.bin"))?;
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(200));
             let _ = sha256_file(&sync_root.join("file_b.bin"))?;
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(200));
             let _ = sha256_file(&sync_root.join("file_c.bin"))?;
 
             // Evict: file_a and file_b evicted into Ghost; file_c stays
@@ -605,6 +606,20 @@ extensions = ["nocache"]
 
             if !heat_state.exists() {
                 bail!("Gate 4 FAILED: heat state file was not persisted to HDD");
+            }
+            let persisted = fs::read_to_string(&heat_state)?;
+            let file_a_is_main = persisted.lines().any(|line| {
+                let parts: Vec<&str> = line.splitn(7, '|').collect();
+                parts.len() == 7
+                    && parts[0] == "E"
+                    && parts[1] == "M"
+                    && parts[6].eq_ignore_ascii_case("file_a.bin")
+            });
+            if !file_a_is_main {
+                bail!(
+                    "Gate 4 FAILED: persisted heat_state does not record file_a.bin as Main:\n{}",
+                    persisted
+                );
             }
 
             // Restart Mount #2 loading heat_state -> file_a must remain Main!
@@ -684,8 +699,19 @@ extensions = ["nocache"]
                 );
             }
 
-            // Verify Hard TBW drops Normal file alignment from 16 KiB to 4 KiB
-            let tbw_before_4k = parse_kv_u64(&res_hard, "tbw_written").unwrap_or(0);
+            // Verify Hard TBW drops Normal file alignment from 16 KiB to 4 KiB.
+            // Wait for any trailing read-ahead from file_c.bin to settle (two identical
+            // global tbw_written snapshots) before measuring the 4x4K delta.
+            let mut tbw_before_4k = parse_kv_u64(&res_hard, "tbw_written").unwrap_or(0);
+            for _ in 0..5 {
+                thread::sleep(Duration::from_millis(200));
+                let quiet_snap = mount.trigger_evict()?;
+                let cur = parse_kv_u64(&quiet_snap, "tbw_written").unwrap_or(0);
+                if cur == tbw_before_4k {
+                    break;
+                }
+                tbw_before_4k = cur;
+            }
             let sync_d = sync_root.join("file_d.bin");
             for i in 0..4u64 {
                 let off = i * 512 * 1024;
