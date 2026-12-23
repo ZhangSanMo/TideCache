@@ -1562,6 +1562,28 @@ impl TideUi {
                     self.toast = Some((e, true));
                     return Task::none();
                 }
+                // Running service connected: reuse graceful restart so new paths take effect
+                if !self.started_in_setup && self.discovery.is_some() {
+                    let can_restart = self
+                        .status
+                        .as_ref()
+                        .map(|s| s.can_restart)
+                        .unwrap_or(false);
+                    self.setup_mode = false;
+                    self.cfg_ed.error = None;
+                    self.cfg_ed.loaded_from = path.display().to_string();
+                    if can_restart {
+                        return self.update(Message::RestartService);
+                    }
+                    self.toast = Some((
+                        match self.lang {
+                            Lang::En => format!("Saved {} — restart service to apply", path.display()),
+                            Lang::Zh => format!("已保存 {} — 重启服务后生效", path.display()),
+                        },
+                        false,
+                    ));
+                    return Task::none();
+                }
                 match launch_tray_with_config(&path) {
                     Ok(()) => {
                         if self.started_in_setup {
@@ -1632,7 +1654,16 @@ impl TideUi {
     fn view(&self) -> Element<'_, Message> {
         let lang = self.lang;
         if self.setup_mode {
-            return view_setup(&self.cfg_ed, &self.setup_config_path, &self.toast, lang);
+            let live_restart = !self.started_in_setup
+                && self.discovery.is_some()
+                && self.status.as_ref().map(|s| s.can_restart).unwrap_or(false);
+            return view_setup(
+                &self.cfg_ed,
+                &self.setup_config_path,
+                &self.toast,
+                lang,
+                live_restart,
+            );
         }
         let connected = self.status.is_some() && self.transition == ServiceTransition::None;
         let can_restart = self
@@ -2322,6 +2353,9 @@ fn view_config<'a>(
         ]
         .spacing(2),
         Space::with_width(Length::Fill),
+        button(text(lang.tr("Edit Paths", "修改目录")).size(12))
+            .style(button::secondary)
+            .on_press(Message::OpenSetupFromDisconnected),
         button(text(lang.tr("Reload", "重新加载")).size(12))
             .style(button::secondary)
             .on_press(Message::ReloadConfigFromDisk),
@@ -2630,6 +2664,7 @@ fn view_setup<'a>(
     config_path: &'a Path,
     toast: &'a Option<(String, bool)>,
     lang: Lang,
+    live_restart: bool,
 ) -> Element<'a, Message> {
     let cs_trim = cfg_ed.cold_store.trim();
     let cs_ok = !cs_trim.is_empty() && Path::new(cs_trim).is_dir();
@@ -2749,6 +2784,17 @@ fn view_setup<'a>(
     ]
     .spacing(7);
 
+    if live_restart {
+        form = form.push(
+            text(lang.tr(
+                "Changing sync root will restart the service and prompt to create/register it if needed. Existing data is preserved.",
+                "修改挂载目录后将自动重启服务；若新目录尚未创建/注册，重启时会弹窗提示。原有目录数据会保留。",
+            ))
+            .size(11)
+            .color(ACCENT_BLUE),
+        );
+    }
+
     if let Some(ref err) = cfg_ed.error {
         form = form.push(
             container(text(err).size(12).color(ACCENT_RED))
@@ -2770,8 +2816,13 @@ fn view_setup<'a>(
         );
     }
 
+    let primary_label = if live_restart {
+        lang.tr("Save & Restart", "保存并重启")
+    } else {
+        lang.tr("Save & Start", "保存并启动")
+    };
     let actions = row![
-        button(text(lang.tr("Save & Start", "保存并启动")).size(13))
+        button(text(primary_label).size(13))
             .style(button::primary)
             .padding([9, 18])
             .on_press(Message::SetupSaveAndStart),
@@ -2883,5 +2934,23 @@ mod tests {
         assert!(parse_and_validate_paths("[pin] paths", r"games\meta\*", Lang::En).is_ok());
         assert!(parse_and_validate_paths("[pin] paths", "games/../secret/*", Lang::En).is_err());
         assert!(parse_and_validate_paths("[pin] paths", "games/a;games/b", Lang::En).is_err());
+    }
+
+    #[test]
+    fn validates_setup_paths_constraints() {
+        let mut ed = ConfigEditor::default();
+        assert!(validate_setup_paths(&ed, Lang::Zh).is_err());
+
+        ed.cold_store = r"Z:\__nonexistent_tidecache_test_dir__".into();
+        ed.sync_root = r"E:\TideCacheRoot".into();
+        assert!(validate_setup_paths(&ed, Lang::Zh).unwrap_err().contains("不存在"));
+
+        let existing = std::env::temp_dir().display().to_string();
+        ed.cold_store = existing.clone();
+        ed.sync_root = format!("{}\\", existing.trim_end_matches(['\\', '/']));
+        assert!(validate_setup_paths(&ed, Lang::Zh).unwrap_err().contains("不能相同"));
+
+        ed.sync_root = r"E:\__tidecache_distinct_sync_root__".into();
+        assert!(validate_setup_paths(&ed, Lang::Zh).is_ok());
     }
 }
