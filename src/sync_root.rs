@@ -197,6 +197,39 @@ pub fn unregister_sync_root(sync_root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn format_cf_connect_error(sync_root: &Path, err: &windows::core::Error) -> String {
+    let code = err.code().0 as u32;
+    let hint = match code {
+        0x80070002 => {
+            if !sync_root.exists() {
+                "Sync Root 目录不存在（可先创建目录并注册，或在界面中重新配置路径）"
+            } else {
+                "Sync Root 目录尚未注册为 Cloud Files Sync Root（需先执行注册）"
+            }
+        }
+        0x8007018B => "该目录尚未注册为 Cloud Files Sync Root（需先执行注册）",
+        0x8007017A => {
+            "该 Sync Root 已被另一个 TideCache 实例（或另一个 Windows 会话）占用，请先退出已有实例后再启动"
+        }
+        0x80070005 | 0x80070187 | 0x8007018A => {
+            "Cloud Files 拒绝访问（请确认以普通用户桌面会话运行，而非管理员或 Session 0 服务）"
+        }
+        _ => "请检查 Sync Root 路径及 Cloud Files 注册状态",
+    };
+    format!(
+        "CfConnectSyncRoot failed for {}: {} ({:#010x})\n{}",
+        sync_root.display(),
+        err.message(),
+        code,
+        hint
+    )
+}
+
+pub fn is_sync_root_unregistered_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("0x80070002") || lower.contains("0x8007018b")
+}
+
 pub struct SyncConnection {
     key: CF_CONNECTION_KEY,
     ctx_ptr: *mut CallbackContext,
@@ -241,9 +274,8 @@ impl SyncConnection {
                 unsafe {
                     drop(Box::from_raw(ctx_ptr));
                 }
-                Err(e).with_context(|| {
-                    format!("CfConnectSyncRoot failed for {}", sync_root.display())
-                })
+                let formatted = format_cf_connect_error(sync_root, &e);
+                Err(e).context(formatted)
             }
         }
     }
@@ -291,5 +323,27 @@ mod tests {
         let long_w = to_wide_path(&long);
         let long_s = String::from_utf16_lossy(&long_w[..long_w.len() - 1]);
         assert!(long_s.starts_with(r"\\?\E:\TideCache\"));
+    }
+
+    #[test]
+    fn test_format_cf_connect_error_hints() {
+        let sr = Path::new(r"E:\TideCacheRoot");
+        let e_conflict =
+            windows::core::Error::new(windows::core::HRESULT(0x8007017Au32 as i32), "in use");
+        let msg_conflict = format_cf_connect_error(sr, &e_conflict);
+        assert!(msg_conflict.contains("0x8007017a"));
+        assert!(msg_conflict.contains("占用") || msg_conflict.contains("Windows 会话"));
+        assert!(!is_sync_root_unregistered_msg(&msg_conflict));
+
+        let e_unreg =
+            windows::core::Error::new(windows::core::HRESULT(0x8007018Bu32 as i32), "unreg");
+        let msg_unreg = format_cf_connect_error(sr, &e_unreg);
+        assert!(msg_unreg.contains("尚未注册"));
+        assert!(is_sync_root_unregistered_msg(&msg_unreg));
+
+        let e_perm =
+            windows::core::Error::new(windows::core::HRESULT(0x80070005u32 as i32), "denied");
+        let msg_perm = format_cf_connect_error(sr, &e_perm);
+        assert!(msg_perm.contains("Session 0"));
     }
 }
