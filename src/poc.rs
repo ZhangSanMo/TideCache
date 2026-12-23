@@ -94,13 +94,22 @@ impl Drop for ChildGuard {
     }
 }
 
-fn spawn_mount_child(exe: &Path, cold_store: &Path, sync_root: &Path) -> Result<ChildGuard> {
-    let child = Command::new(exe)
-        .arg("mount")
+fn spawn_mount_child(
+    exe: &Path,
+    cold_store: &Path,
+    sync_root: &Path,
+    stop_file: Option<&Path>,
+) -> Result<ChildGuard> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("mount")
         .arg("--cold-store")
         .arg(cold_store)
         .arg("--sync-root")
-        .arg(sync_root)
+        .arg(sync_root);
+    if let Some(sf) = stop_file {
+        cmd.arg("--stop-file").arg(sf);
+    }
+    let child = cmd
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .spawn()
@@ -198,7 +207,7 @@ pub fn run_poc(sandbox_dir: &Path, size_mb: u64, keep_sandbox: bool) -> Result<(
             "[Gate 3] Spawning mount process & reading 4 MiB at offset {} MiB...",
             offset1 / MIB
         );
-        let child = spawn_mount_child(&current_exe, &cold_store, &sync_root)?;
+        let child = spawn_mount_child(&current_exe, &cold_store, &sync_root, None)?;
 
         let actual_hash_1 = sha256_range(&sync_big, offset1, read_len)?;
         std::thread::sleep(Duration::from_millis(300));
@@ -261,11 +270,23 @@ pub fn run_poc(sandbox_dir: &Path, size_mb: u64, keep_sandbox: bool) -> Result<(
             "[Gate 5] Restarting mount process & reading unhydrated 4 MiB at offset {} MiB...",
             offset2 / MIB
         );
-        let child2 = spawn_mount_child(&current_exe, &cold_store, &sync_root)?;
+        let stop_file = sandbox_dir.join(".mount2.stop");
+        let _ = fs::remove_file(&stop_file);
+        let mut child2 =
+            spawn_mount_child(&current_exe, &cold_store, &sync_root, Some(&stop_file))?;
         let actual_hash_2 = sha256_range(&sync_big, offset2, read_len)?;
-        std::thread::sleep(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(400));
         let phys_after_2 = get_compressed_file_size(&sync_big)?;
+        // Gracefully disconnect mount2 via stop-file
+        let _ = fs::write(&stop_file, b"stop");
+        for _ in 0..30 {
+            if let Ok(Some(_)) = child2.0.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
         drop(child2);
+        let _ = fs::remove_file(&stop_file);
 
         println!(
             "[Gate 5] Unhydrated range SHA-256 match={} | physical={} B ({:.2} MiB)",

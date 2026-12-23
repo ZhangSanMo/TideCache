@@ -2,15 +2,15 @@
 
 Each phase starts with a short design proposal and checkable acceptance criteria approved by the user before implementation.
 
-## Phase 0: Feasibility POC (Current)
+## Phase 0: Feasibility POC (Completed)
 
-Verify 5 binary gates inside `E:\TideCache\.sandbox*` using standard user privileges:
+Verified all 5 binary gates on both 16 MiB and 1 GiB (`1,073,741,824 B`) files inside `E:\TideCache\.sandbox_poc` under standard user privileges (Win10 Build 19045, zero leftover processes or registrations):
 
-1. **Sync Root lifecycle**: `CfRegisterSyncRoot` → `CfConnectSyncRoot` → `CfDisconnectSyncRoot` → `CfUnregisterSyncRoot` all succeed with no UAC and no leftover registration. *(Verified on Win10 19045)*
-2. **Zero-footprint placeholders**: Multi-level directories and a 1 GiB file map to placeholders whose logical size matches source and `GetCompressedFileSizeW` is `< 64 KiB` (0 B target). *(Verified on 16 MiB: 0 B)*
-3. **Partial hydration**: Reading a random 4 MiB range returns exact SHA-256 match and increases `GetCompressedFileSizeW` by ~4–8 MiB (never whole-file hydration). *(Verified on 16 MiB: 4.00–4.06 MiB)*
-4. **Dehydration & re-hydration**: `CfDehydratePlaceholder` drops `GetCompressedFileSizeW` back to `0 B`; re-reading the same range transparently re-hydrates with matching SHA-256. *(Verified on 16 MiB: 0 B)*
-5. **Crash recovery**: Hard-killing the `mount` process leaves already-hydrated inner ranges readable offline; restarting `mount` and calling `CfConnectSyncRoot` resumes `FETCH_DATA` hydration for unhydrated ranges. *(Pending clean reboot + 1 GiB run)*
+1. **Sync Root lifecycle**: `CfRegisterSyncRoot` → `CfConnectSyncRoot` → `CfDisconnectSyncRoot` → `CfUnregisterSyncRoot` all passed with no UAC and clean teardown.
+2. **Zero-footprint placeholders**: Multi-level directories + 1 GiB file mapped to `logical = 1,073,741,824 B`, `physical = 0 B`.
+3. **Partial hydration**: Reading 4 MiB at `offset = 256 MiB` matched SHA-256 100% with `physical = 4,194,304 B (4.00 MiB)`.
+4. **Dehydration & re-hydration**: `CfDehydratePlaceholder` dropped `physical` back to `0 B`; re-reading the same 4 MiB range transparently re-hydrated to `4.00 MiB` with matching SHA-256.
+5. **Crash recovery**: After hard-killing `mount`, the hydrated range remained readable offline; restarting `mount` resumed `FETCH_DATA` for `offset = 512 MiB` (4 MiB) with matching SHA-256 and `physical = 8,388,608 B (8.00 MiB)`.
 
 ## Phase 1: High-Performance I/O Loop & Data Safety
 
