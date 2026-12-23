@@ -27,6 +27,10 @@ Verified findings on Windows 10 Pro (Build 19045) with Rust `x86_64-pc-windows-g
 - Hard-killing (`TerminateProcess`) a `mount` process while an in-flight `CfExecute` callback is active can leave a kernel `WaitReason=Executive` thread on that volume's `cldflt.sys` instance until reboot. Use `--stop-file` for graceful `CfDisconnectSyncRoot` shutdown in normal operation, and wait for OS read-ahead callbacks to settle before testing crash recovery.
 - Offline reads of an already-hydrated range must stay inside hydrated bounds (e.g., leaving trailing margin) or OS sequential read-ahead will cross into unhydrated bytes and block waiting for a provider.
 
+## Unbuffered direct disk I/O (`FILE_FLAG_NO_BUFFERING`)
+
+- `CreateFileW` with `FILE_FLAG_NO_BUFFERING` fails with `ERROR_INVALID_PARAMETER (0x80070057)` if `FILE_APPEND_DATA` is requested (which is included inside `FILE_GENERIC_WRITE`). Request explicit `FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES` (write) and `FILE_READ_DATA | FILE_READ_ATTRIBUTES` (read), and use `4 KiB`-aligned buffers, offsets, and lengths.
+
 ## GNU toolchain (`x86_64-pc-windows-gnu`) & Cargo dependencies
 
 - Keep `clap` with `default-features = false` (omitting `color` / `anstream`) so Cargo does not pull `windows-sys v0.101+` with `raw-dylib`, which invokes `dlltool.exe` and fails without an external MinGW binutils setup.

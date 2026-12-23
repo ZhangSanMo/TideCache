@@ -1,23 +1,27 @@
 # TideCache
 
-Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) SSD tiering cache for HDD, written in Rust. Hot byte ranges hydrate on demand into SSD; cold ranges dehydrate to reclaim space; complete source data always lives on HDD.
+Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache in Rust. Hot byte ranges hydrate on demand into SSD; cold ranges dehydrate to reclaim space; complete source data lives permanently on HDD.
 
 ## Hard invariants
 
-- **Desktop session only**: Run as a standard-user interactive desktop process (tray/CLI), never as a Session 0 Windows service or elevated process.
-- **HDD is the single source of truth**: Keep original cold data intact on HDD. Only dehydrate files confirmed `InSync`; write dirty changes back to HDD before clearing dirty state.
-- **Protect SSD TBW**: Reuse deterministic test files in `.sandbox*` instead of regenerating large files on repeated runs; minimize write amplification in admission and eviction policies.
-- **Sandbox isolation**: Restrict unattended tests strictly to `E:\TideCache\.sandbox*`. Never touch system drives, disk offline/iSCSI settings, or user data outside the sandbox.
-- **Phase-gated workflow**: Before coding a new phase, deliver a concise design proposal and checkable acceptance criteria, and wait for user confirmation.
+- **Interactive desktop session**: Run `tidecache` and all integration tests as a standard-user desktop process (never as a Session 0 service or elevated UAC process).
+- **HDD single source of truth**: Preserve cold data on HDD. Flush dirty SSD edits atomically to HDD and confirm `InSync` before any dehydration.
+- **TBW discipline**: Reuse existing `.sandbox*` fixtures instead of regenerating large test files; bound read-ahead and eviction churn.
+- **Sandbox boundary**: Confine unattended tests and benchmarks to `.sandbox*` / `.tidecache_bench_sandbox` directories and clean up temporary mounts and registrations on exit.
+- **Phase-gated changes**: Before starting a new phase or major feature, present a short design proposal with checkable acceptance criteria and wait for user approval.
 
 ## Context pointers
 
-- Read [`docs/roadmap.md`](docs/roadmap.md) when planning a phase, checking phase completion gates, or verifying acceptance criteria.
-- Read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) when modifying Cloud Files API calls (`sync_root.rs`, `placeholder.rs`, `callback.rs`), troubleshooting `cldflt.sys` hangs/errors, or adding Cargo dependencies under `x86_64-pc-windows-gnu`.
+- **CFAPI & Win32 gotchas** — read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) before editing Cloud Files calls, `FILE_FLAG_NO_BUFFERING` I/O, or `Cargo.toml` dependencies under `x86_64-pc-windows-gnu`.
+- **Cross-module invariants** — read [`docs/architecture.md`](docs/architecture.md) before changing hydration, write-back, live reconcile, S3-FIFO eviction, Pin/Never-Cache rules, or TBW throttling.
+- **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase or checking verified acceptance metrics.
 
-## Build & test
+## Build & verify
 
-- Toolchain: `stable-x86_64-pc-windows-gnu` (add `%USERPROFILE%\.cargo\bin` to `PATH`).
-- Build: `cargo build --release`
-- Run POC test from an interactive desktop session (not Session 0):
-  `target\release\tidecache.exe poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 16`
+- Toolchain: `stable-x86_64-pc-windows-gnu` (`%USERPROFILE%\.cargo\bin` on `PATH`).
+- Build: `cargo build --release` (zero warnings expected).
+- Verify (from an interactive desktop session, or via `schtasks /IT` when invoked from Session 0):
+  - `tidecache poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024`
+  - `tidecache phase1-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache phase2-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256`

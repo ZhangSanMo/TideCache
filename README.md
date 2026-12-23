@@ -60,6 +60,7 @@ cargo build --release
 
 ## 项目文档
 
+- [跨模块架构与不变量](docs/architecture.md)
 - [分阶段路线图与验收门控](docs/roadmap.md)
 - [Cloud Files API 与工具链实战陷阱](docs/cfapi-gotchas.md)
 - [Pin / Never-Cache 规则配置模板](rules.example.toml)
