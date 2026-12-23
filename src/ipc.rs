@@ -108,6 +108,10 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub fetch_readahead_bytes: u64,
     #[serde(default)]
+    pub fetch_speculative_confirmed_bytes: u64,
+    #[serde(default)]
+    pub fetch_raw_ratio: f64,
+    #[serde(default)]
     pub fetch_overlap_bytes: u64,
     #[serde(default)]
     pub fetch_optional_hint_requests: u64,
@@ -720,6 +724,8 @@ mod tests {
                 wb_bytes_written: 0,
                 fetch_align_pad_bytes: 0,
                 fetch_readahead_bytes: 0,
+                fetch_speculative_confirmed_bytes: 0,
+                fetch_raw_ratio: 1.0,
                 fetch_overlap_bytes: 0,
                 fetch_optional_hint_requests: 0,
                 fetch_optional_hint_bytes: 0,

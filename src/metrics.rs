@@ -120,6 +120,7 @@ struct TimeSeriesState {
     points: VecDeque<TimeSeriesPoint>,
     last_req_count: u64,
     last_req_bytes: u64,
+    last_confirmed_spec_bytes: u64,
     last_xfer_bytes: u64,
     last_errors: u64,
 }
@@ -180,6 +181,7 @@ impl RuntimeMetrics {
                 points: VecDeque::with_capacity(TIMESERIES_CAPACITY),
                 last_req_count: 0,
                 last_req_bytes: 0,
+                last_confirmed_spec_bytes: 0,
                 last_xfer_bytes: 0,
                 last_errors: 0,
             }),
@@ -354,6 +356,7 @@ impl RuntimeMetrics {
         &self,
         total_req_count: u64,
         total_req_bytes: u64,
+        total_confirmed_spec_bytes: u64,
         total_xfer_bytes: u64,
         total_errors: u64,
         dirty_pending: usize,
@@ -362,15 +365,18 @@ impl RuntimeMetrics {
         let mut st = self.ts.lock().unwrap_or_else(|e| e.into_inner());
         let d_count = total_req_count.saturating_sub(st.last_req_count);
         let d_req = total_req_bytes.saturating_sub(st.last_req_bytes);
+        let d_confirmed = total_confirmed_spec_bytes.saturating_sub(st.last_confirmed_spec_bytes);
         let d_xfer = total_xfer_bytes.saturating_sub(st.last_xfer_bytes);
         let d_err = total_errors.saturating_sub(st.last_errors);
         st.last_req_count = total_req_count;
         st.last_req_bytes = total_req_bytes;
+        st.last_confirmed_spec_bytes = total_confirmed_spec_bytes;
         st.last_xfer_bytes = total_xfer_bytes;
         st.last_errors = total_errors;
 
-        let waf = if d_req > 0 {
-            d_xfer as f64 / d_req as f64
+        let d_useful = d_req.saturating_add(d_confirmed);
+        let waf = if d_useful > 0 && d_xfer > 0 {
+            (d_xfer as f64 / d_useful as f64).max(1.0)
         } else {
             0.0
         };
@@ -454,7 +460,7 @@ mod tests {
 
         for i in 0..(TIMESERIES_CAPACITY + 20) {
             let v = (i as u64) * 100;
-            m.sample_timeseries(i as u64, v, v * 2, i as u64, 1, 4096);
+            m.sample_timeseries(i as u64, v, 0, v * 2, i as u64, 1, 4096);
         }
         let pts = m.timeseries(TIMESERIES_CAPACITY + 50);
         assert_eq!(pts.len(), TIMESERIES_CAPACITY);

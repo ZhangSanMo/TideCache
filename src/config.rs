@@ -30,7 +30,7 @@ impl Default for MountSection {
             cold_store: None,
             sync_root: None,
             workers: 4,
-            random_align_kb: 16,
+            random_align_kb: 4,
             rules_file: None,
         }
     }
@@ -171,7 +171,8 @@ impl TideConfig {
 cold_store = "F:\\Games"
 sync_root = "E:\\TideCacheRoot"
 workers = 4
-random_align_kb = 16
+# Adaptive slow-start always begins at 4 KiB (zero backward pad) and ramps up to 256 KiB on proven sequential streams
+random_align_kb = 4
 # rules_file = "E:\\TideCache\\rules.toml"
 
 [writeback]

@@ -134,6 +134,10 @@ impl StatusProvider for EngineStatusProvider {
                 .load(Ordering::Relaxed),
             fetch_align_pad_bytes: fstats.align_pad_bytes.load(Ordering::Relaxed),
             fetch_readahead_bytes: fstats.readahead_bytes.load(Ordering::Relaxed),
+            fetch_speculative_confirmed_bytes: fstats
+                .speculative_confirmed_bytes
+                .load(Ordering::Relaxed),
+            fetch_raw_ratio: fstats.raw_ratio(),
             fetch_overlap_bytes: fstats.overlap_retransfer_bytes.load(Ordering::Relaxed),
             fetch_optional_hint_requests: fstats.optional_hint_requests.load(Ordering::Relaxed),
             fetch_optional_hint_bytes: fstats.optional_hint_bytes.load(Ordering::Relaxed),
@@ -339,6 +343,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             metrics.sample_timeseries(
                 fs.total_requests.load(Ordering::Relaxed),
                 fs.requested_bytes.load(Ordering::Relaxed),
+                fs.speculative_confirmed_bytes.load(Ordering::Relaxed),
                 fs.bytes_transferred.load(Ordering::Relaxed),
                 fs.errors.load(Ordering::Relaxed),
                 dirty_tracker.pending_len(),

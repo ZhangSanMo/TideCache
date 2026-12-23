@@ -21,10 +21,11 @@ use crate::rules::{CachePolicy, SharedRules};
 use crate::tbw::{TbwBudget, TbwLevel};
 
 pub const CLUSTER_ALIGN_SIZE: u64 = 4 * 1024; // 4 KiB NTFS cluster (zero alignment waste)
-pub const SEQ_ALIGN_SIZE: u64 = 64 * 1024; // 64 KiB HDD-friendly sequential alignment
-pub const DEFAULT_RANDOM_ALIGN_KB: u64 = 16; // 16 KiB default random read alignment (4x less WAF than 64 KiB)
-pub const MAX_READAHEAD_BYTES: u64 = 256 * 1024; // 256 KiB TBW-safe hard cap (prevents OS+CFAPI readahead feedback amplification)
+pub const SEQ_ALIGN_SIZE: u64 = 64 * 1024; // 64 KiB HDD-friendly / NTFS sparse unit boundary
+pub const DEFAULT_RANDOM_ALIGN_KB: u64 = 4; // Adaptive slow-start always begins at 4 KiB (zero backward pad)
+pub const MAX_READAHEAD_BYTES: u64 = 256 * 1024; // 256 KiB TBW-safe hard cap (Normal TBW)
 pub const SOFT_MAX_READAHEAD_BYTES: u64 = 64 * 1024; // 64 KiB cap (Soft TBW >= 70%)
+const STREAM_SLOTS: usize = 4; // Per-file concurrent sequential stream slots (prevents multi-thread streak resets)
 const TRANSFER_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per CfExecute call
 const MAX_SEQ_ENTRIES: usize = 4096; // Bounded seq_map prevents unbounded 7x24 memory growth
 const STATUS_SUCCESS: i32 = 0;
@@ -45,14 +46,25 @@ pub struct FetchJob {
     pub submit_seq: u64,
 }
 
+#[derive(Default, Clone, Copy)]
+struct StreamSlot {
+    /// End offset of the last transfer in this stream (exact contiguity anchor).
+    last_xfer_end: u64,
+    /// Start offset of the last transfer (for overlap detection).
+    last_xfer_start: u64,
+    /// Speculative bytes transferred beyond `base_aligned_end` in the previous transfer.
+    /// Confirmed as genuinely consumed when the next callback lands at `aligned_start == last_xfer_end`.
+    last_spec_bytes: u64,
+    /// Consecutive exact-contiguity hits (0 = initial/random 4K, 1 = 16K, 2 = 64K, 3 = 128K, 4+ = 256K).
+    streak: u32,
+    /// Monotonic touch tick for LRU slot replacement.
+    last_tick: u64,
+}
+
 #[derive(Default)]
 struct SeqTracker {
-    /// True kernel-requested end offset (never inflated by alignment/read-ahead).
-    last_req_end: u64,
-    /// Most recent hydrated range for overlap/re-transfer detection.
-    last_xfer_start: u64,
-    last_xfer_end: u64,
-    streak: u32,
+    slots: [StreamSlot; STREAM_SLOTS],
+    tick: u64,
 }
 
 #[derive(Default, Clone)]
@@ -60,6 +72,7 @@ struct PathFetchAccum {
     requests: u64,
     req_bytes: u64,
     xfer_bytes: u64,
+    confirmed_spec_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +92,10 @@ pub struct TopFetchPathDto {
     pub xfer_bytes: u64,
     pub extra_bytes: u64,
     pub waf: f64,
+    #[serde(default)]
+    pub confirmed_spec_bytes: u64,
+    #[serde(default)]
+    pub raw_ratio: f64,
 }
 
 const BUCKET_LABELS: [&str; 5] = ["<=4K", "4K-16K", "16K-64K", "64K-256K", ">256K"];
@@ -106,6 +123,7 @@ pub struct FetchStats {
     pub bytes_transferred: AtomicU64,
     pub align_pad_bytes: AtomicU64,
     pub readahead_bytes: AtomicU64,
+    pub speculative_confirmed_bytes: AtomicU64,
     pub overlap_retransfer_bytes: AtomicU64,
     pub optional_hint_requests: AtomicU64,
     pub optional_hint_bytes: AtomicU64,
@@ -119,10 +137,28 @@ pub struct FetchStats {
 }
 
 impl FetchStats {
+    /// True effective SSD write amplification:
+    /// `bytes_transferred / (requested_bytes + speculative_confirmed_bytes)`.
+    /// Speculative bytes are counted as useful ONLY when a subsequent callback lands
+    /// at the exact `last_xfer_end`, proving the application consumed them.
     pub fn waf(&self) -> f64 {
         let req = self.requested_bytes.load(Ordering::Relaxed);
+        let confirmed = self.speculative_confirmed_bytes.load(Ordering::Relaxed);
         let xfer = self.bytes_transferred.load(Ordering::Relaxed);
-        if req == 0 {
+        let useful = req.saturating_add(confirmed);
+        if useful == 0 || xfer == 0 {
+            1.0
+        } else {
+            (xfer as f64 / useful as f64).max(1.0)
+        }
+    }
+
+    /// Raw transfer-to-callback ratio (`bytes_transferred / requested_bytes`),
+    /// showing how many times fewer CFAPI callbacks were needed via adaptive coalescing.
+    pub fn raw_ratio(&self) -> f64 {
+        let req = self.requested_bytes.load(Ordering::Relaxed);
+        let xfer = self.bytes_transferred.load(Ordering::Relaxed);
+        if req == 0 || xfer == 0 {
             1.0
         } else {
             xfer as f64 / req as f64
@@ -153,13 +189,15 @@ impl FetchStats {
 
     pub fn summary(&self) -> String {
         format!(
-            "requests={} aligned={} seq_coalesced={} req_bytes={} xfer_bytes={} waf={:.2}x pad={} ra={} overlap={} dedup={} cancel_saved={} errors={} cancels={}",
+            "requests={} aligned={} seq_coalesced={} req_bytes={} xfer_bytes={} waf={:.2}x raw_ratio={:.2}x confirmed_spec={} pad={} ra={} overlap={} dedup={} cancel_saved={} errors={} cancels={}",
             self.total_requests.load(Ordering::Relaxed),
             self.aligned_requests.load(Ordering::Relaxed),
             self.seq_coalesced.load(Ordering::Relaxed),
             self.requested_bytes.load(Ordering::Relaxed),
             self.bytes_transferred.load(Ordering::Relaxed),
             self.waf(),
+            self.raw_ratio(),
+            self.speculative_confirmed_bytes.load(Ordering::Relaxed),
             self.align_pad_bytes.load(Ordering::Relaxed),
             self.readahead_bytes.load(Ordering::Relaxed),
             self.overlap_retransfer_bytes.load(Ordering::Relaxed),
@@ -190,6 +228,7 @@ struct SharedState {
 
 pub struct FetchEngine {
     cold_store: PathBuf,
+    #[allow(dead_code)]
     random_align_bytes: u64,
     #[allow(dead_code)]
     verbose: bool,
@@ -286,8 +325,14 @@ impl FetchEngine {
             .path_stats
             .iter()
             .map(|(rel_path, acc)| {
-                let extra_bytes = acc.xfer_bytes.saturating_sub(acc.req_bytes);
-                let waf = if acc.req_bytes == 0 {
+                let useful = acc.req_bytes.saturating_add(acc.confirmed_spec_bytes);
+                let extra_bytes = acc.xfer_bytes.saturating_sub(useful);
+                let waf = if useful == 0 || acc.xfer_bytes == 0 {
+                    1.0
+                } else {
+                    (acc.xfer_bytes as f64 / useful as f64).max(1.0)
+                };
+                let raw_ratio = if acc.req_bytes == 0 || acc.xfer_bytes == 0 {
                     1.0
                 } else {
                     acc.xfer_bytes as f64 / acc.req_bytes as f64
@@ -299,6 +344,8 @@ impl FetchEngine {
                     xfer_bytes: acc.xfer_bytes,
                     extra_bytes,
                     waf,
+                    confirmed_spec_bytes: acc.confirmed_spec_bytes,
+                    raw_ratio,
                 }
             })
             .collect();
@@ -499,8 +546,17 @@ impl FetchEngine {
         }
     }
 
-    /// Plan aligned hydration range with adaptive SSD-wear-aware alignment, tiered TBW
-    /// read-ahead caps, and in-flight speculative tail deduplication.
+    /// Plan aligned hydration range with exact-contiguity adaptive slow-start, 4-slot
+    /// concurrent stream tracking, tiered TBW ceilings, and in-flight tail deduplication.
+    ///
+    /// Core principles:
+    /// 1. Never pad backwards past a 4 KiB NTFS cluster boundary (`aligned_start` is always
+    ///    4 KiB cluster-exact), eliminating random-read alignment waste.
+    /// 2. First/random reads transfer exact 4 KiB (true WAF = 1.00x).
+    /// 3. Only when a subsequent callback lands on the EXACT `last_xfer_end` of one of the
+    ///    file's 4 stream slots (proving the prior speculative bytes were genuinely consumed)
+    ///    does the window ramp `4K -> 16K -> 64K -> 128K -> 256K`, naturally snapping to
+    ///    64 KiB NTFS sparse allocation units.
     /// Returns `(flight_id, aligned_start, final_len)`.
     fn plan_and_register_flight(
         &self,
@@ -521,13 +577,20 @@ impl FetchEngine {
         let tbw_level = self.tbw.level();
         let req_end = req_offset.saturating_add(req_len).min(file_size);
 
-        let max_ra = if policy == CachePolicy::NeverCache || tbw_level == TbwLevel::Hard {
+        let max_window = if policy == CachePolicy::NeverCache || tbw_level == TbwLevel::Hard {
             0
         } else if tbw_level == TbwLevel::Soft {
             SOFT_MAX_READAHEAD_BYTES
         } else {
             MAX_READAHEAD_BYTES
         };
+
+        // Always start on exact 4 KiB NTFS cluster boundary (zero backward alignment waste)
+        let aligned_start = (req_offset / CLUSTER_ALIGN_SIZE) * CLUSTER_ALIGN_SIZE;
+        let base_aligned_end = req_end
+            .div_ceil(CLUSTER_ALIGN_SIZE)
+            .saturating_mul(CLUSTER_ALIGN_SIZE)
+            .min(file_size);
 
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -537,87 +600,115 @@ impl FetchEngine {
             guard.seq_map.clear();
         }
 
-        let (is_seq, streak, prev_xfer_start, prev_xfer_end) = {
+        let (slot_idx, streak, confirmed_spec, overlaps_recent, overlap_bytes) = {
             let entry = guard.seq_map.entry(rel_path.to_string()).or_default();
-            // Strict monotonic forward sequential detection against the *true* kernel
-            // requested end (not the inflated aligned_end) so sparse 4 KiB / mmap reads
-            // scattered within a 64 KiB window never snowball into sequential mode.
-            let seq = entry.last_req_end > 0
-                && req_offset >= entry.last_req_end
-                && req_offset <= entry.last_req_end.saturating_add(CLUSTER_ALIGN_SIZE);
-            if seq && max_ra > 0 {
-                entry.streak = entry.streak.saturating_add(1);
-            } else {
-                entry.streak = 1;
+            entry.tick = entry.tick.saturating_add(1);
+
+            // Detect overlap against any recently hydrated range in the 4 stream slots
+            let mut max_ov = 0u64;
+            for slot in &entry.slots {
+                if slot.last_xfer_end > slot.last_xfer_start {
+                    let ov_s = aligned_start.max(slot.last_xfer_start);
+                    let ov_e = base_aligned_end.min(slot.last_xfer_end);
+                    if ov_e > ov_s {
+                        max_ov = max_ov.max(ov_e - ov_s);
+                    }
+                }
             }
-            (
-                seq && max_ra > 0,
-                entry.streak,
-                entry.last_xfer_start,
-                entry.last_xfer_end,
-            )
-        };
+            let overlaps = max_ov > 0;
 
-        let overlaps_recent = prev_xfer_end > prev_xfer_start
-            && req_offset < prev_xfer_end
-            && req_end > prev_xfer_start;
+            // Exact contiguity check: a subsequent miss landing at `aligned_start == last_xfer_end`
+            // is mathematical proof that the application consumed all prior speculative bytes.
+            let exact_hit = entry
+                .slots
+                .iter()
+                .position(|s| s.last_xfer_end > 0 && aligned_start == s.last_xfer_end);
 
-        // Adaptive SSD-wear-aware alignment:
-        // - OS RAM Page Cache already coalesces sequential HDD reads on `cold_store`,
-        //   so never spend SSD TBW on 64 KiB alignment for small/sparse callbacks.
-        // - NeverCache, TBW Hard, TBW Soft (70%), strict sequential streams, or requests
-        //   overlapping recently hydrated ranges: exact 4 KiB NTFS cluster alignment.
-        // - Random first reads in Normal TBW mode: configurable `random_align_bytes`.
-        let align_size = if policy == CachePolicy::NeverCache
-            || tbw_level != TbwLevel::Normal
-            || overlaps_recent
-            || (is_seq && streak >= 2)
-        {
-            CLUSTER_ALIGN_SIZE
-        } else {
-            self.random_align_bytes
-        };
-
-        let aligned_start = (req_offset / align_size) * align_size;
-        let base_aligned_end = req_end
-            .div_ceil(align_size)
-            .saturating_mul(align_size)
-            .min(file_size);
-        let mut aligned_end = base_aligned_end;
-
-        if is_seq && streak >= 2 && max_ra > 0 && !overlaps_recent {
-            if req_len >= 16 * 1024 {
-                // True sequential large-block stream: proportional + bounded read-ahead,
-                // snapped down to a 64 KiB NTFS sparse boundary when crossing it with a
-                // small tail so we never waste a second 64 KiB sparse unit.
-                let streak_cap = match streak {
-                    2 => (64 * 1024).min(max_ra),
-                    3 => (128 * 1024).min(max_ra),
-                    _ => max_ra,
+            if let Some(idx) = exact_hit {
+                let slot = &entry.slots[idx];
+                let conf = slot.last_spec_bytes;
+                let next_streak = if !overlaps && max_window > 0 {
+                    slot.streak.saturating_add(1)
+                } else {
+                    0
                 };
-                let proportional = req_len.saturating_mul(2).min(streak_cap);
-                let extra = (proportional / CLUSTER_ALIGN_SIZE) * CLUSTER_ALIGN_SIZE;
-                let mut candidate_end = aligned_end.saturating_add(extra).min(file_size);
-                let snapped_end = (candidate_end / SEQ_ALIGN_SIZE) * SEQ_ALIGN_SIZE;
-                if snapped_end > base_aligned_end && candidate_end < file_size {
-                    candidate_end = snapped_end;
+                (idx, next_streak, conf, overlaps, max_ov)
+            } else {
+                // Pick an empty slot first, otherwise evict the least-recently-used slot
+                let lru_idx = entry
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, s)| if s.last_xfer_end == 0 { 0 } else { s.last_tick })
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                (lru_idx, 0, 0, overlaps, max_ov)
+            }
+        };
+
+        // Record proven-useful speculative bytes (both global and per-path)
+        if confirmed_spec > 0 {
+            self.stats
+                .speculative_confirmed_bytes
+                .fetch_add(confirmed_spec, Ordering::Relaxed);
+            if let Some(acc) = guard.path_stats.get_mut(rel_path) {
+                acc.confirmed_spec_bytes = acc.confirmed_spec_bytes.saturating_add(confirmed_spec);
+            } else if guard.path_stats.len() < MAX_SEQ_ENTRIES {
+                let acc = guard.path_stats.entry(rel_path.to_string()).or_default();
+                acc.confirmed_spec_bytes = acc.confirmed_spec_bytes.saturating_add(confirmed_spec);
+            }
+        }
+
+        let mut aligned_end = base_aligned_end;
+        if streak >= 1 && max_window > 0 && !overlaps_recent {
+            let target_window = match streak {
+                1 => (16 * 1024).min(max_window),
+                2 => (64 * 1024).min(max_window),
+                3 => (128 * 1024).min(max_window),
+                _ => max_window,
+            };
+
+            let mut candidate_end = if streak == 1 {
+                // Snap to next 16 KiB boundary (or advance 16 KiB if already aligned)
+                let snap = base_aligned_end
+                    .div_ceil(16 * 1024)
+                    .saturating_mul(16 * 1024);
+                if snap > base_aligned_end {
+                    snap
+                } else {
+                    base_aligned_end.saturating_add(target_window)
                 }
-                if candidate_end > aligned_end {
-                    aligned_end = candidate_end;
-                    self.stats.seq_coalesced.fetch_add(1, Ordering::Relaxed);
-                }
-            } else if tbw_level == TbwLevel::Normal && streak >= 3 {
-                // Small (<16 KiB) strict-contiguous stream in Normal TBW mode:
-                // finish only the *current* 64 KiB NTFS sparse unit without straddling
-                // into the next sparse unit (eliminates 64K+8K=72K 18x double-unit waste).
-                let sparse_unit_end = base_aligned_end
+            } else if streak == 2 {
+                // Finish current 64 KiB NTFS sparse unit (or advance 64 KiB if already aligned)
+                let snap = base_aligned_end
                     .div_ceil(SEQ_ALIGN_SIZE)
-                    .saturating_mul(SEQ_ALIGN_SIZE)
-                    .min(file_size);
-                if sparse_unit_end > aligned_end {
-                    aligned_end = sparse_unit_end;
-                    self.stats.seq_coalesced.fetch_add(1, Ordering::Relaxed);
+                    .saturating_mul(SEQ_ALIGN_SIZE);
+                if snap > base_aligned_end {
+                    snap
+                } else {
+                    base_aligned_end.saturating_add(target_window)
                 }
+            } else {
+                // 128 KiB / 256 KiB ramp, snapped to 64 KiB NTFS sparse boundaries
+                let min_span = base_aligned_end.saturating_sub(aligned_start);
+                let raw_end = aligned_start.saturating_add(target_window.max(min_span));
+                let snapped = (raw_end / SEQ_ALIGN_SIZE) * SEQ_ALIGN_SIZE;
+                if snapped > base_aligned_end && raw_end < file_size {
+                    snapped
+                } else {
+                    raw_end
+                }
+            };
+
+            // Enforce TBW ceiling relative to aligned_start (never shrinking below base_aligned_end)
+            let ceiling = aligned_start
+                .saturating_add(max_window)
+                .max(base_aligned_end);
+            candidate_end = candidate_end.min(ceiling).min(file_size);
+
+            if candidate_end > aligned_end {
+                aligned_end = candidate_end;
+                self.stats.seq_coalesced.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -643,31 +734,32 @@ impl FetchEngine {
         let actual_req = req_end.saturating_sub(req_offset);
         let base_len = base_aligned_end.saturating_sub(aligned_start);
         let pad_bytes = base_len.saturating_sub(actual_req);
-        let ra_bytes = aligned_end.saturating_sub(base_aligned_end);
+        let spec_bytes = aligned_end.saturating_sub(base_aligned_end);
         if pad_bytes > 0 {
             self.stats
                 .align_pad_bytes
                 .fetch_add(pad_bytes, Ordering::Relaxed);
         }
-        if ra_bytes > 0 {
+        if spec_bytes > 0 {
             self.stats
                 .readahead_bytes
-                .fetch_add(ra_bytes, Ordering::Relaxed);
+                .fetch_add(spec_bytes, Ordering::Relaxed);
         }
-        if prev_xfer_end > prev_xfer_start {
-            let ov_start = aligned_start.max(prev_xfer_start);
-            let ov_end = aligned_end.min(prev_xfer_end);
-            if ov_end > ov_start {
-                self.stats
-                    .overlap_retransfer_bytes
-                    .fetch_add(ov_end - ov_start, Ordering::Relaxed);
-            }
+        if overlap_bytes > 0 {
+            self.stats
+                .overlap_retransfer_bytes
+                .fetch_add(overlap_bytes, Ordering::Relaxed);
         }
 
         if let Some(entry) = guard.seq_map.get_mut(rel_path) {
-            entry.last_req_end = req_end;
-            entry.last_xfer_start = aligned_start;
-            entry.last_xfer_end = aligned_end;
+            let tick = entry.tick;
+            entry.slots[slot_idx] = StreamSlot {
+                last_xfer_start: aligned_start,
+                last_xfer_end: aligned_end,
+                last_spec_bytes: spec_bytes,
+                streak,
+                last_tick: tick,
+            };
         }
 
         let flight_id = guard.next_flight_id;
@@ -677,7 +769,7 @@ impl FetchEngine {
             .push((flight_id, rel_path.to_string(), aligned_start, aligned_end));
 
         let final_len = aligned_end.saturating_sub(aligned_start);
-        if final_len >= req_len && (aligned_start % align_size == 0) {
+        if final_len >= req_len && (aligned_start % CLUSTER_ALIGN_SIZE == 0) {
             self.stats.aligned_requests.fetch_add(1, Ordering::Relaxed);
         }
         (flight_id, aligned_start, final_len)
@@ -922,81 +1014,136 @@ mod tests {
         assert!(!eng.is_chunk_canceled(42, 99, 65536, 131072));
     }
 
+    fn release_flight(eng: &FetchEngine, fid: u64) {
+        let (lock, _) = &*eng.state;
+        lock.lock().unwrap().in_flight.retain(|(id, _, _, _)| *id != fid);
+    }
+
     #[test]
-    fn test_seq_map_bounded_and_adaptive_alignment() {
+    fn test_seq_map_bounded_and_zero_backward_pad() {
         let rules = crate::rules::RuleEngine::from_toml_str("[never_cache]\nextensions=[\"mkv\"]\n").unwrap();
         let eng = make_test_engine(rules, 0);
 
-        // NeverCache random 4K read -> 4 KiB align, 0 read-ahead
-        let (_, s, len) = eng.plan_and_register_flight("movie.mkv", 4096, 4096, 10 * 1024 * 1024);
+        // NeverCache random 4K read -> exact 4 KiB, 0 pad, 0 read-ahead
+        let (f1, s, len) = eng.plan_and_register_flight("movie.mkv", 4096, 4096, 10 * 1024 * 1024);
         assert_eq!((s, len), (4096, 4096));
+        release_flight(&eng, f1);
 
-        // Normal random 4K read -> 16 KiB align
-        let (_, s2, len2) = eng.plan_and_register_flight("data.pak", 4096, 4096, 10 * 1024 * 1024);
-        assert_eq!((s2, len2), (0, 16 * 1024));
+        // Normal random first 4K read -> ALSO exact 4 KiB (zero backward pad!)
+        let (f2, s2, len2) = eng.plan_and_register_flight("data.pak", 4096, 4096, 10 * 1024 * 1024);
+        assert_eq!((s2, len2), (4096, 4096));
+        release_flight(&eng, f2);
+        assert_eq!(eng.stats.align_pad_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(eng.stats.readahead_bytes.load(Ordering::Relaxed), 0);
 
         // Stress seq_map beyond MAX_SEQ_ENTRIES -> must stay bounded
         for i in 0..(MAX_SEQ_ENTRIES + 500) {
             let name = format!("f_{}.bin", i);
             let (fid, _, _) = eng.plan_and_register_flight(&name, 0, 4096, 65536);
-            let (lock, _) = &*eng.state;
-            let mut g = lock.lock().unwrap();
-            g.in_flight.retain(|(id, _, _, _)| *id != fid);
+            release_flight(&eng, fid);
         }
         let (lock, _) = &*eng.state;
         assert!(lock.lock().unwrap().seq_map.len() <= MAX_SEQ_ENTRIES);
     }
 
     #[test]
-    fn test_phase9_sparse_no_snowball_and_soft_tbw_4k() {
+    fn test_adaptive_slow_start_ramp_and_effective_waf() {
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
+        let file_sz = 10 * 1024 * 1024;
+
+        // Simulate a true sequential 4 KiB stream (like LoL loading a .wad.client from 0 to EOF):
+        // Each callback lands at the exact `last_xfer_end` because cldflt.sys served the hydrated
+        // intermediate pages from SSD cache without waking us up.
+        let expected: &[(u64, u64)] = &[
+            (0, 4 * 1024),                 // streak 0: exact 4K
+            (4 * 1024, 12 * 1024),         // streak 1: [4K, 16K)
+            (16 * 1024, 48 * 1024),        // streak 2: [16K, 64K) (exact 64K sparse boundary)
+            (64 * 1024, 128 * 1024),       // streak 3: [64K, 192K)
+            (192 * 1024, 256 * 1024),      // streak 4: [192K, 448K)
+            (448 * 1024, 256 * 1024),      // streak 5: [448K, 704K)
+        ];
+
+        let mut offset = 0u64;
+        for &(exp_start, exp_len) in expected {
+            eng.stats.requested_bytes.fetch_add(4096, Ordering::Relaxed);
+            let (fid, s, len) = eng.plan_and_register_flight("Ahri.wad.client", offset, 4096, file_sz);
+            assert_eq!((s, len), (exp_start, exp_len));
+            eng.stats.bytes_transferred.fetch_add(len, Ordering::Relaxed);
+            release_flight(&eng, fid);
+            offset = s + len;
+        }
+
+        // All speculative tails except the final in-flight tail (252 KiB) were proven consumed!
+        let confirmed = eng.stats.speculative_confirmed_bytes.load(Ordering::Relaxed);
+        // Confirmed = 8K + 44K + 124K + 252K = 428 KiB
+        assert_eq!(confirmed, (8 + 44 + 124 + 252) * 1024);
+        // Raw ratio = 704K / 24K = 29.33x fewer CFAPI callbacks
+        assert!(eng.stats.raw_ratio() > 25.0);
+        // Effective WAF honestly accounts for the unconfirmed 252 KiB tail at stream end:
+        // 704K / (24K + 428K) = 704 / 452 = 1.557x (and approaches 1.00x over a full 200 MiB file!)
+        let eff_waf = eng.stats.waf();
+        assert!(eff_waf > 1.5 && eff_waf < 1.6, "unexpected effective WAF: {}", eff_waf);
+    }
+
+    #[test]
+    fn test_sparse_random_no_snowball_and_tbw_tiers() {
         let eng = make_test_engine(crate::rules::RuleEngine::empty(), 1000);
         let file_sz = 10 * 1024 * 1024;
 
-        // 1. Sparse 4 KiB reads separated by 32 KiB must NOT snowball into 64K+8K=72K (18x)
-        let mut total_planned = 0u64;
+        // 1. Sparse 4 KiB reads separated by 32 KiB -> strictly 4 KiB each, 0 readahead, WAF == 1.00x
         for i in 0..8u64 {
             let off = i * 32 * 1024;
-            let (fid, s, len) = eng.plan_and_register_flight("lol.wad", off, 4096, file_sz);
-            assert!(len <= 16 * 1024, "sparse 4K read over-expanded to {}", len);
-            assert_eq!(s, off);
-            total_planned += len;
-            let (lock, _) = &*eng.state;
-            lock.lock().unwrap().in_flight.retain(|(id, _, _, _)| *id != fid);
+            eng.stats.requested_bytes.fetch_add(4096, Ordering::Relaxed);
+            let (fid, s, len) = eng.plan_and_register_flight("sparse.wad", off, 4096, file_sz);
+            assert_eq!((s, len), (off, 4096));
+            eng.stats.bytes_transferred.fetch_add(len, Ordering::Relaxed);
+            release_flight(&eng, fid);
         }
         assert_eq!(eng.stats.seq_coalesced.load(Ordering::Relaxed), 0);
-        assert_eq!(total_planned, 8 * 16 * 1024);
+        assert_eq!(eng.stats.waf(), 1.0);
 
-        // 2. Strict contiguous 4 KiB stream (completed sequentially) must NEVER straddle into a second 64 KiB sparse unit (no 72K!)
-        let (f1, s1, l1) = eng.plan_and_register_flight("seq4k.bin", 0, 4096, file_sz);
-        {
-            let (lock, _) = &*eng.state;
-            lock.lock().unwrap().in_flight.retain(|(id, _, _, _)| *id != f1);
-        }
-        let (f2, s2, l2) = eng.plan_and_register_flight("seq4k.bin", 4096, 4096, file_sz);
-        {
-            let (lock, _) = &*eng.state;
-            lock.lock().unwrap().in_flight.retain(|(id, _, _, _)| *id != f2);
-        }
-        let (f3, s3, l3) = eng.plan_and_register_flight("seq4k.bin", 8192, 4096, file_sz);
-        {
-            let (lock, _) = &*eng.state;
-            lock.lock().unwrap().in_flight.retain(|(id, _, _, _)| *id != f3);
-        }
-        assert_eq!((s1, l1), (0, 16 * 1024));
-        // Second 4K overlaps [0, 16K), so exact 4K with zero readahead
-        assert_eq!((s2, l2), (4096, 4096));
-        assert!(eng.stats.overlap_retransfer_bytes.load(Ordering::Relaxed) >= 4096);
-        // Third 4K is outside previous [4K, 8K) and streak==3 -> finishes current 64K unit only (end == 64K, never 72K)
-        assert_eq!(s3, 8192);
-        assert_eq!(s3 + l3, 64 * 1024);
-
-        // 3. Soft TBW (>= 70%) MUST drop alignment to 4 KiB even on Normal files
+        // 2. Soft TBW (>= 70%) caps slow-start ramp at 64 KiB
         eng.tbw.record_ssd_write(700);
         assert_eq!(eng.tbw.level(), TbwLevel::Soft);
-        let (f4, s4, l4) = eng.plan_and_register_flight("soft.wad", 4096, 4096, file_sz);
-        assert_eq!((s4, l4), (4096, 4096));
-        let (lock, _) = &*eng.state;
-        lock.lock().unwrap().in_flight.retain(|(id, _, _, _)| *id != f4);
+        let mut off = 0u64;
+        for step in 0..5 {
+            let (fid, s, len) = eng.plan_and_register_flight("soft.wad", off, 4096, file_sz);
+            release_flight(&eng, fid);
+            assert!(len <= SOFT_MAX_READAHEAD_BYTES, "step {} exceeded 64K Soft cap: {}", step, len);
+            off = s + len;
+        }
+        assert_eq!(off, 4 * 1024 + 12 * 1024 + 48 * 1024 + 64 * 1024 + 64 * 1024);
+
+        // 3. Hard TBW (>= 100%) locks all reads to exact 4 KiB even on contiguous streams
+        eng.tbw.record_ssd_write(300);
+        assert_eq!(eng.tbw.level(), TbwLevel::Hard);
+        for i in 0..4u64 {
+            let (fid, s, len) = eng.plan_and_register_flight("hard.wad", i * 4096, 4096, file_sz);
+            release_flight(&eng, fid);
+            assert_eq!((s, len), (i * 4096, 4096));
+        }
+    }
+
+    #[test]
+    fn test_four_slot_concurrent_interleaved_streams() {
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
+        let file_sz = 64 * 1024 * 1024;
+        // Two independent sequential streams interleaved inside the SAME file
+        let mut off_a = 0u64;
+        let mut off_b = 16 * 1024 * 1024;
+
+        let expected_lens = [4 * 1024, 12 * 1024, 48 * 1024, 128 * 1024, 256 * 1024];
+        for &exp_len in &expected_lens {
+            let (fa, sa, la) = eng.plan_and_register_flight("multi.wad", off_a, 4096, file_sz);
+            assert_eq!((sa, la), (off_a, exp_len));
+            release_flight(&eng, fa);
+            off_a += la;
+
+            let (fb, sb, lb) = eng.plan_and_register_flight("multi.wad", off_b, 4096, file_sz);
+            assert_eq!((sb, lb), (off_b, exp_len));
+            release_flight(&eng, fb);
+            off_b += lb;
+        }
     }
 
     #[test]
