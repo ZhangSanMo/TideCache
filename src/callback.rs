@@ -1,7 +1,6 @@
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use windows::Win32::Foundation::NTSTATUS;
 use windows::Win32::Storage::CloudFilters::{
@@ -188,21 +187,25 @@ pub unsafe extern "system" fn notify_dehydrate_callback(
 
 pub unsafe extern "system" fn cancel_fetch_data_callback(
     callback_info: *const CF_CALLBACK_INFO,
-    _callback_parameters: *const CF_CALLBACK_PARAMETERS,
+    callback_parameters: *const CF_CALLBACK_PARAMETERS,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if callback_info.is_null() {
+        if callback_info.is_null() || callback_parameters.is_null() {
             return;
         }
         let info = &*callback_info;
+        let params = &*callback_parameters;
         if !info.CallbackContext.is_null() {
             let ctx = &*(info.CallbackContext as *const CallbackContext);
-            ctx.fetch_engine
-                .stats()
-                .cancellations
-                .fetch_add(1, Ordering::Relaxed);
+            let cf = params.Anonymous.Cancel.Anonymous.FetchData;
+            let off = cf.FileOffset.max(0) as u64;
+            let len = cf.Length.max(0) as u64;
+            ctx.fetch_engine.cancel_range(info.TransferKey, off, len);
             if ctx.verbose {
-                eprintln!("[TideCache][CANCEL_FETCH_DATA] received");
+                eprintln!(
+                    "[TideCache][CANCEL_FETCH_DATA] transfer={} off={} len={}",
+                    info.TransferKey, off, len
+                );
             }
         }
     }));

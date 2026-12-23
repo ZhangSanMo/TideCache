@@ -443,12 +443,23 @@ pub fn run_bench(
         // ---------------------------------------------------------
         // 3. TideCache Hot Read (NVMe direct, FILE_FLAG_NO_BUFFERING)
         // ---------------------------------------------------------
-        // Brief settle so any background OS read-ahead from Cold completes before Hot timing.
-        thread::sleep(Duration::from_millis(300));
-        let phys_before_hot = get_compressed_file_size(&sync_file)?;
+        // Wait for any trailing Windows CcReadAhead background hydration from Cold to finish
+        // so Hot timing measures pure NVMe without NTFS write-lock contention.
+        let mut prev_phys = get_compressed_file_size(&sync_file)?;
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(200));
+            let cur_phys = get_compressed_file_size(&sync_file)?;
+            if cur_phys == prev_phys {
+                break;
+            }
+            prev_phys = cur_phys;
+        }
+        let phys_before_hot = prev_phys;
         println!("\n[3/3] Running TideCache Hot Read (hydrated NVMe, FILE_FLAG_NO_BUFFERING)...");
         let h_4k = run_single_thread_workload(&sync_file, &rand4k_ranges, true)?;
+        let phys_h4k = get_compressed_file_size(&sync_file)?;
         let h_1m = run_single_thread_workload(&sync_file, &seq1m_ranges, true)?;
+        let phys_h1m = get_compressed_file_size(&sync_file)?;
         let h_cc = run_concurrent_workload(&sync_file, &conc_ranges, true)?;
         let phys_after_hot = get_compressed_file_size(&sync_file)?;
 
@@ -464,6 +475,12 @@ pub fn run_bench(
         }
 
         let extra_hot_tbw = phys_after_hot.saturating_sub(phys_before_hot);
+        println!(
+            "[Diag] Hot phys deltas: 4K=+{} B | 1M=+{} B | 4T=+{} B",
+            phys_h4k.saturating_sub(phys_before_hot),
+            phys_h1m.saturating_sub(phys_h4k),
+            phys_after_hot.saturating_sub(phys_h1m),
+        );
 
         println!("\n================ BENCHMARK SUMMARY ================");
         println!("Workload           | Mode            | Throughput  | IOPS      | P50 (ms) | P95 (ms)");

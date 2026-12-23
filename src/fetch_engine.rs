@@ -149,6 +149,21 @@ impl FetchEngine {
         true
     }
 
+    /// Cancel queued FETCH_DATA jobs matching exact (TransferKey, offset, len) range.
+    /// Note: RequestKey is 0 for FETCH_DATA on Windows 10, so never match by RequestKey.
+    pub fn cancel_range(&self, transfer_key: i64, cancel_offset: u64, cancel_len: u64) {
+        let cancel_end = cancel_offset.saturating_add(cancel_len);
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        guard.queue.retain(|j| {
+            let job_end = j.required_offset.saturating_add(j.required_len);
+            !(j.transfer_key == transfer_key
+                && j.required_offset >= cancel_offset
+                && job_end <= cancel_end)
+        });
+        self.stats.cancellations.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Stop accepting new jobs and wait for all queued/in-flight transfers to complete.
     pub fn shutdown(&self) {
         if self.stopped.swap(true, Ordering::SeqCst) {
