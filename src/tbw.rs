@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Multi-stage SSD TBW protection level.
@@ -40,11 +40,20 @@ pub struct TbwBudget {
     exceeded_logged: AtomicBool,
     state_file: Option<PathBuf>,
     persist_lock: Mutex<()>,
+    day_provider: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl TbwBudget {
     pub fn new(daily_limit_bytes: u64, state_file: Option<PathBuf>) -> Self {
-        let today = current_utc_day();
+        Self::with_day_provider(daily_limit_bytes, state_file, Arc::new(current_utc_day))
+    }
+
+    pub fn with_day_provider(
+        daily_limit_bytes: u64,
+        state_file: Option<PathBuf>,
+        day_provider: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
+        let today = day_provider();
         let mut initial_bytes = 0u64;
 
         if let Some(ref p) = state_file {
@@ -67,6 +76,7 @@ impl TbwBudget {
             exceeded_logged: AtomicBool::new(false),
             state_file,
             persist_lock: Mutex::new(()),
+            day_provider,
         }
     }
 
@@ -76,7 +86,7 @@ impl TbwBudget {
         }
         self.session_bytes.fetch_add(bytes, Ordering::Relaxed);
 
-        let today = current_utc_day();
+        let today = (self.day_provider)();
         let prev_day = self.day_key.load(Ordering::Relaxed);
         if today != prev_day {
             if self
@@ -118,7 +128,7 @@ impl TbwBudget {
         if self.daily_limit_bytes == 0 {
             return TbwLevel::Normal;
         }
-        let today = current_utc_day();
+        let today = (self.day_provider)();
         if today != self.day_key.load(Ordering::Relaxed) {
             return TbwLevel::Normal;
         }
@@ -137,6 +147,10 @@ impl TbwBudget {
     }
 
     pub fn today_written(&self) -> u64 {
+        let today = (self.day_provider)();
+        if today != self.day_key.load(Ordering::Relaxed) {
+            return 0;
+        }
         self.today_bytes.load(Ordering::Relaxed)
     }
 
@@ -150,7 +164,7 @@ impl TbwBudget {
 
     pub fn persist(&self) {
         if let Some(ref p) = self.state_file {
-            let _guard = self.persist_lock.lock().unwrap();
+            let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             let day = self.day_key.load(Ordering::Relaxed);
             let bytes = self.today_bytes.load(Ordering::Relaxed);
             let content = format!("day={}\nbytes={}\n", day, bytes);
@@ -186,4 +200,40 @@ fn load_state(path: &Path) -> Option<(u64, u64)> {
         }
     }
     Some((day?, bytes?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tbw_soft_hard_and_30_day_midnight_rollover() {
+        let fake_day = Arc::new(AtomicU64::new(20_000));
+        let day_clone = Arc::clone(&fake_day);
+        let budget = TbwBudget::with_day_provider(
+            1000,
+            None,
+            Arc::new(move || day_clone.load(Ordering::SeqCst)),
+        );
+
+        assert_eq!(budget.level(), TbwLevel::Normal);
+        budget.record_ssd_write(699);
+        assert_eq!(budget.level(), TbwLevel::Normal);
+        budget.record_ssd_write(1);
+        assert_eq!(budget.level(), TbwLevel::Soft);
+        budget.record_ssd_write(300);
+        assert_eq!(budget.level(), TbwLevel::Hard);
+        assert!(budget.is_budget_exceeded());
+        assert_eq!(budget.today_written(), 1000);
+
+        // Simulate 30 consecutive UTC midnight rollovers in <1ms (zero disk wear!)
+        for d in 1..=30u64 {
+            fake_day.store(20_000 + d, Ordering::SeqCst);
+            assert_eq!(budget.level(), TbwLevel::Normal);
+            assert_eq!(budget.today_written(), 0);
+            budget.record_ssd_write(1000);
+            assert_eq!(budget.level(), TbwLevel::Hard);
+        }
+        assert_eq!(budget.session_written(), 31_000);
+    }
 }

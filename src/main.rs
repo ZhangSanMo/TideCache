@@ -5,6 +5,7 @@ mod fetch_engine;
 mod phase1_test;
 mod phase2_test;
 mod phase4_test;
+mod phase5_test;
 mod placeholder;
 mod poc;
 mod reconcile;
@@ -27,13 +28,16 @@ use crate::fetch_engine::DEFAULT_RANDOM_ALIGN_KB;
 use crate::phase1_test::run_phase1_test;
 use crate::phase2_test::run_phase2_test;
 use crate::phase4_test::run_phase4_test;
+use crate::phase5_test::run_phase5_test;
 use crate::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder, sync_placeholders,
 };
 use crate::poc::run_poc;
 use crate::reconcile::reconcile_cold_to_sync;
 use crate::rules::RuleEngine;
-use crate::sync_root::{register_sync_root, unregister_sync_root, SyncConnection};
+use crate::sync_root::{
+    install_ctrl_handler, register_sync_root, unregister_sync_root, InstanceGuard, SyncConnection,
+};
 use crate::tbw::TbwBudget;
 use crate::writeback::{DirtyTracker, WritebackService};
 
@@ -107,6 +111,10 @@ enum Commands {
         tbw_state_file: Option<PathBuf>,
         #[arg(long)]
         heat_state_file: Option<PathBuf>,
+        /// Minimum interval between periodic HDD heat-state saves (default 1800s = 30 min)
+        /// to avoid waking up a spun-down HDD on every eviction cycle.
+        #[arg(long, default_value_t = 1800)]
+        state_persist_interval_secs: u64,
         #[arg(long)]
         rules_file: Option<PathBuf>,
         #[arg(long)]
@@ -143,6 +151,10 @@ enum Commands {
         sandbox_dir: PathBuf,
     },
     Phase4Test {
+        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
+        sandbox_dir: PathBuf,
+    },
+    Phase5Test {
         #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
         sandbox_dir: PathBuf,
     },
@@ -183,7 +195,7 @@ fn main() -> Result<()> {
             cold_store,
             sync_root,
         } => {
-            let stats = reconcile_cold_to_sync(&cold_store, &sync_root, None)?;
+            let stats = reconcile_cold_to_sync(&cold_store, &sync_root, None, None)?;
             println!("Reconcile complete: {:?}", stats);
         }
         Commands::Mount {
@@ -207,10 +219,14 @@ fn main() -> Result<()> {
             daily_tbw_budget_mb,
             tbw_state_file,
             heat_state_file,
+            state_persist_interval_secs,
             rules_file,
             evict_trigger,
             evict_interval_secs,
         } => {
+            let _instance_guard = InstanceGuard::acquire(&sync_root)?;
+            let ctrl_shutdown = install_ctrl_handler();
+
             let dirty_tracker = DirtyTracker::new();
             let access_tracker = Arc::new(AccessTracker::new(freq_cooldown_ms));
             if let Some(ref hf) = heat_state_file {
@@ -240,18 +256,6 @@ fn main() -> Result<()> {
                 emergency_watermark_pct: emergency_watermark,
             };
 
-            let mut wb_service = if enable_writeback {
-                Some(WritebackService::start(
-                    sync_root.clone(),
-                    cold_store.clone(),
-                    dirty_tracker.clone(),
-                    debounce_ms,
-                    verbose,
-                )?)
-            } else {
-                None
-            };
-
             let ctx = CallbackContext::new(
                 cold_store.clone(),
                 workers,
@@ -262,14 +266,36 @@ fn main() -> Result<()> {
                 tbw.clone(),
                 verbose,
             );
+            let fetch_engine_ref = Arc::clone(&ctx.fetch_engine);
             let conn = SyncConnection::connect(&sync_root, ctx)?;
+
+            let mut wb_service = if enable_writeback {
+                let fe_inv = Arc::clone(&fetch_engine_ref);
+                let on_change: Arc<dyn Fn() + Send + Sync> =
+                    Arc::new(move || fe_inv.invalidate_handles());
+                Some(WritebackService::start(
+                    sync_root.clone(),
+                    cold_store.clone(),
+                    dirty_tracker.clone(),
+                    debounce_ms,
+                    verbose,
+                    Some(on_change),
+                )?)
+            } else {
+                None
+            };
+
             println!("Mounted Sync Root: {}", sync_root.display());
             let mut last_reconcile = Instant::now();
             let mut last_evict = Instant::now();
             let mut last_full_scan = Instant::now();
+            let mut last_heat_persist = Instant::now();
             let mut last_evict_hydrated_bytes = 0u64;
 
             loop {
+                if ctrl_shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
                 if let Some(ref sf) = stop_file {
                     if sf.exists() {
                         break;
@@ -281,10 +307,12 @@ fn main() -> Result<()> {
 
                 if trigger_fired || interval_fired {
                     last_reconcile = Instant::now();
+                    let inv_fn = || fetch_engine_ref.invalidate_handles();
                     let res = reconcile_cold_to_sync(
                         &cold_store,
                         &sync_root,
                         Some(&dirty_tracker),
+                        Some(&inv_fn),
                     );
                     if let Some(ref trig) = reconcile_trigger {
                         if trigger_fired {
@@ -292,12 +320,13 @@ fn main() -> Result<()> {
                             let done_path = trig.with_extension("done");
                             let msg = match &res {
                                 Ok(st) => format!(
-                                    "OK dirs={} added={} updated={} deleted={} conflicts={}",
+                                    "OK dirs={} added={} updated={} deleted={} conflicts={} errors_skipped={}",
                                     st.dirs_added,
                                     st.files_added,
                                     st.files_updated,
                                     st.files_deleted,
-                                    st.conflicts_preserved
+                                    st.conflicts_preserved,
+                                    st.errors_skipped,
                                 ),
                                 Err(e) => format!("ERR {:#}", e),
                             };
@@ -341,11 +370,20 @@ fn main() -> Result<()> {
                         verbose,
                     );
                     if let Ok(ref st) = res {
+                        // HDD spin-up protection: only persist heat state on explicit trigger
+                        // or after state_persist_interval_secs (default 30 min), never waking
+                        // a spun-down HDD on every periodic eviction tick.
+                        let persist_due = evict_trig_fired
+                            || (state_persist_interval_secs > 0
+                                && last_heat_persist.elapsed()
+                                    >= Duration::from_secs(state_persist_interval_secs));
                         if (st.evicted_files > 0 || st.region_evicted > 0)
+                            && persist_due
                             && heat_state_file.is_some()
                         {
                             if let Some(ref hf) = heat_state_file {
                                 let _ = access_tracker.save_to_file(hf);
+                                last_heat_persist = Instant::now();
                             }
                         }
                     }
@@ -359,7 +397,7 @@ fn main() -> Result<()> {
                             let ghost_hits = access_tracker.ghost_hits.load(Ordering::Relaxed);
                             let msg = match &res {
                                 Ok(st) => format!(
-                                    "OK triggered={} before={} after={} evicted={} region_evicted={} nc_idle_evicted={} reclaimed={} pinned={} dirty={} residency={} tbw_frozen={} seq_coalesced={} tbw_written={} tbw_exceeded={} tbw_level={} waf={:.2} ghost_hits={}",
+                                    "OK triggered={} before={} after={} evicted={} region_evicted={} nc_idle_evicted={} reclaimed={} pinned={} dirty={} residency={} tbw_frozen={} small_skip={} seq_coalesced={} tbw_written={} tbw_exceeded={} tbw_level={} waf={:.2} ghost_hits={}",
                                     st.triggered,
                                     st.total_physical_before,
                                     st.total_physical_after,
@@ -371,6 +409,7 @@ fn main() -> Result<()> {
                                     st.skipped_dirty,
                                     st.skipped_residency,
                                     st.skipped_tbw_frozen,
+                                    st.skipped_small_resident,
                                     seq_coal,
                                     tbw.today_written(),
                                     tbw.is_budget_exceeded(),
@@ -396,21 +435,24 @@ fn main() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(100));
             }
 
-            // Drain fetch engine before disconnecting so no IRP is left dangling
+            // Drain fetch engine & flush all remaining dirty writebacks before disconnecting
             conn.context().fetch_engine.shutdown();
+            if let Some(ref mut wb) = wb_service {
+                wb.stop();
+            }
             tbw.persist();
             if let Some(ref hf) = heat_state_file {
                 let _ = access_tracker.save_to_file(hf);
             }
             let summary = conn.context().fetch_engine.stats().summary();
-            if let Some(ref mut wb) = wb_service {
-                wb.stop();
-            }
             conn.disconnect()?;
             println!(
-                "Disconnected Sync Root cleanly: {} | {} | tbw_today={} B (limit={} B, level={}) | ghost_hits={} churn={}",
+                "Disconnected Sync Root cleanly: {} | {} | wb={} ren={} del={} | tbw_today={} B (limit={} B, level={}) | ghost_hits={} churn={}",
                 sync_root.display(),
                 summary,
+                dirty_tracker.writebacks_completed.load(Ordering::Relaxed),
+                dirty_tracker.renames_propagated.load(Ordering::Relaxed),
+                dirty_tracker.deletes_propagated.load(Ordering::Relaxed),
                 tbw.today_written(),
                 tbw.daily_limit(),
                 tbw.level().as_str(),
@@ -454,6 +496,9 @@ fn main() -> Result<()> {
         }
         Commands::Phase4Test { sandbox_dir } => {
             run_phase4_test(&sandbox_dir)?;
+        }
+        Commands::Phase5Test { sandbox_dir } => {
+            run_phase5_test(&sandbox_dir)?;
         }
         Commands::Bench {
             cold_sandbox,

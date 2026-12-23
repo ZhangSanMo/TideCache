@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,29 +12,49 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
-    FILE_ACTION_RENAMED_NEW_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::CancelIoEx;
 
-use crate::placeholder::{convert_to_in_sync_placeholder, is_placeholder_in_sync, set_in_sync};
-use crate::sync_root::to_wide;
+use crate::placeholder::{
+    convert_to_in_sync_placeholder, get_placeholder_identity, is_placeholder_in_sync,
+    read_file_usn, set_in_sync_with_usn, update_placeholder_identity,
+};
+use crate::sync_root::to_wide_path;
+
+#[derive(Clone)]
+struct DirtyEntry {
+    orig_rel: String,
+    dirty_at: Instant,
+    retry_count: u32,
+    next_retry_at: Instant,
+}
 
 pub struct DirtyTracker {
-    dirty: Mutex<HashMap<String, Instant>>,
+    dirty: Mutex<HashMap<String, DirtyEntry>>,
+    pending_deletes: Mutex<HashMap<String, (String, Instant)>>,
+    pending_renames: Mutex<Vec<(String, String, Instant)>>,
     pub writebacks_completed: AtomicU64,
     pub writeback_errors: AtomicU64,
     pub dehydrates_blocked: AtomicU64,
+    pub deletes_propagated: AtomicU64,
+    pub renames_propagated: AtomicU64,
 }
 
 impl DirtyTracker {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             dirty: Mutex::new(HashMap::new()),
+            pending_deletes: Mutex::new(HashMap::new()),
+            pending_renames: Mutex::new(Vec::new()),
             writebacks_completed: AtomicU64::new(0),
             writeback_errors: AtomicU64::new(0),
             dehydrates_blocked: AtomicU64::new(0),
+            deletes_propagated: AtomicU64::new(0),
+            renames_propagated: AtomicU64::new(0),
         })
     }
 
@@ -41,18 +62,60 @@ impl DirtyTracker {
         rel.replace('/', "\\").trim_start_matches('\\').to_lowercase()
     }
 
+    fn clean_orig(rel: &str) -> String {
+        rel.replace('/', "\\").trim_start_matches('\\').to_string()
+    }
+
     pub fn mark_dirty(&self, rel_path: &str) {
         let key = Self::normalize(rel_path);
         if key.is_empty() || key.ends_with(".tidecache.tmp") {
             return;
         }
-        let mut guard = self.dirty.lock().unwrap();
-        guard.insert(key, Instant::now());
+        // Cancel any pending delete for this path (handles delete-then-recreate save pattern)
+        {
+            let mut del = self.pending_deletes.lock().unwrap_or_else(|e| e.into_inner());
+            del.remove(&key);
+        }
+        let now = Instant::now();
+        let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            key,
+            DirtyEntry {
+                orig_rel: Self::clean_orig(rel_path),
+                dirty_at: now,
+                retry_count: 0,
+                next_retry_at: now,
+            },
+        );
+    }
+
+    pub fn mark_deleted(&self, rel_path: &str) {
+        let key = Self::normalize(rel_path);
+        if key.is_empty() || key.ends_with(".tidecache.tmp") {
+            return;
+        }
+        let mut del = self.pending_deletes.lock().unwrap_or_else(|e| e.into_inner());
+        del.insert(key, (Self::clean_orig(rel_path), Instant::now()));
+    }
+
+    pub fn mark_renamed(&self, old_rel: &str, new_rel: &str) {
+        let old_clean = Self::clean_orig(old_rel);
+        let new_clean = Self::clean_orig(new_rel);
+        let new_key = Self::normalize(&new_clean);
+        if new_key.is_empty() || new_key.ends_with(".tidecache.tmp") {
+            return;
+        }
+        {
+            let mut del = self.pending_deletes.lock().unwrap_or_else(|e| e.into_inner());
+            del.remove(&new_key);
+        }
+        let mut ren = self.pending_renames.lock().unwrap_or_else(|e| e.into_inner());
+        ren.push((old_clean, new_clean, Instant::now()));
     }
 
     pub fn is_dirty(&self, rel_path: &str) -> bool {
         let key = Self::normalize(rel_path);
-        let guard = self.dirty.lock().unwrap();
+        let guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         guard.contains_key(&key)
     }
 
@@ -60,23 +123,73 @@ impl DirtyTracker {
         self.dehydrates_blocked.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn take_ready(&self, debounce: Duration) -> Vec<(String, Instant)> {
+    pub fn take_ready(&self, debounce: Duration, ignore_backoff: bool) -> Vec<(String, String, Instant)> {
         let now = Instant::now();
-        let guard = self.dirty.lock().unwrap();
+        let guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .iter()
-            .filter(|(_, ts)| now.duration_since(**ts) >= debounce)
-            .map(|(k, ts)| (k.clone(), *ts))
+            .filter(|(_, e)| {
+                now.duration_since(e.dirty_at) >= debounce
+                    && (ignore_backoff || now >= e.next_retry_at)
+            })
+            .map(|(k, e)| (k.clone(), e.orig_rel.clone(), e.dirty_at))
             .collect()
     }
 
-    pub fn clear_if_unchanged(&self, rel_key: &str, expected_ts: Instant) {
-        let mut guard = self.dirty.lock().unwrap();
-        if let Some(ts) = guard.get(rel_key) {
-            if *ts == expected_ts {
-                guard.remove(rel_key);
+    pub fn clear_if_unchanged(&self, norm_key: &str, expected_ts: Instant) {
+        let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(norm_key) {
+            if entry.dirty_at == expected_ts {
+                guard.remove(norm_key);
             }
         }
+    }
+
+    /// Apply exponential backoff (1s -> 2s -> 4s -> 8s -> 15s cap) when a file is locked.
+    /// Returns the new retry_count so callers can throttle error logging.
+    pub fn record_retry_backoff(&self, norm_key: &str) -> u32 {
+        let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(norm_key) {
+            entry.retry_count = entry.retry_count.saturating_add(1);
+            let secs = (1u64 << entry.retry_count.min(4)).min(15);
+            entry.next_retry_at = Instant::now() + Duration::from_secs(secs);
+            entry.retry_count
+        } else {
+            0
+        }
+    }
+
+    pub fn take_ready_deletes(&self, debounce: Duration) -> Vec<(String, String)> {
+        let now = Instant::now();
+        let mut guard = self.pending_deletes.lock().unwrap_or_else(|e| e.into_inner());
+        let ready_keys: Vec<String> = guard
+            .iter()
+            .filter(|(_, (_, ts))| now.duration_since(*ts) >= debounce)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::with_capacity(ready_keys.len());
+        for k in ready_keys {
+            if let Some((orig, _)) = guard.remove(&k) {
+                out.push((k, orig));
+            }
+        }
+        out
+    }
+
+    pub fn take_ready_renames(&self, debounce: Duration) -> Vec<(String, String)> {
+        let now = Instant::now();
+        let mut guard = self.pending_renames.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ready = Vec::new();
+        let mut keep = Vec::new();
+        for (old, new, ts) in guard.drain(..) {
+            if now.duration_since(ts) >= debounce {
+                ready.push((old, new));
+            } else {
+                keep.push((old, new, ts));
+            }
+        }
+        *guard = keep;
+        ready
     }
 }
 
@@ -94,8 +207,18 @@ impl WritebackService {
         tracker: Arc<DirtyTracker>,
         debounce_ms: u64,
         verbose: bool,
+        on_cold_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self> {
-        let root_wide = to_wide(&sync_root);
+        // Recover any leftover NOT_IN_SYNC files from prior crash/power loss (0 hydration)
+        let recovered = scan_dirty_placeholders(&sync_root, &tracker);
+        if verbose && recovered > 0 {
+            eprintln!(
+                "[TideCache][WRITEBACK] Startup recovery queued {} leftover NOT_IN_SYNC file(s)",
+                recovered
+            );
+        }
+
+        let root_wide = to_wide_path(&sync_root);
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(root_wide.as_ptr()),
@@ -145,6 +268,7 @@ impl WritebackService {
                     flusher_stop,
                     debounce,
                     verbose,
+                    on_cold_change,
                 );
             })?;
 
@@ -183,6 +307,45 @@ impl Drop for WritebackService {
     }
 }
 
+/// Walk Sync Root without triggering hydration and queue any `NOT_IN_SYNC` or plain files.
+/// Used on startup crash recovery and after `ReadDirectoryChangesW` buffer overflow.
+pub fn scan_dirty_placeholders(sync_root: &Path, tracker: &DirtyTracker) -> usize {
+    let mut found = 0usize;
+    scan_dirty_recursive(sync_root, sync_root, tracker, &mut found);
+    found
+}
+
+fn scan_dirty_recursive(
+    sync_root: &Path,
+    cur: &Path,
+    tracker: &DirtyTracker,
+    found: &mut usize,
+) {
+    let Ok(rd) = fs::read_dir(cur) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            scan_dirty_recursive(sync_root, &path, tracker, found);
+        } else if ft.is_file() {
+            if let Ok(rel_path) = path.strip_prefix(sync_root) {
+                let rel_str = rel_path.to_string_lossy().replace('/', "\\");
+                if !is_placeholder_in_sync(&path).unwrap_or(true) {
+                    tracker.mark_dirty(&rel_str);
+                    *found += 1;
+                }
+            }
+        }
+    }
+}
+
 fn watcher_loop(
     raw_handle: isize,
     sync_root: PathBuf,
@@ -214,11 +377,22 @@ fn watcher_loop(
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
+            // Buffer overflow (ERROR_NOTIFY_ENUM_DIR) or transient read error:
+            // recover by scanning Sync Root for any NOT_IN_SYNC files so zero edits are lost.
+            let recovered = scan_dirty_placeholders(&sync_root, &tracker);
+            if verbose {
+                eprintln!(
+                    "[TideCache][WATCHER] Buffer overflow/reset recovery queued {} dirty file(s)",
+                    recovered
+                );
+            }
             thread::sleep(Duration::from_millis(50));
             continue;
         }
 
         let mut offset = 0usize;
+        let mut pending_old_name: Option<String> = None;
+
         while offset < bytes_returned as usize {
             let info = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
             let name_len_u16 = (info.FileNameLength as usize) / 2;
@@ -226,24 +400,50 @@ fn watcher_loop(
                 unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_len_u16) };
             let rel_name = String::from_utf16_lossy(name_slice);
 
-            if info.Action == FILE_ACTION_ADDED
-                || info.Action == FILE_ACTION_MODIFIED
-                || info.Action == FILE_ACTION_RENAMED_NEW_NAME
-            {
-                let full_path = sync_root.join(&rel_name);
-                // Only mark regular files whose kernel InSync state is NOT_IN_SYNC
-                // (avoids marking hydration writes triggered by cldflt itself!)
-                if let Ok(meta) = fs::metadata(&full_path) {
-                    if meta.is_file() {
-                        let in_sync = is_placeholder_in_sync(&full_path).unwrap_or(false);
-                        if !in_sync {
+            match info.Action {
+                FILE_ACTION_RENAMED_OLD_NAME => {
+                    pending_old_name = Some(rel_name);
+                }
+                FILE_ACTION_RENAMED_NEW_NAME => {
+                    if let Some(old_name) = pending_old_name.take() {
+                        tracker.mark_renamed(&old_name, &rel_name);
+                        if verbose {
+                            eprintln!("[TideCache][RENAME] {} -> {}", old_name, rel_name);
+                        }
+                    }
+                    let full_path = sync_root.join(&rel_name);
+                    if let Ok(meta) = fs::metadata(&full_path) {
+                        if meta.is_file() && !is_placeholder_in_sync(&full_path).unwrap_or(false) {
                             tracker.mark_dirty(&rel_name);
                             if verbose {
-                                eprintln!("[TideCache][DIRTY] marked dirty: {}", rel_name);
+                                eprintln!("[TideCache][DIRTY] marked dirty (rename): {}", rel_name);
                             }
                         }
                     }
                 }
+                FILE_ACTION_REMOVED => {
+                    tracker.mark_deleted(&rel_name);
+                    if verbose {
+                        eprintln!("[TideCache][DELETE] queued delete: {}", rel_name);
+                    }
+                }
+                FILE_ACTION_ADDED | FILE_ACTION_MODIFIED => {
+                    let full_path = sync_root.join(&rel_name);
+                    // Only mark regular files whose kernel InSync state is NOT_IN_SYNC
+                    // (avoids marking hydration writes triggered by cldflt itself!)
+                    if let Ok(meta) = fs::metadata(&full_path) {
+                        if meta.is_file() {
+                            let in_sync = is_placeholder_in_sync(&full_path).unwrap_or(false);
+                            if !in_sync {
+                                tracker.mark_dirty(&rel_name);
+                                if verbose {
+                                    eprintln!("[TideCache][DIRTY] marked dirty: {}", rel_name);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
 
             if info.NextEntryOffset == 0 {
@@ -254,6 +454,155 @@ fn watcher_loop(
     }
 }
 
+fn process_pending_ops(
+    sync_root: &Path,
+    cold_store: &Path,
+    tracker: &DirtyTracker,
+    debounce: Duration,
+    ignore_backoff: bool,
+    verbose: bool,
+    on_cold_change: &Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let mut cold_changed = false;
+
+    // 1. Renames first (so placeholder FileIdentity updates before any dirty flush or delete)
+    for (old_rel, new_rel) in tracker.take_ready_renames(debounce) {
+        if handle_rename(sync_root, cold_store, &old_rel, &new_rel, tracker, verbose) {
+            tracker.renames_propagated.fetch_add(1, Ordering::Relaxed);
+            cold_changed = true;
+        }
+    }
+
+    // 2. Dirty file write-backs
+    let ready = tracker.take_ready(debounce, ignore_backoff);
+    for (norm_key, orig_rel, ts) in ready {
+        match flush_one_file(sync_root, cold_store, &orig_rel, verbose) {
+            Ok(FlushOutcome::Flushed) => {
+                tracker.clear_if_unchanged(&norm_key, ts);
+                tracker.writebacks_completed.fetch_add(1, Ordering::Relaxed);
+                cold_changed = true;
+            }
+            Ok(FlushOutcome::ModifiedDuringFlush) => {
+                // File changed mid-copy; keep dirty so next pass flushes the latest bytes
+                if verbose {
+                    eprintln!(
+                        "[TideCache][WRITEBACK] {} modified mid-flush; retrying next cycle",
+                        orig_rel
+                    );
+                }
+                cold_changed = true;
+            }
+            Err(err) => {
+                tracker.writeback_errors.fetch_add(1, Ordering::Relaxed);
+                let retries = tracker.record_retry_backoff(&norm_key);
+                if retries <= 1 || retries % 5 == 0 {
+                    eprintln!(
+                        "[TideCache][WRITEBACK][ERROR] {} (attempt {}): {err:#}",
+                        orig_rel, retries
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Debounced deletes (re-verify sync_path is still absent to protect delete+recreate saves)
+    for (_, orig_rel) in tracker.take_ready_deletes(debounce) {
+        let sync_path = sync_root.join(&orig_rel);
+        if sync_path.exists() {
+            continue;
+        }
+        let cold_path = cold_store.join(&orig_rel);
+        if cold_path.exists() {
+            let res = if cold_path.is_dir() {
+                fs::remove_dir_all(&cold_path)
+            } else {
+                fs::remove_file(&cold_path)
+            };
+            if res.is_ok() {
+                tracker.deletes_propagated.fetch_add(1, Ordering::Relaxed);
+                cold_changed = true;
+                if verbose {
+                    eprintln!("[TideCache][WRITEBACK] propagated delete -> HDD: {}", orig_rel);
+                }
+            }
+        }
+    }
+
+    if cold_changed {
+        if let Some(cb) = on_cold_change {
+            cb();
+        }
+    }
+}
+
+fn handle_rename(
+    sync_root: &Path,
+    cold_store: &Path,
+    old_rel: &str,
+    new_rel: &str,
+    tracker: &DirtyTracker,
+    verbose: bool,
+) -> bool {
+    let new_sync = sync_root.join(new_rel);
+    if !new_sync.exists() {
+        return false;
+    }
+    let old_cold = cold_store.join(old_rel);
+    let new_cold = cold_store.join(new_rel);
+
+    match get_placeholder_identity(&new_sync) {
+        Ok(Some(cur_id)) => {
+            // Existing placeholder renamed (A -> B): mirror rename on HDD and update FileIdentity
+            // WITHOUT dehydrating hot SSD bytes!
+            if DirtyTracker::normalize(&cur_id) != DirtyTracker::normalize(new_rel) {
+                if old_cold.exists() {
+                    if let Some(parent) = new_cold.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    let _ = fs::remove_file(&new_cold);
+                    if let Err(e) = fs::rename(&old_cold, &new_cold) {
+                        if verbose {
+                            eprintln!(
+                                "[TideCache][RENAME][WARN] HDD rename {} -> {} failed: {}",
+                                old_rel, new_rel, e
+                            );
+                        }
+                        // Fallback: mark new_rel dirty so full flush writes it safely
+                        tracker.mark_dirty(new_rel);
+                        return false;
+                    }
+                }
+                if let Err(e) = update_placeholder_identity(&new_sync, new_rel) {
+                    if verbose {
+                        eprintln!(
+                            "[TideCache][RENAME][WARN] update_placeholder_identity {} failed: {:#}",
+                            new_rel, e
+                        );
+                    }
+                } else if verbose {
+                    eprintln!(
+                        "[TideCache][RENAME] mirrored {} -> {} & refreshed FileIdentity",
+                        old_rel, new_rel
+                    );
+                }
+                return true;
+            }
+            false
+        }
+        Ok(None) => {
+            // Plain file renamed into place (e.g. atomic save: temp.tmp -> target.sav).
+            // Ensure new_rel is flushed; remove old_cold if it happened to exist.
+            tracker.mark_dirty(new_rel);
+            if old_cold.exists() && DirtyTracker::normalize(old_rel) != DirtyTracker::normalize(new_rel) {
+                let _ = fs::remove_file(&old_cold);
+                return true;
+            }
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 fn flusher_loop(
     sync_root: PathBuf,
     cold_store: PathBuf,
@@ -261,39 +610,55 @@ fn flusher_loop(
     stop_flag: Arc<AtomicBool>,
     debounce: Duration,
     verbose: bool,
+    on_cold_change: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     while !stop_flag.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(200));
-        let ready = tracker.take_ready(debounce);
-        for (rel_key, ts) in ready {
-            if stop_flag.load(Ordering::SeqCst) {
-                break;
-            }
-            match flush_one_file(&sync_root, &cold_store, &rel_key, verbose) {
-                Ok(()) => {
-                    tracker.clear_if_unchanged(&rel_key, ts);
-                    tracker.writebacks_completed.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(err) => {
-                    tracker.writeback_errors.fetch_add(1, Ordering::Relaxed);
-                    eprintln!("[TideCache][WRITEBACK][ERROR] {}: {err:#}", rel_key);
-                }
-            }
+        if stop_flag.load(Ordering::SeqCst) {
+            break;
         }
+        process_pending_ops(
+            &sync_root,
+            &cold_store,
+            &tracker,
+            debounce,
+            false,
+            verbose,
+            &on_cold_change,
+        );
     }
+
+    // Graceful shutdown final drain: flush all remaining dirty/renamed/deleted items
+    // immediately (ignoring debounce/backoff) so no user edits are lost on exit!
+    process_pending_ops(
+        &sync_root,
+        &cold_store,
+        &tracker,
+        Duration::ZERO,
+        true,
+        verbose,
+        &on_cold_change,
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlushOutcome {
+    Flushed,
+    ModifiedDuringFlush,
 }
 
 /// Atomically write a dirty file from Sync Root back to HDD cold_store,
-/// then mark it InSync (converting newly created files to placeholders first).
+/// then mark it InSync using optimistic USN + (size, mtime) verification so a concurrent
+/// modification during copy is never silently marked InSync.
 pub fn flush_one_file(
     sync_root: &Path,
     cold_store: &Path,
     rel_path: &str,
     verbose: bool,
-) -> Result<()> {
+) -> Result<FlushOutcome> {
     let sync_path = sync_root.join(rel_path);
     if !sync_path.exists() {
-        return Ok(());
+        return Ok(FlushOutcome::Flushed);
     }
     let cold_path = cold_store.join(rel_path);
     if let Some(parent) = cold_path.parent() {
@@ -309,7 +674,12 @@ pub fn flush_one_file(
     );
     let tmp_path = cold_path.with_file_name(tmp_name);
 
-    let src_mtime = fs::metadata(&sync_path).ok().and_then(|m| m.modified().ok());
+    // Snapshot pre-copy metadata + NTFS USN for TOCTOU optimistic lock
+    let pre_meta = fs::metadata(&sync_path)?;
+    let pre_len = pre_meta.len();
+    let pre_mtime_100ns = pre_meta.last_write_time();
+    let pre_mtime_sys = pre_meta.modified().ok();
+    let pre_usn = read_file_usn(&sync_path);
 
     {
         let mut src = File::open(&sync_path)
@@ -325,9 +695,8 @@ pub fn flush_one_file(
             dst.write_all(&buf[..n])?;
         }
         // Preserve SSD file's LastWriteTime on the HDD copy so subsequent reconcile
-        // passes do not mistake the freshly flushed file for an external HDD update
-        // and falsely dehydrate it (eliminating 2x writeback->rehydrate amplification).
-        if let Some(mtime) = src_mtime {
+        // passes do not mistake the freshly flushed file for an external HDD update.
+        if let Some(mtime) = pre_mtime_sys {
             let _ = dst.set_modified(mtime);
         }
         dst.sync_all()?;
@@ -342,13 +711,68 @@ pub fn flush_one_file(
         )
     })?;
 
-    // Try setting InSync; if it's a brand new plain file, convert to placeholder first
-    if set_in_sync(&sync_path, true).is_err() {
-        convert_to_in_sync_placeholder(&sync_path, rel_path)?;
+    // TOCTOU check: verify file wasn't modified while we were streaming it to HDD
+    if let Ok(post_meta) = fs::metadata(&sync_path) {
+        if post_meta.len() != pre_len || post_meta.last_write_time() != pre_mtime_100ns {
+            return Ok(FlushOutcome::ModifiedDuringFlush);
+        }
+    }
+
+    // Mark InSync with kernel USN optimistic lock; if it's a brand-new plain file,
+    // convert it to an InSync placeholder (preserving original filename casing in FileIdentity).
+    match get_placeholder_identity(&sync_path) {
+        Ok(Some(_)) => {
+            if let Err(err) = set_in_sync_with_usn(&sync_path, true, pre_usn) {
+                // If kernel rejected due to USN conflict (0x8007018C), treat as ModifiedDuringFlush
+                let is_conflict = err
+                    .downcast_ref::<windows::core::Error>()
+                    .map(|e| (e.code().0 as u32) == 0x8007_018C)
+                    .unwrap_or(false);
+                if is_conflict {
+                    return Ok(FlushOutcome::ModifiedDuringFlush);
+                }
+                return Err(err);
+            }
+        }
+        Ok(None) => {
+            convert_to_in_sync_placeholder(&sync_path, rel_path)?;
+        }
+        Err(_) => {
+            if set_in_sync_with_usn(&sync_path, true, pre_usn).is_err() {
+                convert_to_in_sync_placeholder(&sync_path, rel_path)?;
+            }
+        }
     }
 
     if verbose {
-        eprintln!("[TideCache][WRITEBACK] flushed {} -> HDD & marked InSync", rel_path);
+        eprintln!(
+            "[TideCache][WRITEBACK] flushed {} -> HDD & marked InSync",
+            rel_path
+        );
     }
-    Ok(())
+    Ok(FlushOutcome::Flushed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dirty_tracker_casing_backoff_and_delete_cancel() {
+        let tracker = DirtyTracker::new();
+        tracker.mark_deleted("Saves\\Slot1.Sav");
+        // Recreating the file before debounce cancels the pending delete!
+        tracker.mark_dirty("Saves\\Slot1.Sav");
+        assert!(tracker.take_ready_deletes(Duration::ZERO).is_empty());
+
+        let ready = tracker.take_ready(Duration::ZERO, false);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].0, "saves\\slot1.sav");
+        assert_eq!(ready[0].1, "Saves\\Slot1.Sav");
+
+        // Backoff defers retries unless ignore_backoff=true (shutdown drain)
+        assert_eq!(tracker.record_retry_backoff(&ready[0].0), 1);
+        assert!(tracker.take_ready(Duration::ZERO, false).is_empty());
+        assert_eq!(tracker.take_ready(Duration::ZERO, true).len(), 1);
+    }
 }

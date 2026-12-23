@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::HashSet;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
@@ -17,14 +17,17 @@ pub struct ReconcileStats {
     pub files_updated: usize,
     pub files_deleted: usize,
     pub conflicts_preserved: usize,
+    pub errors_skipped: usize,
 }
 
 /// Incrementally synchronize HDD cold_store -> SSD sync_root placeholders.
 /// Dirty SSD files (NotInSync or tracked dirty) are never overwritten or deleted.
+/// Per-file errors (e.g. sharing violations) are skipped without aborting the pass.
 pub fn reconcile_cold_to_sync(
     cold_store: &Path,
     sync_root: &Path,
     dirty: Option<&DirtyTracker>,
+    on_cold_change: Option<&dyn Fn()>,
 ) -> Result<ReconcileStats> {
     let mut stats = ReconcileStats::default();
     let mut cold_rel_paths: HashSet<String> = HashSet::new();
@@ -36,9 +39,15 @@ pub fn reconcile_cold_to_sync(
         dirty,
         &mut cold_rel_paths,
         &mut stats,
-    )?;
+    );
 
-    reconcile_deletions(sync_root, sync_root, &cold_rel_paths, dirty, &mut stats)?;
+    reconcile_deletions(sync_root, sync_root, &cold_rel_paths, dirty, &mut stats);
+
+    if stats.files_updated > 0 || stats.files_deleted > 0 {
+        if let Some(cb) = on_cold_change {
+            cb();
+        }
+    }
     Ok(stats)
 }
 
@@ -58,11 +67,26 @@ fn reconcile_forward(
     dirty: Option<&DirtyTracker>,
     cold_rel_paths: &mut HashSet<String>,
     stats: &mut ReconcileStats,
-) -> Result<()> {
-    for entry in fs::read_dir(cur_cold)
-        .with_context(|| format!("read_dir failed: {}", cur_cold.display()))?
-    {
-        let entry = entry?;
+) {
+    let Ok(rd) = fs::read_dir(cur_cold) else {
+        stats.errors_skipped += 1;
+        return;
+    };
+
+    for entry in rd {
+        let Ok(entry) = entry else {
+            stats.errors_skipped += 1;
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            stats.errors_skipped += 1;
+            continue;
+        };
+        // Never follow symlinks / NTFS junctions (prevents loops and escaping cold_store)
+        if ft.is_symlink() {
+            continue;
+        }
+
         let cold_path = entry.path();
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
@@ -70,17 +94,37 @@ fn reconcile_forward(
             continue;
         }
 
-        let cold_meta = entry.metadata()?;
-        let rel_path = cold_path.strip_prefix(cold_root)?;
+        let Ok(cold_meta) = entry.metadata() else {
+            stats.errors_skipped += 1;
+            continue;
+        };
+        let Ok(rel_path) = cold_path.strip_prefix(cold_root) else {
+            stats.errors_skipped += 1;
+            continue;
+        };
         let rel_str = rel_path.to_string_lossy().replace('/', "\\");
         cold_rel_paths.insert(rel_str.to_lowercase());
 
         let sync_target = cur_sync.join(&file_name);
 
-        if cold_meta.is_dir() {
+        if ft.is_dir() {
+            if sync_target.exists() && sync_target.is_file() {
+                if is_dirty_entry(&sync_target, &rel_str, dirty) {
+                    stats.conflicts_preserved += 1;
+                    continue;
+                }
+                if fs::remove_file(&sync_target).is_err() {
+                    stats.errors_skipped += 1;
+                    continue;
+                }
+            }
             if !sync_target.exists() {
-                create_dir_placeholder(cur_sync, &file_name, &cold_meta, &rel_str)?;
-                stats.dirs_added += 1;
+                if create_dir_placeholder(cur_sync, &file_name, &cold_meta, &rel_str).is_ok() {
+                    stats.dirs_added += 1;
+                } else {
+                    stats.errors_skipped += 1;
+                    continue;
+                }
             }
             reconcile_forward(
                 cold_root,
@@ -89,28 +133,42 @@ fn reconcile_forward(
                 dirty,
                 cold_rel_paths,
                 stats,
-            )?;
-        } else if cold_meta.is_file() {
+            );
+        } else if ft.is_file() {
+            if sync_target.exists() && sync_target.is_dir() {
+                if fs::remove_dir(&sync_target).is_err() {
+                    stats.errors_skipped += 1;
+                    continue;
+                }
+            }
             if !sync_target.exists() {
-                create_file_placeholder(cur_sync, &file_name, &cold_meta, &rel_str)?;
-                stats.files_added += 1;
+                if create_file_placeholder(cur_sync, &file_name, &cold_meta, &rel_str).is_ok() {
+                    stats.files_added += 1;
+                } else {
+                    stats.errors_skipped += 1;
+                }
             } else {
-                let sync_meta = fs::metadata(&sync_target)?;
+                let Ok(sync_meta) = fs::metadata(&sync_target) else {
+                    stats.errors_skipped += 1;
+                    continue;
+                };
                 let changed = sync_meta.len() != cold_meta.len()
                     || sync_meta.last_write_time() != cold_meta.last_write_time();
                 if changed {
                     if is_dirty_entry(&sync_target, &rel_str, dirty) {
                         // Conflict: preserve SSD dirty data, never silently overwrite!
                         stats.conflicts_preserved += 1;
-                    } else {
-                        update_placeholder_from_cold(&cold_path, &sync_target, &rel_str)?;
+                    } else if update_placeholder_from_cold(&cold_path, &sync_target, &rel_str)
+                        .is_ok()
+                    {
                         stats.files_updated += 1;
+                    } else {
+                        stats.errors_skipped += 1;
                     }
                 }
             }
         }
     }
-    Ok(())
 }
 
 fn reconcile_deletions(
@@ -119,32 +177,48 @@ fn reconcile_deletions(
     cold_rel_paths: &HashSet<String>,
     dirty: Option<&DirtyTracker>,
     stats: &mut ReconcileStats,
-) -> Result<()> {
+) {
     if !cur_sync.exists() {
-        return Ok(());
+        return;
     }
-    for entry in fs::read_dir(cur_sync)? {
-        let entry = entry?;
+    let Ok(rd) = fs::read_dir(cur_sync) else {
+        stats.errors_skipped += 1;
+        return;
+    };
+    for entry in rd {
+        let Ok(entry) = entry else {
+            stats.errors_skipped += 1;
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            stats.errors_skipped += 1;
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
         let sync_path = entry.path();
-        let meta = entry.metadata()?;
-        let rel_path = sync_path.strip_prefix(sync_root)?;
+        let Ok(rel_path) = sync_path.strip_prefix(sync_root) else {
+            stats.errors_skipped += 1;
+            continue;
+        };
         let rel_str = rel_path.to_string_lossy().replace('/', "\\");
 
-        if meta.is_dir() {
-            reconcile_deletions(sync_root, &sync_path, cold_rel_paths, dirty, stats)?;
+        if ft.is_dir() {
+            reconcile_deletions(sync_root, &sync_path, cold_rel_paths, dirty, stats);
             if !cold_rel_paths.contains(&rel_str.to_lowercase()) {
                 let _ = fs::remove_dir(&sync_path);
             }
-        } else if meta.is_file() {
+        } else if ft.is_file() {
             if !cold_rel_paths.contains(&rel_str.to_lowercase()) {
                 if is_dirty_entry(&sync_path, &rel_str, dirty) {
                     stats.conflicts_preserved += 1;
-                } else {
-                    fs::remove_file(&sync_path)?;
+                } else if fs::remove_file(&sync_path).is_ok() {
                     stats.files_deleted += 1;
+                } else {
+                    stats.errors_skipped += 1;
                 }
             }
         }
     }
-    Ok(())
 }

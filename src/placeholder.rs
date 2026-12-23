@@ -16,18 +16,36 @@ use windows::Win32::Storage::CloudFilters::{
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetCompressedFileSizeW, GetFileAttributesW, SetFileAttributesW,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
-    FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, OPEN_EXISTING,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+    INVALID_FILE_SIZE, OPEN_EXISTING,
 };
+use windows::Win32::System::Ioctl::FSCTL_READ_FILE_USN_DATA;
+use windows::Win32::System::IO::DeviceIoControl;
 
-use crate::sync_root::to_wide;
+use crate::sync_root::{to_wide, to_wide_path};
 use crate::writeback::DirtyTracker;
 
 pub struct SyncStats {
     pub dirs_created: usize,
     pub files_created: usize,
+}
+
+fn preserved_file_attrs(meta: &std::fs::Metadata) -> u32 {
+    let keep_mask = (FILE_ATTRIBUTE_READONLY
+        | FILE_ATTRIBUTE_HIDDEN
+        | FILE_ATTRIBUTE_SYSTEM
+        | FILE_ATTRIBUTE_ARCHIVE)
+        .0;
+    let kept = meta.file_attributes() & keep_mask;
+    if kept == 0 {
+        (FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0
+    } else {
+        kept | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0
+    }
 }
 
 pub fn sync_placeholders(cold_store: &Path, sync_root: &Path) -> Result<SyncStats> {
@@ -50,6 +68,11 @@ fn sync_dir_recursive(
         .with_context(|| format!("failed to read_dir {}", current_cold_dir.display()))?
     {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        // Never follow symlinks / NTFS junctions (prevents loops and escaping cold_store)
+        if ft.is_symlink() {
+            continue;
+        }
         let cold_path = entry.path();
         let file_name = entry.file_name();
         let meta = entry.metadata()?;
@@ -59,13 +82,13 @@ fn sync_dir_recursive(
         let rel_str = rel_path.to_string_lossy().replace('/', "\\");
         let sync_target = current_sync_dir.join(&file_name);
 
-        if meta.is_dir() {
+        if ft.is_dir() {
             if !sync_target.exists() {
                 create_dir_placeholder(current_sync_dir, &file_name, &meta, &rel_str)?;
                 stats.dirs_created += 1;
             }
             sync_dir_recursive(cold_root, &cold_path, &sync_target, stats)?;
-        } else if meta.is_file() {
+        } else if ft.is_file() {
             if !sync_target.exists() {
                 create_file_placeholder(current_sync_dir, &file_name, &meta, &rel_str)?;
                 stats.files_created += 1;
@@ -82,7 +105,7 @@ pub fn create_dir_placeholder(
     meta: &std::fs::Metadata,
     rel_str: &str,
 ) -> Result<()> {
-    let base_wide = to_wide(parent_sync_dir);
+    let base_wide = to_wide_path(parent_sync_dir);
     let name_wide = to_wide(file_name);
     let rel_bytes = rel_str.as_bytes();
 
@@ -132,7 +155,7 @@ pub fn create_file_placeholder(
     meta: &std::fs::Metadata,
     rel_str: &str,
 ) -> Result<()> {
-    let base_wide = to_wide(parent_sync_dir);
+    let base_wide = to_wide_path(parent_sync_dir);
     let name_wide = to_wide(file_name);
     let rel_bytes = rel_str.as_bytes();
 
@@ -144,7 +167,7 @@ pub fn create_file_placeholder(
                 LastAccessTime: meta.last_access_time() as i64,
                 LastWriteTime: meta.last_write_time() as i64,
                 ChangeTime: meta.last_write_time() as i64,
-                FileAttributes: (FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0,
+                FileAttributes: preserved_file_attrs(meta),
             },
             FileSize: meta.len() as i64,
         },
@@ -176,10 +199,10 @@ pub fn create_file_placeholder(
 }
 
 /// Set `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` via Win32 `SetFileAttributesW` because
-/// `CfCreatePlaceholders` strips this bit from `CF_FS_METADATA.BasicInfo.FileAttributes`.
+/// `CfCreatePlaceholders` / `CfUpdatePlaceholder` can strip this bit on Win10 19045.
 /// Prevents Windows Search Indexer from crawling and silently hydrating placeholders.
 pub fn mark_not_content_indexed(path: &Path) {
-    let path_wide = to_wide(path);
+    let path_wide = to_wide_path(path);
     unsafe {
         let cur = GetFileAttributesW(PCWSTR(path_wide.as_ptr()));
         if cur != INVALID_FILE_ATTRIBUTES && (cur & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED.0) == 0 {
@@ -191,9 +214,61 @@ pub fn mark_not_content_indexed(path: &Path) {
     }
 }
 
+/// Read the current NTFS USN of a file via `FSCTL_READ_FILE_USN_DATA` (returns `None` if unavailable).
+/// Used as an optimistic concurrency token for `CfSetInSyncState` to prevent writeback TOCTOU races.
+pub fn read_file_usn(path: &Path) -> Option<i64> {
+    let path_wide = to_wide_path(path);
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+        .ok()?;
+
+        // USN_RECORD_V2/V3 header: offset 32 (8 bytes) is Usn (i64) in V2,
+        // offset 40 in V3. Inspect MajorVersion (u16 at offset 4).
+        let mut out_buf = [0u8; 512];
+        let mut returned: u32 = 0;
+        let ok = DeviceIoControl(
+            handle,
+            FSCTL_READ_FILE_USN_DATA,
+            None,
+            0,
+            Some(out_buf.as_mut_ptr() as *mut _),
+            out_buf.len() as u32,
+            Some(&mut returned),
+            None,
+        );
+        let _ = CloseHandle(handle);
+        if ok.is_err() || returned < 48 {
+            return None;
+        }
+        let major_ver = u16::from_le_bytes([out_buf[4], out_buf[5]]);
+        let usn_offset = match major_ver {
+            2 => 32,
+            3 => 40,
+            _ => return None,
+        };
+        if (returned as usize) < usn_offset + 8 {
+            return None;
+        }
+        let usn = i64::from_le_bytes(out_buf[usn_offset..usn_offset + 8].try_into().ok()?);
+        if usn > 0 {
+            Some(usn)
+        } else {
+            None
+        }
+    }
+}
+
 /// Query kernel Cloud Files placeholder InSync state without triggering hydration.
 pub fn is_placeholder_in_sync(path: &Path) -> Result<bool> {
-    let path_wide = to_wide(path);
+    let path_wide = to_wide_path(path);
     unsafe {
         let handle = CreateFileW(
             PCWSTR(path_wide.as_ptr()),
@@ -230,8 +305,55 @@ pub fn is_placeholder_in_sync(path: &Path) -> Result<bool> {
     }
 }
 
-pub fn set_in_sync(path: &Path, in_sync: bool) -> Result<()> {
-    let path_wide = to_wide(path);
+/// Query the UTF-8 `FileIdentity` stored in a Cloud Files placeholder without hydrating it.
+/// Returns `Ok(None)` if the file is a plain (non-placeholder) file.
+pub fn get_placeholder_identity(path: &Path) -> Result<Option<String>> {
+    let path_wide = to_wide_path(path);
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+        .with_context(|| format!("CreateFileW failed for placeholder id {}", path.display()))?;
+
+        let mut buf = vec![0u8; size_of::<CF_PLACEHOLDER_BASIC_INFO>() + 2048];
+        let mut returned: u32 = 0;
+        let res = CfGetPlaceholderInfo(
+            handle,
+            CF_PLACEHOLDER_INFO_BASIC,
+            buf.as_mut_ptr() as *mut _,
+            buf.len() as u32,
+            Some(&mut returned),
+        );
+        let _ = CloseHandle(handle);
+
+        match res {
+            Ok(()) => {
+                let info = &*(buf.as_ptr() as *const CF_PLACEHOLDER_BASIC_INFO);
+                let id_len = info.FileIdentityLength as usize;
+                let id_off = std::mem::offset_of!(CF_PLACEHOLDER_BASIC_INFO, FileIdentity);
+                if id_len > 0 && id_off + id_len <= buf.len() {
+                    let slice = &buf[id_off..id_off + id_len];
+                    Ok(std::str::from_utf8(slice).ok().map(|s| s.to_string()))
+                } else {
+                    Ok(Some(String::new()))
+                }
+            }
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// Mark placeholder InSync state, optionally enforcing an optimistic NTFS USN lock.
+/// If `expected_usn` is `Some(u)` and the file was modified since `u`, `CfSetInSyncState`
+/// returns `ERROR_CLOUD_FILE_IN_SYNC_STATE_CONFLICT` so the file stays `NOT_IN_SYNC`.
+pub fn set_in_sync_with_usn(path: &Path, in_sync: bool, expected_usn: Option<i64>) -> Result<()> {
+    let path_wide = to_wide_path(path);
     let state = if in_sync {
         CF_IN_SYNC_STATE_IN_SYNC
     } else {
@@ -250,7 +372,13 @@ pub fn set_in_sync(path: &Path, in_sync: bool) -> Result<()> {
         )
         .with_context(|| format!("CreateFileW failed for set_in_sync {}", path.display()))?;
 
-        let res = CfSetInSyncState(handle, state, CF_SET_IN_SYNC_FLAG_NONE, None);
+        let mut usn_val = expected_usn.unwrap_or(0);
+        let usn_ptr = if expected_usn.is_some() {
+            Some(&mut usn_val as *mut i64)
+        } else {
+            None
+        };
+        let res = CfSetInSyncState(handle, state, CF_SET_IN_SYNC_FLAG_NONE, usn_ptr);
         let _ = CloseHandle(handle);
         res.with_context(|| format!("CfSetInSyncState failed for {}", path.display()))?;
     }
@@ -260,7 +388,7 @@ pub fn set_in_sync(path: &Path, in_sync: bool) -> Result<()> {
 /// Convert a newly created plain file in Sync Root into an InSync placeholder
 /// after its contents have been safely written back to HDD.
 pub fn convert_to_in_sync_placeholder(path: &Path, rel_str: &str) -> Result<()> {
-    let path_wide = to_wide(path);
+    let path_wide = to_wide_path(path);
     let rel_bytes = rel_str.as_bytes();
     unsafe {
         let handle = CreateFileW(
@@ -285,6 +413,41 @@ pub fn convert_to_in_sync_placeholder(path: &Path, rel_str: &str) -> Result<()> 
         let _ = CloseHandle(handle);
         res.with_context(|| format!("CfConvertToPlaceholder failed for {}", path.display()))?;
     }
+    mark_not_content_indexed(path);
+    Ok(())
+}
+
+/// Update only a renamed placeholder's `FileIdentity` (without dehydrating hot SSD data)
+/// so future dehydrate/rehydrate cycles fetch from the new HDD path.
+pub fn update_placeholder_identity(sync_path: &Path, new_rel_str: &str) -> Result<()> {
+    let path_wide = to_wide_path(sync_path);
+    let rel_bytes = new_rel_str.as_bytes();
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_GENERIC_WRITE.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+        .with_context(|| format!("CreateFileW failed for rename identity {}", sync_path.display()))?;
+
+        let res = CfUpdatePlaceholder(
+            handle,
+            None,
+            Some(rel_bytes.as_ptr() as *const _),
+            rel_bytes.len() as u32,
+            None,
+            CF_UPDATE_FLAG_MARK_IN_SYNC,
+            None,
+            None,
+        );
+        let _ = CloseHandle(handle);
+        res.with_context(|| format!("CfUpdatePlaceholder(identity) failed for {}", sync_path.display()))?;
+    }
+    mark_not_content_indexed(sync_path);
     Ok(())
 }
 
@@ -295,7 +458,7 @@ pub fn update_placeholder_from_cold(
     rel_str: &str,
 ) -> Result<()> {
     let meta = std::fs::metadata(cold_path)?;
-    let path_wide = to_wide(sync_path);
+    let path_wide = to_wide_path(sync_path);
     let rel_bytes = rel_str.as_bytes();
 
     let fs_meta = CF_FS_METADATA {
@@ -304,7 +467,7 @@ pub fn update_placeholder_from_cold(
             LastAccessTime: meta.last_access_time() as i64,
             LastWriteTime: meta.last_write_time() as i64,
             ChangeTime: meta.last_write_time() as i64,
-            FileAttributes: (FILE_ATTRIBUTE_NORMAL | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED).0,
+            FileAttributes: preserved_file_attrs(&meta),
         },
         FileSize: meta.len() as i64,
     };
@@ -334,6 +497,7 @@ pub fn update_placeholder_from_cold(
         let _ = CloseHandle(handle);
         res.with_context(|| format!("CfUpdatePlaceholder failed for {}", sync_path.display()))?;
     }
+    mark_not_content_indexed(sync_path);
     Ok(())
 }
 
@@ -364,7 +528,7 @@ pub fn safe_dehydrate_placeholder(
 }
 
 pub fn dehydrate_placeholder(path: &Path, offset: i64, length: i64) -> Result<()> {
-    let path_wide = to_wide(path);
+    let path_wide = to_wide_path(path);
     unsafe {
         let handle = CreateFileW(
             PCWSTR(path_wide.as_ptr()),
@@ -393,7 +557,7 @@ pub fn dehydrate_placeholder(path: &Path, offset: i64, length: i64) -> Result<()
 }
 
 pub fn get_compressed_file_size(path: &Path) -> Result<u64> {
-    let path_wide = to_wide(path);
+    let path_wide = to_wide_path(path);
     let mut high: u32 = 0;
     let low = unsafe { GetCompressedFileSizeW(PCWSTR(path_wide.as_ptr()), Some(&mut high)) };
     if low == INVALID_FILE_SIZE {

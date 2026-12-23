@@ -20,6 +20,7 @@ Verified findings on Windows 10 Pro (Build 19045) with Rust `x86_64-pc-windows-g
 
 ## Provider isolation & hard-kill behavior
 
+- Register the Sync Root with `CF_POPULATION_POLICY_ALWAYS_FULL` (not `CF_POPULATION_POLICY_FULL`). With `CF_POPULATION_POLICY_FULL` and no `FETCH_PLACEHOLDERS` callback, creating a new file directly inside the root Sync Root directory (or looking up a missing root-level name) deadlocks the directory in `cldflt.sys` (`FLT_E_INVALID_NAME_REQUEST` / `0x801F0005` on disconnect). `CF_POPULATION_POLICY_ALWAYS_FULL` tells `cldflt.sys` that all placeholders are pre-populated and eliminates root-level hangs.
 - Derive `ProviderId` GUID and `SyncRootIdentity` deterministically from the normalized `sync_root` path so multiple sandboxes or roots never collide.
 - While a sync provider holds an active `CfConnectSyncRoot` connection, `cldflt.sys` denies `CfCreatePlaceholders` from *other* processes with `ERROR_CLOUD_FILE_ACCESS_DENIED (0x8007018B)`. Run live incremental `reconcile` inside the connected `mount` provider process (via `--reconcile-trigger` or `--reconcile-interval-secs`) so it shares the connection and live `DirtyTracker`.
 - During concurrent or overlapping read-ahead, `CfExecute(TransferData)` can legitimately return `ERROR_CLOUD_FILE_REQUEST_CANCELED (0x8007018E)`. Count `0x8007018E` as a normal cancellation rather than an I/O error.
@@ -38,4 +39,4 @@ Verified findings on Windows 10 Pro (Build 19045) with Rust `x86_64-pc-windows-g
 ## GNU toolchain (`x86_64-pc-windows-gnu`) & Cargo dependencies
 
 - Keep `clap` with `default-features = false` (omitting `color` / `anstream`) so Cargo does not pull `windows-sys v0.101+` with `raw-dylib`, which invokes `dlltool.exe` and fails without an external MinGW binutils setup.
-- `windows v0.58` links via bundled `windows-targets` import libraries and builds cleanly with zero MSVC / Build Tools installed. Required features: `Win32_Foundation`, `Win32_Security`, `Win32_Storage_CloudFilters`, `Win32_Storage_FileSystem`, `Win32_System_IO`, `Win32_System_Threading`, `Win32_System_CorrelationVector`.
+- `windows v0.58` links via bundled `windows-targets` import libraries and builds cleanly with zero MSVC / Build Tools installed. Required features: `Win32_Foundation`, `Win32_Security`, `Win32_Storage_CloudFilters`, `Win32_Storage_FileSystem`, `Win32_System_IO`, `Win32_System_Threading`, `Win32_System_CorrelationVector`, `Win32_System_Console`, `Win32_System_Ioctl`.

@@ -20,9 +20,11 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 
 - Toolchain: `stable-x86_64-pc-windows-gnu` (`%USERPROFILE%\.cargo\bin` on `PATH`).
 - Build: `cargo build --release` (zero warnings expected).
+- Unit tests (0 B disk wear): `cargo test` (pure in-memory scheduling, TBW rollover, S3-FIFO, rules, and concurrency fuzzing).
 - Verify (from an interactive desktop session, or via `schtasks /IT` when invoked from Session 0):
   - `tidecache poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024`
   - `tidecache phase1-test --sandbox-dir E:\TideCache\.sandbox_poc`
   - `tidecache phase2-test --sandbox-dir E:\TideCache\.sandbox_poc`
   - `tidecache phase4-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache phase5-test --sandbox-dir E:\TideCache\.sandbox_poc`
   - `tidecache bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256`

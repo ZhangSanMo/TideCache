@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -25,6 +25,7 @@ pub const DEFAULT_RANDOM_ALIGN_KB: u64 = 16; // 16 KiB default random read align
 pub const MAX_READAHEAD_BYTES: u64 = 256 * 1024; // 256 KiB TBW-safe hard cap (prevents OS+CFAPI readahead feedback amplification)
 pub const SOFT_MAX_READAHEAD_BYTES: u64 = 64 * 1024; // 64 KiB cap (Soft TBW >= 70%)
 const TRANSFER_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per CfExecute call
+const MAX_SEQ_ENTRIES: usize = 4096; // Bounded seq_map prevents unbounded 7x24 memory growth
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
 
@@ -110,6 +111,9 @@ pub struct FetchEngine {
     verbose: bool,
     state: Arc<(Mutex<SharedState>, Condvar)>,
     has_active_cancels: AtomicBool,
+    /// Generation counter bumped whenever cold_store files are updated/renamed/deleted
+    /// so per-worker HDD handle caches immediately reopen fresh inodes (zero stale reads).
+    handle_gen: AtomicU64,
     stats: Arc<FetchStats>,
     access_tracker: Arc<AccessTracker>,
     rules: Arc<RuleEngine>,
@@ -153,6 +157,7 @@ impl FetchEngine {
             verbose,
             state,
             has_active_cancels: AtomicBool::new(false),
+            handle_gen: AtomicU64::new(1),
             stats,
             access_tracker,
             rules,
@@ -161,7 +166,7 @@ impl FetchEngine {
             stopped: AtomicBool::new(false),
         });
 
-        let mut handles = engine.workers.lock().unwrap();
+        let mut handles = engine.workers.lock().unwrap_or_else(|e| e.into_inner());
         for idx in 0..num_workers {
             let eng = Arc::clone(&engine);
             let h = thread::Builder::new()
@@ -179,9 +184,15 @@ impl FetchEngine {
         &self.stats
     }
 
+    /// Invalidate all per-worker cached HDD file handles (e.g., after reconcile or writeback
+    /// replaces/renames/deletes a file on HDD) so workers never serve stale inode data.
+    pub fn invalidate_handles(&self) {
+        self.handle_gen.fetch_add(1, Ordering::Release);
+    }
+
     pub fn submit(&self, mut job: FetchJob) -> bool {
         let (lock, cv) = &*self.state;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.shutting_down {
             return false;
         }
@@ -200,7 +211,7 @@ impl FetchEngine {
         let cancel_end = cancel_offset.saturating_add(cancel_len);
         let now = Instant::now();
         let (lock, _) = &*self.state;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.event_seq = guard.event_seq.saturating_add(1);
         let cancel_seq = guard.event_seq;
         guard.queue.retain(|j| {
@@ -234,7 +245,7 @@ impl FetchEngine {
         }
         let now = Instant::now();
         let (lock, _) = &*self.state;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .canceled_ranges
             .retain(|(_, _, _, _, ts)| now.duration_since(*ts) < Duration::from_secs(5));
@@ -254,12 +265,12 @@ impl FetchEngine {
         }
         {
             let (lock, cv) = &*self.state;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutting_down = true;
             cv.notify_all();
         }
         let handles: Vec<JoinHandle<()>> = {
-            let mut w = self.workers.lock().unwrap();
+            let mut w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *w)
         };
         for h in handles {
@@ -272,13 +283,13 @@ impl FetchEngine {
         // Per-worker reusable 512 KiB transfer buffer & small read-only HDD handle cache
         // (eliminates per-request heap zeroing and CreateFileW/CloseHandle churn).
         let mut transfer_buf = vec![0u8; TRANSFER_CHUNK_SIZE];
-        let mut handle_cache: HashMap<String, (File, u64, Instant)> = HashMap::new();
+        let mut handle_cache: HashMap<String, (File, u64, Instant, u64)> = HashMap::new();
 
         loop {
             let job = {
-                let mut guard = lock.lock().unwrap();
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while guard.queue.is_empty() && !guard.shutting_down {
-                    guard = cv.wait(guard).unwrap();
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
                 match guard.queue.pop_front() {
                     Some(j) => j,
@@ -332,7 +343,7 @@ impl FetchEngine {
     ) -> (u64, u64, u64) {
         if file_size == 0 || req_offset >= file_size {
             let (lock, _) = &*self.state;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let id = guard.next_flight_id;
             guard.next_flight_id += 1;
             return (id, req_offset, req_len);
@@ -351,7 +362,12 @@ impl FetchEngine {
         };
 
         let (lock, _) = &*self.state;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Bound seq_map size to prevent unbounded memory growth over 7x24 operation
+        if guard.seq_map.len() >= MAX_SEQ_ENTRIES && !guard.seq_map.contains_key(rel_path) {
+            guard.seq_map.clear();
+        }
 
         let (is_seq, streak) = {
             let entry = guard.seq_map.entry(rel_path.to_string()).or_default();
@@ -440,15 +456,18 @@ impl FetchEngine {
         &self,
         job: &FetchJob,
         transfer_buf: &mut [u8],
-        handle_cache: &mut HashMap<String, (File, u64, Instant)>,
+        handle_cache: &mut HashMap<String, (File, u64, Instant, u64)>,
     ) -> Result<()> {
         let source_path = self.cold_store.join(&job.rel_path);
         let now = Instant::now();
         let req_end = job.required_offset.saturating_add(job.required_len);
+        let cur_gen = self.handle_gen.load(Ordering::Acquire);
 
         let needs_open = match handle_cache.get(&job.rel_path) {
-            Some((_, sz, opened_at)) => {
-                now.duration_since(*opened_at) > Duration::from_secs(2) || req_end > *sz
+            Some((_, sz, opened_at, cached_gen)) => {
+                *cached_gen != cur_gen
+                    || now.duration_since(*opened_at) > Duration::from_secs(2)
+                    || req_end > *sz
             }
             None => true,
         };
@@ -459,10 +478,22 @@ impl FetchEngine {
             let f = File::open(&source_path)
                 .with_context(|| format!("failed to open cold source {}", source_path.display()))?;
             let sz = f.metadata()?.len();
-            handle_cache.insert(job.rel_path.clone(), (f, sz, now));
+            handle_cache.insert(job.rel_path.clone(), (f, sz, now, cur_gen));
         }
-        let (file, file_size, _) = handle_cache.get_mut(&job.rel_path).unwrap();
+        let (file, file_size, _, _) = handle_cache.get_mut(&job.rel_path).unwrap();
         let file_size = *file_size;
+
+        // Guard against externally truncated cold file: transferring fewer bytes than
+        // required_len would leave cldflt.sys waiting indefinitely for the remainder.
+        if job.required_len > 0 && req_end > file_size {
+            handle_cache.remove(&job.rel_path);
+            bail!(
+                "cold source {} truncated (file_size={} < required_end={})",
+                source_path.display(),
+                file_size,
+                req_end
+            );
+        }
 
         let (flight_id, start, total_len) = self.plan_and_register_flight(
             &job.rel_path,
@@ -493,7 +524,6 @@ impl FetchEngine {
 
                 // Mid-transfer cancellation check (only for speculative tail chunks beyond
                 // required_end, and only from a CANCEL_FETCH_DATA newer than submit_seq).
-                let req_end = job.required_offset.saturating_add(job.required_len);
                 if current_offset >= req_end
                     && self.is_chunk_canceled(
                         job.transfer_key,
@@ -518,7 +548,7 @@ impl FetchEngine {
                     filled += n;
                 }
                 if filled == 0 {
-                    anyhow::bail!(
+                    bail!(
                         "unexpected EOF reading {} at offset {}",
                         source_path.display(),
                         current_offset
@@ -564,7 +594,7 @@ impl FetchEngine {
 
         {
             let (lock, _) = &*self.state;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.in_flight.retain(|(id, _, _, _)| *id != flight_id);
         }
 
@@ -603,4 +633,91 @@ pub unsafe fn send_transfer_error_raw(
     };
 
     CfExecute(&op_info, &mut op_params)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_engine(rules: RuleEngine, tbw_limit: u64) -> Arc<FetchEngine> {
+        let tracker = Arc::new(AccessTracker::new(1000));
+        let tbw = Arc::new(TbwBudget::new(tbw_limit, None));
+        let eng = FetchEngine::new(
+            PathBuf::from(r"E:\TideCache\.nonexistent_unit_test"),
+            1,
+            16,
+            tracker,
+            Arc::new(rules),
+            tbw,
+            false,
+        );
+        // Stop worker immediately so unit tests only exercise pure scheduling state (0 disk I/O)
+        eng.shutdown();
+        eng
+    }
+
+    #[test]
+    fn test_ordered_cancel_and_reused_transfer_key() {
+        let eng = make_test_engine(RuleEngine::empty(), 0);
+        // Cancel at seq=2 for TransferKey=42
+        eng.cancel_range(42, 0, 1024 * 1024);
+        // Older job (submit_seq=1) MUST see cancel
+        assert!(eng.is_chunk_canceled(42, 1, 65536, 131072));
+        // Newer job (submit_seq=99) reusing TransferKey=42 MUST NOT be canceled by stale tombstone!
+        assert!(!eng.is_chunk_canceled(42, 99, 65536, 131072));
+    }
+
+    #[test]
+    fn test_seq_map_bounded_and_adaptive_alignment() {
+        let rules = RuleEngine::from_toml_str("[never_cache]\nextensions=[\"mkv\"]\n").unwrap();
+        let eng = make_test_engine(rules, 0);
+
+        // NeverCache random 4K read -> 4 KiB align, 0 read-ahead
+        let (_, s, len) = eng.plan_and_register_flight("movie.mkv", 4096, 4096, 10 * 1024 * 1024);
+        assert_eq!((s, len), (4096, 4096));
+
+        // Normal random 4K read -> 16 KiB align
+        let (_, s2, len2) = eng.plan_and_register_flight("data.pak", 4096, 4096, 10 * 1024 * 1024);
+        assert_eq!((s2, len2), (0, 16 * 1024));
+
+        // Stress seq_map beyond MAX_SEQ_ENTRIES -> must stay bounded
+        for i in 0..(MAX_SEQ_ENTRIES + 500) {
+            let name = format!("f_{}.bin", i);
+            let (fid, _, _) = eng.plan_and_register_flight(&name, 0, 4096, 65536);
+            let (lock, _) = &*eng.state;
+            let mut g = lock.lock().unwrap();
+            g.in_flight.retain(|(id, _, _, _)| *id != fid);
+        }
+        let (lock, _) = &*eng.state;
+        assert!(lock.lock().unwrap().seq_map.len() <= MAX_SEQ_ENTRIES);
+    }
+
+    #[test]
+    fn test_concurrent_plan_and_cancel_fuzz_zero_disk() {
+        let eng = make_test_engine(RuleEngine::empty(), 0);
+        let mut handles = Vec::new();
+        for t in 0..4u64 {
+            let e = Arc::clone(&eng);
+            handles.push(thread::spawn(move || {
+                for i in 0..2500u64 {
+                    let off = ((i.wrapping_mul(131) + t * 17) % 1000) * 4096;
+                    let (fid, start, len) =
+                        e.plan_and_register_flight("shared.pak", off, 4096, 64 * 1024 * 1024);
+                    assert!(start <= off);
+                    assert!(start + len >= off + 4096);
+                    if i % 10 == 0 {
+                        e.cancel_range((t + 1) as i64, off, 65536);
+                    }
+                    let (lock, _) = &*e.state;
+                    let mut g = lock.lock().unwrap();
+                    g.in_flight.retain(|(id, _, _, _)| *id != fid);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let (lock, _) = &*eng.state;
+        assert!(lock.lock().unwrap().in_flight.is_empty());
+    }
 }
