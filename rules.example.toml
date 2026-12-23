@@ -1,0 +1,13 @@
+# TideCache Cache Policy Rules (Example)
+# Precedence: [pin] overrides [never_cache] if a file matches both.
+# Paths are relative to the Sync Root (case-insensitive, "/" or "\").
+
+[pin]
+# Keep small configs, saves, shader caches, and executables hot on SSD
+extensions = ["ini", "cfg", "json", "toml", "sav", "save", "exe", "dll", "dxbc", "pso"]
+paths = ["config/", "saves/", "shaders/"]
+
+[never_cache]
+# Avoid wasting SSD TBW on one-shot streaming media or large archives
+extensions = ["mkv", "mp4", "avi", "mov", "flac", "iso", "zip", "7z", "rar"]
+paths = ["movies/", "videos/", "archives/", "backups/"]

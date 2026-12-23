@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::NTSTATUS;
 use windows::Win32::Storage::CloudFilters::{
     CfExecute, CF_CONNECTION_KEY, CF_OPERATION_INFO, CF_OPERATION_PARAMETERS,
@@ -170,6 +171,11 @@ impl FetchEngine {
 
     fn worker_loop(&self) {
         let (lock, cv) = &*self.state;
+        // Per-worker reusable 512 KiB transfer buffer & small read-only HDD handle cache
+        // (eliminates per-request heap zeroing and CreateFileW/CloseHandle churn).
+        let mut transfer_buf = vec![0u8; TRANSFER_CHUNK_SIZE];
+        let mut handle_cache: HashMap<String, (File, u64, Instant)> = HashMap::new();
+
         loop {
             let job = {
                 let mut guard = lock.lock().unwrap();
@@ -183,7 +189,7 @@ impl FetchEngine {
             };
 
             self.stats.total_requests.fetch_add(1, Ordering::Relaxed);
-            if let Err(err) = self.execute_fetch(&job) {
+            if let Err(err) = self.execute_fetch(&job, &mut transfer_buf, &mut handle_cache) {
                 // 0x8007018E = HRESULT_FROM_WIN32(ERROR_CLOUD_FILE_REQUEST_CANCELED):
                 // Normal kernel cancellation during concurrent/overlapping read-ahead.
                 let is_canceled = err
@@ -268,12 +274,34 @@ impl FetchEngine {
         (aligned_start, final_len)
     }
 
-    fn execute_fetch(&self, job: &FetchJob) -> Result<()> {
+    fn execute_fetch(
+        &self,
+        job: &FetchJob,
+        transfer_buf: &mut [u8],
+        handle_cache: &mut HashMap<String, (File, u64, Instant)>,
+    ) -> Result<()> {
         self.access_tracker.record_fetch(&job.rel_path);
         let source_path = self.cold_store.join(&job.rel_path);
-        let mut file = File::open(&source_path)
-            .with_context(|| format!("failed to open cold source {}", source_path.display()))?;
-        let file_size = file.metadata()?.len();
+        let now = Instant::now();
+        let req_end = job.required_offset.saturating_add(job.required_len);
+
+        let needs_open = match handle_cache.get(&job.rel_path) {
+            Some((_, sz, opened_at)) => {
+                now.duration_since(*opened_at) > Duration::from_secs(2) || req_end > *sz
+            }
+            None => true,
+        };
+        if needs_open {
+            if handle_cache.len() >= 16 {
+                handle_cache.clear();
+            }
+            let f = File::open(&source_path)
+                .with_context(|| format!("failed to open cold source {}", source_path.display()))?;
+            let sz = f.metadata()?.len();
+            handle_cache.insert(job.rel_path.clone(), (f, sz, now));
+        }
+        let (file, file_size, _) = handle_cache.get_mut(&job.rel_path).unwrap();
+        let file_size = *file_size;
 
         let (start, total_len) = self.plan_aligned_range(
             &job.rel_path,
@@ -298,15 +326,14 @@ impl FetchEngine {
             }
 
             file.seek(SeekFrom::Start(start))?;
-            let mut buf = vec![0u8; TRANSFER_CHUNK_SIZE.min(total_len.max(1) as usize)];
             let mut remaining = total_len;
             let mut current_offset = start;
 
             while remaining > 0 {
-                let to_read = (remaining as usize).min(buf.len());
+                let to_read = (remaining as usize).min(transfer_buf.len());
                 let mut filled = 0usize;
                 while filled < to_read {
-                    let n = file.read(&mut buf[filled..to_read])?;
+                    let n = file.read(&mut transfer_buf[filled..to_read])?;
                     if n == 0 {
                         break;
                     }
@@ -337,7 +364,7 @@ impl FetchEngine {
                             TransferData: CF_OPERATION_PARAMETERS_0_6 {
                                 Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
                                 CompletionStatus: NTSTATUS(STATUS_SUCCESS),
-                                Buffer: buf.as_ptr() as *const _,
+                                Buffer: transfer_buf.as_ptr() as *const _,
                                 Offset: current_offset as i64,
                                 Length: filled as i64,
                             },

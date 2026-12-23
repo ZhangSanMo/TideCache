@@ -1,3 +1,4 @@
+mod bench;
 mod callback;
 mod eviction;
 mod fetch_engine;
@@ -18,6 +19,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::bench::run_bench;
 use crate::callback::CallbackContext;
 use crate::eviction::{run_eviction_cycle, AccessTracker, EvictionConfig};
 use crate::phase1_test::run_phase1_test;
@@ -128,6 +130,16 @@ enum Commands {
     Phase2Test {
         #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
         sandbox_dir: PathBuf,
+    },
+    Bench {
+        #[arg(long, default_value = r"F:\.tidecache_bench_sandbox")]
+        cold_sandbox: PathBuf,
+        #[arg(long, default_value = r"E:\TideCache\.sandbox_bench_sync")]
+        sync_root: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        size_mb: u64,
+        #[arg(long, default_value_t = false)]
+        keep_fixture: bool,
     },
 }
 
@@ -370,6 +382,14 @@ fn main() -> Result<()> {
         }
         Commands::Phase2Test { sandbox_dir } => {
             run_phase2_test(&sandbox_dir)?;
+        }
+        Commands::Bench {
+            cold_sandbox,
+            sync_root,
+            size_mb,
+            keep_fixture,
+        } => {
+            run_bench(&cold_sandbox, &sync_root, size_mb, keep_fixture)?;
         }
     }
     Ok(())
