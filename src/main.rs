@@ -1,25 +1,35 @@
 mod callback;
+mod eviction;
 mod fetch_engine;
 mod phase1_test;
+mod phase2_test;
 mod placeholder;
 mod poc;
 mod reconcile;
+mod rules;
 mod sync_root;
+mod tbw;
 mod writeback;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::callback::CallbackContext;
+use crate::eviction::{run_eviction_cycle, AccessTracker, EvictionConfig};
 use crate::phase1_test::run_phase1_test;
+use crate::phase2_test::run_phase2_test;
 use crate::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder, sync_placeholders,
 };
 use crate::poc::run_poc;
 use crate::reconcile::reconcile_cold_to_sync;
+use crate::rules::RuleEngine;
 use crate::sync_root::{register_sync_root, unregister_sync_root, SyncConnection};
+use crate::tbw::TbwBudget;
 use crate::writeback::{DirtyTracker, WritebackService};
 
 #[derive(Parser)]
@@ -70,6 +80,26 @@ enum Commands {
         reconcile_trigger: Option<PathBuf>,
         #[arg(long, default_value_t = 0)]
         reconcile_interval_secs: u64,
+        #[arg(long, default_value_t = 0)]
+        max_cache_mb: u64,
+        #[arg(long, default_value_t = 85)]
+        high_watermark: u8,
+        #[arg(long, default_value_t = 70)]
+        low_watermark: u8,
+        #[arg(long, default_value_t = 60)]
+        min_residency_secs: u64,
+        #[arg(long, default_value_t = 1000)]
+        freq_cooldown_ms: u64,
+        #[arg(long, default_value_t = 0)]
+        daily_tbw_budget_mb: u64,
+        #[arg(long)]
+        tbw_state_file: Option<PathBuf>,
+        #[arg(long)]
+        rules_file: Option<PathBuf>,
+        #[arg(long)]
+        evict_trigger: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        evict_interval_secs: u64,
     },
     Dehydrate {
         #[arg(long)]
@@ -92,6 +122,10 @@ enum Commands {
         keep_sandbox: bool,
     },
     Phase1Test {
+        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
+        sandbox_dir: PathBuf,
+    },
+    Phase2Test {
         #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
         sandbox_dir: PathBuf,
     },
@@ -135,8 +169,34 @@ fn main() -> Result<()> {
             stop_file,
             reconcile_trigger,
             reconcile_interval_secs,
+            max_cache_mb,
+            high_watermark,
+            low_watermark,
+            min_residency_secs,
+            freq_cooldown_ms,
+            daily_tbw_budget_mb,
+            tbw_state_file,
+            rules_file,
+            evict_trigger,
+            evict_interval_secs,
         } => {
             let dirty_tracker = DirtyTracker::new();
+            let access_tracker = Arc::new(AccessTracker::new(freq_cooldown_ms));
+            let rules = Arc::new(match rules_file {
+                Some(ref p) => RuleEngine::from_toml_file(p)?,
+                None => RuleEngine::empty(),
+            });
+            let tbw = Arc::new(TbwBudget::new(
+                daily_tbw_budget_mb.saturating_mul(1024 * 1024),
+                tbw_state_file,
+            ));
+            let evict_cfg = EvictionConfig {
+                max_cache_bytes: max_cache_mb.saturating_mul(1024 * 1024),
+                high_watermark_pct: high_watermark,
+                low_watermark_pct: low_watermark,
+                min_residency_secs,
+            };
+
             let mut wb_service = if enable_writeback {
                 Some(WritebackService::start(
                     sync_root.clone(),
@@ -153,11 +213,15 @@ fn main() -> Result<()> {
                 cold_store.clone(),
                 workers,
                 dirty_tracker.clone(),
+                access_tracker.clone(),
+                rules.clone(),
+                tbw.clone(),
                 verbose,
             );
             let conn = SyncConnection::connect(&sync_root, ctx)?;
             println!("Mounted Sync Root: {}", sync_root.display());
             let mut last_reconcile = std::time::Instant::now();
+            let mut last_evict = std::time::Instant::now();
             loop {
                 if let Some(ref sf) = stop_file {
                     if sf.exists() {
@@ -200,20 +264,77 @@ fn main() -> Result<()> {
                         }
                     }
                 }
+
+                let evict_trig_fired = evict_trigger.as_ref().map(|p| p.exists()).unwrap_or(false);
+                let evict_int_fired = evict_cfg.is_enabled()
+                    && evict_interval_secs > 0
+                    && last_evict.elapsed() >= Duration::from_secs(evict_interval_secs);
+
+                if evict_trig_fired || evict_int_fired {
+                    last_evict = std::time::Instant::now();
+                    let res = run_eviction_cycle(
+                        &sync_root,
+                        &evict_cfg,
+                        &access_tracker,
+                        &dirty_tracker,
+                        &rules,
+                        verbose,
+                    );
+                    if let Some(ref trig) = evict_trigger {
+                        if evict_trig_fired {
+                            let _ = std::fs::remove_file(trig);
+                            let done_path = trig.with_extension("done");
+                            let seq_coal = conn
+                                .context()
+                                .fetch_engine
+                                .stats()
+                                .seq_coalesced
+                                .load(Ordering::Relaxed);
+                            let msg = match &res {
+                                Ok(st) => format!(
+                                    "OK triggered={} before={} after={} evicted={} reclaimed={} pinned={} dirty={} residency={} seq_coalesced={} tbw_written={} tbw_exceeded={}",
+                                    st.triggered,
+                                    st.total_physical_before,
+                                    st.total_physical_after,
+                                    st.evicted_files,
+                                    st.bytes_reclaimed,
+                                    st.skipped_pinned,
+                                    st.skipped_dirty,
+                                    st.skipped_residency,
+                                    seq_coal,
+                                    tbw.today_written(),
+                                    tbw.is_budget_exceeded(),
+                                ),
+                                Err(e) => format!("ERR {:#}", e),
+                            };
+                            let _ = std::fs::write(done_path, msg);
+                        }
+                    }
+                    if verbose {
+                        if let Ok(st) = res {
+                            if st.triggered {
+                                eprintln!("[TideCache][EVICT] {:?}", st);
+                            }
+                        }
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(100));
             }
 
             // Drain fetch engine before disconnecting so no IRP is left dangling
             conn.context().fetch_engine.shutdown();
+            tbw.persist();
             let summary = conn.context().fetch_engine.stats().summary();
             if let Some(ref mut wb) = wb_service {
                 wb.stop();
             }
             conn.disconnect()?;
             println!(
-                "Disconnected Sync Root cleanly: {} | {}",
+                "Disconnected Sync Root cleanly: {} | {} | tbw_today={} B (limit={} B)",
                 sync_root.display(),
-                summary
+                summary,
+                tbw.today_written(),
+                tbw.daily_limit(),
             );
         }
         Commands::Dehydrate {
@@ -246,6 +367,9 @@ fn main() -> Result<()> {
         }
         Commands::Phase1Test { sandbox_dir } => {
             run_phase1_test(&sandbox_dir)?;
+        }
+        Commands::Phase2Test { sandbox_dir } => {
+            run_phase2_test(&sandbox_dir)?;
         }
     }
     Ok(())

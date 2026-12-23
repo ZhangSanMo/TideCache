@@ -10,7 +10,10 @@ use windows::Win32::Storage::CloudFilters::{
     CF_OPERATION_PARAMETERS_0_1, CF_OPERATION_TYPE_ACK_DEHYDRATE,
 };
 
+use crate::eviction::AccessTracker;
 use crate::fetch_engine::{send_transfer_error_raw, FetchEngine, FetchJob};
+use crate::rules::{CachePolicy, RuleEngine};
+use crate::tbw::TbwBudget;
 use crate::writeback::DirtyTracker;
 
 const STATUS_SUCCESS: i32 = 0;
@@ -22,6 +25,7 @@ const ACK_DEHYDRATE_PARAM_SIZE: u32 =
 pub struct CallbackContext {
     pub fetch_engine: Arc<FetchEngine>,
     pub dirty_tracker: Arc<DirtyTracker>,
+    pub rules: Arc<RuleEngine>,
     pub verbose: bool,
 }
 
@@ -30,12 +34,23 @@ impl CallbackContext {
         cold_store: PathBuf,
         num_workers: usize,
         dirty_tracker: Arc<DirtyTracker>,
+        access_tracker: Arc<AccessTracker>,
+        rules: Arc<RuleEngine>,
+        tbw: Arc<TbwBudget>,
         verbose: bool,
     ) -> Self {
-        let fetch_engine = FetchEngine::new(cold_store, num_workers, verbose);
+        let fetch_engine = FetchEngine::new(
+            cold_store,
+            num_workers,
+            access_tracker,
+            Arc::clone(&rules),
+            tbw,
+            verbose,
+        );
         Self {
             fetch_engine,
             dirty_tracker,
+            rules,
             verbose,
         }
     }
@@ -132,12 +147,14 @@ pub unsafe extern "system" fn notify_dehydrate_callback(
                 info.FileIdentityLength as usize,
             );
             if let Ok(rel_path) = std::str::from_utf8(id_slice) {
-                if ctx.dirty_tracker.is_dirty(rel_path) {
+                if ctx.dirty_tracker.is_dirty(rel_path)
+                    || ctx.rules.evaluate(rel_path) == CachePolicy::Pin
+                {
                     ctx.dirty_tracker.record_blocked_dehydrate();
                     status = STATUS_UNSUCCESSFUL;
                     if ctx.verbose {
                         eprintln!(
-                            "[TideCache][DEHYDRATE_BLOCKED] dirty file refused in callback: {}",
+                            "[TideCache][DEHYDRATE_BLOCKED] dirty/pinned file refused in callback: {}",
                             rel_path
                         );
                     }

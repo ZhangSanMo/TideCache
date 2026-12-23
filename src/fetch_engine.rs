@@ -14,6 +14,10 @@ use windows::Win32::Storage::CloudFilters::{
     CF_OPERATION_TRANSFER_DATA_FLAG_NONE, CF_OPERATION_TYPE_TRANSFER_DATA,
 };
 
+use crate::eviction::AccessTracker;
+use crate::rules::{CachePolicy, RuleEngine};
+use crate::tbw::TbwBudget;
+
 pub const ALIGN_SIZE: u64 = 64 * 1024; // 64 KiB HDD-friendly alignment
 pub const MAX_READAHEAD_BYTES: u64 = 1024 * 1024; // 1 MiB TBW-safe hard cap
 const TRANSFER_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per CfExecute call
@@ -75,12 +79,22 @@ pub struct FetchEngine {
     verbose: bool,
     state: Arc<(Mutex<SharedState>, Condvar)>,
     stats: Arc<FetchStats>,
+    access_tracker: Arc<AccessTracker>,
+    rules: Arc<RuleEngine>,
+    tbw: Arc<TbwBudget>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stopped: AtomicBool,
 }
 
 impl FetchEngine {
-    pub fn new(cold_store: PathBuf, num_workers: usize, verbose: bool) -> Arc<Self> {
+    pub fn new(
+        cold_store: PathBuf,
+        num_workers: usize,
+        access_tracker: Arc<AccessTracker>,
+        rules: Arc<RuleEngine>,
+        tbw: Arc<TbwBudget>,
+        verbose: bool,
+    ) -> Arc<Self> {
         let num_workers = num_workers.clamp(1, 8);
         let state = Arc::new((
             Mutex::new(SharedState {
@@ -98,6 +112,9 @@ impl FetchEngine {
             verbose,
             state,
             stats,
+            access_tracker,
+            rules,
+            tbw,
             workers: Mutex::new(Vec::with_capacity(num_workers)),
             stopped: AtomicBool::new(false),
         });
@@ -205,14 +222,18 @@ impl FetchEngine {
         let req_end = req_offset.saturating_add(req_len).min(file_size);
         let mut aligned_end = req_end.div_ceil(ALIGN_SIZE).saturating_mul(ALIGN_SIZE).min(file_size);
 
-        // Sequential stream detection with TBW-safe 1 MiB readahead cap
+        // Sequential stream detection with TBW-safe 1 MiB readahead cap.
+        // Disabled for NeverCache files or once daily TBW write budget is exceeded.
+        let suppress_readahead =
+            self.rules.evaluate(rel_path) == CachePolicy::NeverCache || self.tbw.is_budget_exceeded();
+
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap();
         let entry = guard.seq_map.entry(rel_path.to_string()).or_default();
         let is_seq = req_offset >= entry.last_end.saturating_sub(ALIGN_SIZE)
             && req_offset <= entry.last_end.saturating_add(ALIGN_SIZE);
 
-        if is_seq {
+        if is_seq && !suppress_readahead {
             entry.streak = entry.streak.saturating_add(1);
             if entry.streak >= 2 {
                 let extra = match entry.streak {
@@ -248,6 +269,7 @@ impl FetchEngine {
     }
 
     fn execute_fetch(&self, job: &FetchJob) -> Result<()> {
+        self.access_tracker.record_fetch(&job.rel_path);
         let source_path = self.cold_store.join(&job.rel_path);
         let mut file = File::open(&source_path)
             .with_context(|| format!("failed to open cold source {}", source_path.display()))?;
@@ -328,6 +350,7 @@ impl FetchEngine {
                 self.stats
                     .bytes_transferred
                     .fetch_add(filled as u64, Ordering::Relaxed);
+                self.tbw.record_ssd_write(filled as u64);
                 current_offset += filled as u64;
                 remaining -= filled as u64;
             }

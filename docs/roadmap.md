@@ -21,11 +21,14 @@ Verified all 4 integration gates on the reused 1 GiB `world_1024mb.pak` fixture 
 3. **Incremental sync & conflict protection (`reconcile.rs`)**: In-process HDD → SSD incremental add/update/delete (`dirs=0, added=1, updated=3, deleted=1, conflicts=1`) with two-sided conflict preservation (never overwrites dirty SSD edits).
 4. **Graceful drain & shutdown**: `FetchEngine::shutdown()` drains in-flight I/O before `WritebackService::stop()` and `CfDisconnectSyncRoot` / `CfUnregisterSyncRoot` under concurrent read load.
 
-## Phase 2: Automatic Cold/Hot Watermark Management (TBW-Aware)
+## Phase 2: Automatic Cold/Hot Watermark Management (TBW-Aware) (Completed)
 
-1. **SSD quota tracking**: Enforce configurable SSD cap (e.g., 50 / 100 GiB) using real `GetCompressedFileSizeW` accounting.
-2. **Eviction & TBW protection**: Track access recency/frequency (LRU / S3-FIFO) with scan-pollution resistance and minimum residency to avoid write amplification; dehydrate coldest `InSync` ranges from high watermark down to low watermark.
-3. **Pin & exclude rules**: Support per-extension and per-directory Pin (keep on SSD) and Never-Cache rules.
+Verified all 4 integration gates in interactive Session 1 (`9.73s`, `0` errors, `0` leftover processes):
+
+1. **Real-quota watermark hysteresis (`eviction.rs`)**: Tracks real SSD footprint via `GetCompressedFileSizeW` with configurable `max_cache_mb`, `high_watermark`, and `low_watermark`. Gate 1 (`max=12 MiB, high=80%, low=50%`) reclaimed `12.00 MiB → 4.00 MiB` (`evicted=2`) and re-hydrated evicted files with 100% SHA-256 match.
+2. **S3-FIFO scan resistance & minimum residency (`eviction.rs`)**: Burst-coalesced frequency cooldown (`--freq-cooldown-ms`) keeps one-hit sequential scans in `Small` while multi-access hot files promote to `Main`; `--min-residency-secs` blocks premature churn. Gate 2 (`max=14 MiB, high=80%, low=60%, min_res=3s`) evicted the one-hit scan file first while preserving both `Main` hot and fresh (`residency=1`) files.
+3. **Pin / Never-Cache rules & dirty immunity (`rules.rs`, `callback.rs`)**: Zero-dependency TOML rule engine (`[pin]` and `[never_cache]` by extensions and path prefixes) plus kernel-callback Pin/dirty defense-in-depth. Gate 3 evicted `.nocache` to `0 B` while preserving `pinned=1` and `dirty=1`.
+4. **Daily SSD TBW write budget (`tbw.rs`, `fetch_engine.rs`)**: Persisted daily SSD hydration counter (`--daily-tbw-budget-mb`, `--tbw-state-file`). Gate 4 (`budget=2 MiB` on reused 1 GiB `world_1024mb.pak`) triggered automatic read-ahead shutdown at `2.06 MiB / 2.00 MiB`, freezing `seq_coalesced` (`8 → 8`, `delta=0`) during the second 2 MiB sequential stream while keeping all reads 100% intact.
 
 ## Phase 3: Benchmarks & Real-World Validation
 
