@@ -49,6 +49,7 @@ Verified all 6 Phase 4 gates plus Phase 1 & Phase 2 regression in interactive Se
 3. **Proactive `NeverCache` idle reclamation & 16 MiB partial region dehydration (`eviction.rs`)**: `NeverCache` files reclaim automatically after `--never-cache-idle-secs` (`4 MiB → 0 B` even with `max_cache_mb=0`); 1 GiB `.pak` dehydrated only its cold 16 MiB region (`8.25 MiB → 4.12 MiB`, `region_evicted=1`) while keeping the hot region offline-readable with 100% SHA-256 match.
 4. **S3-FIFO Ghost queue, HDD-side heat persistence & delta-gated scans (`eviction.rs`, `main.rs`)**: Bounded Ghost queue promoted re-accessed evicted files straight to `Main` (`ghost_hits=1`), persisted cleanly to `--heat-state-file` on HDD across restarts, and skipped periodic full-tree scans when zero bytes hydrated.
 5. **Tiered TBW protection & anti-indexer guard (`tbw.rs`, `placeholder.rs`)**: Gate 5 verified `70%` Soft → `100%` Hard freeze (`evicted=0, tbw_frozen=3`), Hard-mode `4 KiB` align downgrade on Normal files (`4×4K` random read delta `= 16 KiB`), and emergency watermark (`>= 95%`) unfreeze (`16 MiB → 8 MiB, evicted=2`). Gate 6 verified Soft-mode `min_residency_secs` doubling (`2s → 4s`: blocked at `2.4s` with `residency=2`, evicted at `4.4s`). `SetFileAttributesW` applies `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` to Sync Root and placeholders.
+- **Known test timing caveats (`phase4_test.rs`)**: Gate 4 sleeps `60ms` between `file_a`/`file_b`/`file_c` hydrations while S3-FIFO orders same-tier ties by `Instant::cmp`, and Gate 5 bounds global `tbw_written` delta (`<= 32 KiB`) which can pick up residual read-ahead/cancel traffic (`cancels > 0`) under load.
 
 ## Phase 5: Field-Readiness Hardening, Dual-Disk Lifespan & Deep Verification (Completed)
 
@@ -79,10 +80,17 @@ Verified all 4 stress gates in interactive Session 1 (`0` warnings, `0` errors, 
 3. **Real OS `CTRL_BREAK_EVENT` drain (`phase7_test.rs` Gate 3)**: Sent Win32 `GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT)` 250ms after writing 3 dirty files (with 5s debounce); all 3 drained, flushed to HDD (`wb=3`), restored `InSync`, and exited with code `0`.
 4. **Live reconcile under active caching (`phase7_test.rs` Gate 4)**: Verified external HDD updates serve fresh bytes immediately (zero stale cached handles), new files hydrate cleanly, and dirty SSD conflicts are never overwritten.
 
-## Phase 8: Logging, Config, Tray Daemon, IPC & Iced UI (8A–8D Implemented, Pending Interactive E2E)
+## Phase 8: Logging, Config, Tray Daemon, IPC & Iced UI (8A–8D Implemented, IPC E2E Verified)
 
-Design & handoff spec: [`docs/phase8-logging-ui-plan.md`](phase8-logging-ui-plan.md). All three release binaries build cleanly with **0 warnings** on `stable-x86_64-pc-windows-gnu` (`cargo test`: **20/20 PASS**):
+Design & handoff spec: [`docs/phase8-logging-ui-plan.md`](phase8-logging-ui-plan.md). Builds cleanly with **0 warnings** on `stable-x86_64-pc-windows-gnu`:
 
-- `target\release\tidecache.exe` (`4.56 MB`): CLI + `init-config` / `status` / `stop` / `trigger` / `autostart`.
-- `target\release\tidecache-tray.exe` (`3.58 MB`): in-process mount engine + `127.0.0.1` HTTP/JSON IPC + Win32 `Shell_NotifyIconW` tray (`WM_QUERYENDSESSION`/`WM_ENDSESSION` + `ShutdownBlockReasonCreate` + `TaskbarCreated`).
-- `target\release\tidecache-ui.exe` (`11.41 MB`): isolated `ui/` crate (`iced 0.13.1` + `tiny-skia` + `canvas` + `tokio`, `softbuffer` pinned to `0.4.6` to avoid `windows-sys 0.61.2` / `dlltool.exe`). Launches on demand from tray (~`16.5 MB` working set on startup).
+- **Unit tests**: `cargo test` **23/23 PASS**; `cargo test --manifest-path ui/Cargo.toml` **4/4 PASS**.
+- **End-to-end IPC regression (`phase8-test`, ALL 4 GATES PASS)**: drives a live `run_mount_engine` (no `DummyProvider`) covering:
+  1. `POST /api/actions/reload-rules` returns `409 Conflict` when `rules_file` is unset; IPC `shutdown` removes discovery JSON.
+  2. Live `reload-rules` updates `rules` and increments `rules_reload_seq`; missing `rules.toml` records `last_rules_reload_error` while preserving previous rules.
+  3. HTTP IPC `reconcile`, `evict`, and `GET /api/timeseries?window=10m` execute end-to-end against real `sync_root`/`cold_store` state.
+  4. Graceful IPC `shutdown` and automatic stale-PID discovery file cleanup.
+- **Binaries**:
+  - `tidecache.exe`: CLI + `init-config` / `status` / `stop` / `trigger` / `autostart` / `phase8-test`.
+  - `tidecache-tray.exe`: in-process mount engine + `127.0.0.1` HTTP/JSON IPC + Win32 `Shell_NotifyIconW` tray (`WM_QUERYENDSESSION`/`WM_ENDSESSION` + `ShutdownBlockReasonCreate` + `TaskbarCreated`).
+  - `tidecache-ui.exe`: isolated `ui/` crate (`iced 0.13.1` + `tiny-skia` + `canvas` + `tokio`, `softbuffer 0.4.6`). Note: interactive UI/tray checks remain pending after rebuilding `release` binaries.

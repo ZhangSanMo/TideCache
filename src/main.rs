@@ -14,6 +14,7 @@ use tidecache::phase4_test::run_phase4_test;
 use tidecache::phase5_test::run_phase5_test;
 use tidecache::phase6_test::run_phase6_test;
 use tidecache::phase7_test::run_phase7_test;
+use tidecache::phase8_test::run_phase8_test;
 use tidecache::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder, sync_placeholders,
 };
@@ -189,6 +190,10 @@ enum Commands {
         #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
         sandbox_dir: PathBuf,
     },
+    Phase8Test {
+        #[arg(long, default_value = r"E:\TideCache\.sandbox_p8")]
+        sandbox_dir: PathBuf,
+    },
     Bench {
         #[arg(long, default_value = r"F:\.tidecache_bench_sandbox")]
         cold_sandbox: PathBuf,
@@ -316,6 +321,7 @@ fn main() -> Result<()> {
                 reconcile_trigger,
                 evict_trigger,
                 external_shutdown: Arc::clone(&ext_shutdown),
+                can_restart: false,
                 on_ready: Some(Box::new(|ready| {
                     println!("Mounted Sync Root: {}", ready.sync_root.display());
                 })),
@@ -394,8 +400,9 @@ fn main() -> Result<()> {
                 "reconcile" => "/api/actions/reconcile",
                 "evict" => "/api/actions/evict",
                 "reload-rules" | "reload_rules" => "/api/actions/reload-rules",
+                "restart" => "/api/actions/restart",
                 other => bail!(
-                    "Unknown trigger action '{}' (expected: reconcile | evict | reload-rules)",
+                    "Unknown trigger action '{}' (expected: reconcile | evict | reload-rules | restart)",
                     other
                 ),
             };
@@ -483,6 +490,9 @@ fn main() -> Result<()> {
         }
         Commands::Phase7Test { sandbox_dir } => {
             run_phase7_test(&sandbox_dir)?;
+        }
+        Commands::Phase8Test { sandbox_dir } => {
+            run_phase8_test(&sandbox_dir)?;
         }
         Commands::Bench {
             cold_sandbox,

@@ -14,6 +14,7 @@ pub mod phase4_test;
 pub mod phase5_test;
 pub mod phase6_test;
 pub mod phase7_test;
+pub mod phase8_test;
 pub mod placeholder;
 pub mod poc;
 pub mod reconcile;
