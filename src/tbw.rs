@@ -65,6 +65,8 @@ impl TbwBudget {
         }
 
         let soft_limit_bytes = daily_limit_bytes.saturating_mul(70) / 100;
+        let already_hard = daily_limit_bytes > 0 && initial_bytes >= daily_limit_bytes;
+        let already_soft = !already_hard && soft_limit_bytes > 0 && initial_bytes >= soft_limit_bytes;
 
         Self {
             daily_limit_bytes,
@@ -72,8 +74,8 @@ impl TbwBudget {
             day_key: AtomicU64::new(today),
             today_bytes: AtomicU64::new(initial_bytes),
             session_bytes: AtomicU64::new(0),
-            soft_logged: AtomicBool::new(false),
-            exceeded_logged: AtomicBool::new(false),
+            soft_logged: AtomicBool::new(already_soft || already_hard),
+            exceeded_logged: AtomicBool::new(already_hard),
             state_file,
             persist_lock: Mutex::new(()),
             day_provider,
@@ -237,5 +239,56 @@ mod tests {
             assert_eq!(budget.level(), TbwLevel::Hard);
         }
         assert_eq!(budget.session_written(), 31_000);
+    }
+
+    #[test]
+    fn test_tbw_persists_and_restores_same_day_across_restart() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_tbw_persist_test_{}.state",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+
+        let fake_day = Arc::new(AtomicU64::new(20_500));
+        {
+            let d = Arc::clone(&fake_day);
+            let b1 = TbwBudget::with_day_provider(
+                1000,
+                Some(tmp.clone()),
+                Arc::new(move || d.load(Ordering::SeqCst)),
+            );
+            b1.record_ssd_write(750);
+            assert_eq!(b1.level(), TbwLevel::Soft);
+            b1.persist();
+        }
+
+        // Same day restart restores today_bytes and soft level immediately
+        {
+            let d = Arc::clone(&fake_day);
+            let b2 = TbwBudget::with_day_provider(
+                1000,
+                Some(tmp.clone()),
+                Arc::new(move || d.load(Ordering::SeqCst)),
+            );
+            assert_eq!(b2.today_written(), 750);
+            assert_eq!(b2.session_written(), 0);
+            assert_eq!(b2.level(), TbwLevel::Soft);
+            assert!(b2.soft_logged.load(Ordering::Relaxed));
+        }
+
+        // Next day restart resets cleanly to 0
+        fake_day.store(20_501, Ordering::SeqCst);
+        {
+            let d = Arc::clone(&fake_day);
+            let b3 = TbwBudget::with_day_provider(
+                1000,
+                Some(tmp.clone()),
+                Arc::new(move || d.load(Ordering::SeqCst)),
+            );
+            assert_eq!(b3.today_written(), 0);
+            assert_eq!(b3.level(), TbwLevel::Normal);
+        }
+
+        let _ = fs::remove_file(&tmp);
     }
 }
