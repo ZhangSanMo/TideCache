@@ -878,6 +878,35 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
     ed
 }
 
+fn ensure_rules_file_in_config(cfg_path: &Path, rules_path: &Path) -> Result<(), String> {
+    let mut root: toml::Value = if cfg_path.exists() {
+        let raw = std::fs::read_to_string(cfg_path)
+            .map_err(|e| format!("read config.toml failed: {}", e))?;
+        raw.parse::<toml::Value>()
+            .map_err(|e| format!("parse config.toml failed: {}", e))?
+    } else {
+        toml::Value::Table(toml::map::Map::new())
+    };
+    let tbl = root
+        .as_table_mut()
+        .ok_or_else(|| "config.toml root is not a TOML table".to_string())?;
+    let mount = tbl
+        .entry("mount".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+        .as_table_mut()
+        .ok_or_else(|| "[mount] is not a TOML table".to_string())?;
+    mount.insert(
+        "rules_file".into(),
+        toml::Value::String(rules_path.display().to_string()),
+    );
+    if let Some(parent) = cfg_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {}", e))?;
+    }
+    let out = toml::to_string_pretty(&root).map_err(|e| format!("serialize TOML failed: {}", e))?;
+    std::fs::write(cfg_path, out).map_err(|e| format!("write config.toml failed: {}", e))?;
+    Ok(())
+}
+
 fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
     let parse_u64 = |label: &str, s: &str| -> Result<u64, String> {
         s.trim()
@@ -938,6 +967,17 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
         if !sr.is_empty() {
             mount.insert("sync_root".into(), toml::Value::String(sr.to_string()));
         }
+        let rf_missing = mount
+            .get("rules_file")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
+        if rf_missing {
+            mount.insert(
+                "rules_file".into(),
+                toml::Value::String(default_rules_path().display().to_string()),
+            );
+        }
     }
     {
         let cache = ensure_table(tbl, "cache");
@@ -954,6 +994,72 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
             "daily_budget_mb".into(),
             toml::Value::Integer((daily_budget_gb * 1024) as i64),
         );
+    }
+
+    // Materialize built-in presets into config.toml if missing or empty so users
+    // can discover and customize them directly without reading docs.
+    let profiles_missing = tbl
+        .get("profiles")
+        .and_then(|v| v.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    if profiles_missing {
+        let src = if ed.profiles.is_empty() {
+            default_profiles()
+        } else {
+            ed.profiles.clone()
+        };
+        let arr: Vec<toml::Value> = src
+            .into_iter()
+            .map(|p| {
+                let mut m = toml::map::Map::new();
+                m.insert("id".into(), toml::Value::String(p.id));
+                m.insert("label".into(), toml::Value::String(p.label));
+                m.insert("label_en".into(), toml::Value::String(p.label_en));
+                m.insert(
+                    "daily_budget_mb".into(),
+                    toml::Value::Integer((p.daily_budget_gb * 1024) as i64),
+                );
+                m.insert(
+                    "min_residency_secs".into(),
+                    toml::Value::Integer(p.min_residency_secs as i64),
+                );
+                toml::Value::Table(m)
+            })
+            .collect();
+        tbl.insert("profiles".into(), toml::Value::Array(arr));
+    }
+
+    let pin_presets_missing = tbl
+        .get("pin_presets")
+        .and_then(|v| v.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    if pin_presets_missing {
+        let src = if ed.pin_presets.is_empty() {
+            default_pin_presets()
+        } else {
+            ed.pin_presets.clone()
+        };
+        let arr: Vec<toml::Value> = src
+            .into_iter()
+            .map(|p| {
+                let mut m = toml::map::Map::new();
+                m.insert("id".into(), toml::Value::String(p.id));
+                m.insert("label".into(), toml::Value::String(p.label));
+                m.insert("label_en".into(), toml::Value::String(p.label_en));
+                m.insert(
+                    "extensions".into(),
+                    toml::Value::Array(p.extensions.into_iter().map(toml::Value::String).collect()),
+                );
+                m.insert(
+                    "paths".into(),
+                    toml::Value::Array(p.paths.into_iter().map(toml::Value::String).collect()),
+                );
+                toml::Value::Table(m)
+            })
+            .collect();
+        tbl.insert("pin_presets".into(), toml::Value::Array(arr));
     }
 
     if let Some(parent) = path.parent() {
@@ -1745,6 +1851,32 @@ impl TideUi {
                 self.rules_ed.error = None;
                 self.rules_ed.loaded_from = path.display().to_string();
                 let disc_opt = self.discovery.clone();
+                let daemon_has_rules_file = self
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.rules_file.as_ref())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if disc_opt.is_some() && !daemon_has_rules_file {
+                    // Auto-wire [mount].rules_file into config.toml so the user never hits
+                    // a raw 409 {"error":"no rules_file configured"} error.
+                    let cfg_path = self.active_config_path();
+                    let _ = ensure_rules_file_in_config(&cfg_path, &path);
+                    self.toast = Some((
+                        match self.lang {
+                            Lang::En => format!(
+                                "Saved {} and enabled mount.rules_file in config.toml — restart service once to activate hot-reload",
+                                path.display()
+                            ),
+                            Lang::Zh => format!(
+                                "已保存 {} 并自动写入 config.toml — 点击「重启服务」一次即可启用热重载",
+                                path.display()
+                            ),
+                        },
+                        false,
+                    ));
+                    return Task::none();
+                }
                 let current_seq = self
                     .status
                     .as_ref()
@@ -2083,39 +2215,167 @@ impl TideUi {
             .style(card_style);
 
         let body: Element<'_, Message> = if self.transition != ServiceTransition::None {
-            let (headline, detail, accent) = match self.transition {
-                ServiceTransition::Restarting { .. } => (
-                    lang.tr("Restarting TideCache service...", "正在重启 TideCache 服务..."),
-                    lang.tr(
-                        "Flushing cached writes safely to HDD and reloading configuration. Reconnecting automatically...",
-                        "正在将缓存修改安全刷新到冷盘并重新加载配置，完成后将自动重新连接...",
-                    ),
-                    ACCENT_BLUE,
-                ),
-                ServiceTransition::Starting => (
-                    lang.tr("Starting TideCache service...", "正在启动 TideCache 服务..."),
-                    lang.tr(
-                        "Launching background tray daemon and mounting Sync Root. Connecting automatically...",
-                        "正在启动后台托盘服务并挂载缓存目录，就绪后将自动连接...",
-                    ),
-                    ACCENT_BLUE,
-                ),
-                ServiceTransition::Quitting => (
-                    lang.tr("Safely shutting down TideCache...", "正在安全退出 TideCache..."),
-                    lang.tr(
-                        "Flushing dirty writes to HDD before stopping service, tray, and dashboard...",
-                        "正在将未落盘修改安全刷新到冷盘，完成后将自动关闭后台服务、托盘与控制台...",
-                    ),
-                    ACCENT_AMBER,
-                ),
-                ServiceTransition::None => ("", "", TEXT_PRIMARY),
+            let elapsed_secs = self.transition_ticks as f32 * 0.6;
+            let (headline, detail, accent, steps, active_idx, progress, tip): (
+                &str,
+                &str,
+                Color,
+                [&str; 3],
+                usize,
+                f32,
+                &str,
+            ) = match self.transition {
+                ServiceTransition::Starting => {
+                    let step = if self.transition_ticks < 2 {
+                        0
+                    } else if self.transition_ticks < 5 {
+                        1
+                    } else {
+                        2
+                    };
+                    let pct = (0.15 + (self.transition_ticks as f32 * 0.14)).min(0.92);
+                    let tip_msg = if self.transition_ticks >= 8 {
+                        lang.tr(
+                            "Still waiting for IPC — if this is the first launch after reboot, Windows Cloud Filter may take a moment to mount.",
+                            "仍在等待 IPC 就绪 — 若为重启后首次挂载或冷盘休眠唤醒，系统可能需要多几秒。",
+                        )
+                    } else {
+                        lang.tr(
+                            "Crash-recovery scan runs silently in the background once connected.",
+                            "连接成功后，异常恢复扫描将在后台静默执行，不再阻塞进入控制台。",
+                        )
+                    };
+                    (
+                        lang.tr("Starting TideCache service...", "正在启动 TideCache 服务..."),
+                        lang.tr(
+                            "Launching background tray daemon and mounting Sync Root.",
+                            "正在拉起后台托盘服务并挂载缓存目录，完成后自动进入控制台。",
+                        ),
+                        ACCENT_BLUE,
+                        [
+                            lang.tr("Launch background tray process", "启动后台托盘进程"),
+                            lang.tr("Connect Cloud Filter Sync Root", "挂载 Cloud Filter 缓存目录"),
+                            lang.tr("Establish local IPC connection", "建立本地 IPC 监控连接"),
+                        ],
+                        step,
+                        pct,
+                        tip_msg,
+                    )
+                }
+                ServiceTransition::Restarting { .. } => {
+                    let step = if self.transition_ticks < 3 {
+                        0
+                    } else if self.transition_ticks < 6 {
+                        1
+                    } else {
+                        2
+                    };
+                    let pct = (0.12 + (self.transition_ticks as f32 * 0.12)).min(0.92);
+                    let tip_msg = if self.transition_ticks >= 8 {
+                        lang.tr(
+                            "Flushing dirty writes to HDD can take longer if files were recently modified.",
+                            "若近期有修改文件，将脏数据安全刷回冷盘可能会多花几秒。",
+                        )
+                    } else {
+                        lang.tr(
+                            "New configuration values will take effect automatically once reconnected.",
+                            "新配置将在重新连接后自动生效。",
+                        )
+                    };
+                    (
+                        lang.tr("Restarting TideCache service...", "正在重启 TideCache 服务..."),
+                        lang.tr(
+                            "Flushing cached writes safely to HDD and reloading configuration.",
+                            "正在将缓存修改安全刷新到冷盘并重新加载配置。",
+                        ),
+                        ACCENT_BLUE,
+                        [
+                            lang.tr("Flush pending writes to HDD", "刷新待回写脏数据到冷盘"),
+                            lang.tr("Restart daemon with new config", "按新配置重启后台服务"),
+                            lang.tr("Reconnect dashboard IPC", "重新连接控制台 IPC"),
+                        ],
+                        step,
+                        pct,
+                        tip_msg,
+                    )
+                }
+                ServiceTransition::Quitting => {
+                    let step = if self.transition_ticks < 2 {
+                        0
+                    } else if self.transition_ticks < 5 {
+                        1
+                    } else {
+                        2
+                    };
+                    let pct = (0.20 + (self.transition_ticks as f32 * 0.18)).min(0.95);
+                    (
+                        lang.tr("Safely shutting down TideCache...", "正在安全退出 TideCache..."),
+                        lang.tr(
+                            "Flushing dirty writes to HDD before stopping service, tray, and dashboard.",
+                            "正在将未落盘修改安全刷新到冷盘，完成后将自动关闭后台服务、托盘与控制台。",
+                        ),
+                        ACCENT_AMBER,
+                        [
+                            lang.tr("Stop accepting new sync work", "停止接收新同步任务"),
+                            lang.tr("Flush dirty writes to HDD", "将脏数据安全写回冷盘"),
+                            lang.tr("Disconnect mount & exit cleanly", "断开挂载并安全退出"),
+                        ],
+                        step,
+                        pct,
+                        lang.tr(
+                            "Closing safely prevents data loss or out-of-sync placeholders.",
+                            "安全退出可避免数据丢失或占位符状态不同步。",
+                        ),
+                    )
+                }
+                ServiceTransition::None => ("", "", TEXT_PRIMARY, ["", "", ""], 0, 0.0, ""),
             };
+
+            let elapsed_text = match lang {
+                Lang::En => format!("Elapsed: {:.1}s", elapsed_secs),
+                Lang::Zh => format!("已耗时 {:.1} 秒", elapsed_secs),
+            };
+            let mut steps_col = column![].spacing(6);
+            for (i, label) in steps.iter().enumerate() {
+                let (marker, color) = if i < active_idx {
+                    ("✓", ACCENT_GREEN)
+                } else if i == active_idx {
+                    ("●", accent)
+                } else {
+                    ("○", TEXT_MUTED)
+                };
+                steps_col = steps_col.push(
+                    row![
+                        text(marker).size(12).color(color),
+                        text(*label).size(12).color(if i == active_idx {
+                            TEXT_PRIMARY
+                        } else if i < active_idx {
+                            TEXT_SECONDARY
+                        } else {
+                            TEXT_MUTED
+                        }),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                );
+            }
+
             container(
                 column![
-                    text(headline).size(19).color(accent),
+                    row![
+                        text(headline).size(19).color(accent),
+                        Space::with_width(Length::Fill),
+                        text(elapsed_text).size(12).color(TEXT_SECONDARY),
+                    ]
+                    .align_y(iced::Alignment::Center),
                     text(detail).size(13).color(TEXT_SECONDARY),
+                    progress_bar(0.0..=1.0, progress).height(8),
+                    Space::with_height(2),
+                    steps_col,
+                    Space::with_height(2),
+                    text(tip).size(11).color(TEXT_MUTED),
                 ]
-                .spacing(8),
+                .spacing(10),
             )
             .padding(24)
             .width(Length::Fill)
@@ -2241,6 +2501,34 @@ fn card<'a>(title: &'a str, value: String, sub: String) -> Element<'a, Message> 
     .into()
 }
 
+fn fmt_baseline_age(last_scan_ts_ms: u64, lang: Lang) -> String {
+    if last_scan_ts_ms == 0 {
+        return lang
+            .tr("Awaiting first scan", "待首次扫描校准")
+            .to_string();
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(last_scan_ts_ms);
+    let age_secs = now_ms.saturating_sub(last_scan_ts_ms) / 1000;
+    if age_secs < 60 {
+        lang.tr("Synced just now", "刚刚校准").to_string()
+    } else if age_secs < 3600 {
+        let mins = age_secs / 60;
+        match lang {
+            Lang::En => format!("Baseline {}m ago", mins),
+            Lang::Zh => format!("基线 {} 分钟前", mins),
+        }
+    } else {
+        let hrs = age_secs / 3600;
+        match lang {
+            Lang::En => format!("Baseline {}h ago", hrs),
+            Lang::Zh => format!("基线 {} 小时前", hrs),
+        }
+    }
+}
+
 fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
     let cache_ratio = if s.max_cache_bytes > 0 {
         (s.estimated_cache_bytes as f32 / s.max_cache_bytes as f32).clamp(0.0, 1.0)
@@ -2259,22 +2547,28 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
         _ => (ACCENT_RED, Color::from_rgb(0.99, 0.92, 0.92)),
     };
 
+    let cache_value = if s.last_scan_ts_ms == 0 && s.estimated_cache_bytes == 0 {
+        lang.tr("Pending", "待扫描").to_string()
+    } else {
+        fmt_mib_or_gib(s.estimated_cache_bytes)
+    };
+    let age_label = fmt_baseline_age(s.last_scan_ts_ms, lang);
+    let cache_sub = if s.max_cache_bytes > 0 {
+        format!(
+            "{} · {} {}",
+            age_label,
+            lang.tr("Quota", "配额"),
+            fmt_mib_or_gib(s.max_cache_bytes),
+        )
+    } else {
+        format!("{} · {}", age_label, lang.tr("No quota limit", "无配额上限"))
+    };
+
     let top_cards = row![
         card(
             lang.tr("CACHE USED (EST)", "SSD 缓存占用（估算）"),
-            fmt_mib_or_gib(s.estimated_cache_bytes),
-            if s.max_cache_bytes > 0 {
-                format!(
-                    "{} {} ({}/{}/{}%)",
-                    lang.tr("Quota", "配额"),
-                    fmt_mib_or_gib(s.max_cache_bytes),
-                    s.low_watermark_pct,
-                    s.high_watermark_pct,
-                    s.emergency_watermark_pct
-                )
-            } else {
-                lang.tr("No quota limit", "无配额上限").into()
-            },
+            cache_value,
+            cache_sub,
         ),
         card(
             lang.tr("TODAY TBW", "今日 TBW 写入"),
@@ -3431,5 +3725,131 @@ never_cache_idle_secs = 30
         assert_eq!(saved["tbw"]["daily_budget_mb"].as_integer(), Some(10 * 1024));
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn save_config_materializes_builtin_presets_and_rules_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_ui_materialize_test_{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let ed = ConfigEditor {
+            cold_store: r"F:\Games".into(),
+            sync_root: r"E:\TideCacheRoot".into(),
+            profile: "balanced".into(),
+            max_cache_gb: "50".into(),
+            daily_budget_gb: "20".into(),
+            ..Default::default()
+        };
+        save_config_toml(&tmp, &ed).unwrap();
+
+        let saved: toml::Value = std::fs::read_to_string(&tmp).unwrap().parse().unwrap();
+        let profs = saved["profiles"].as_array().unwrap();
+        assert_eq!(profs.len(), 3);
+        assert_eq!(profs[0]["id"].as_str(), Some("performance"));
+        assert_eq!(profs[1]["id"].as_str(), Some("balanced"));
+        assert_eq!(profs[2]["id"].as_str(), Some("eco"));
+
+        let pins = saved["pin_presets"].as_array().unwrap();
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0]["id"].as_str(), Some("saves"));
+        assert_eq!(pins[1]["id"].as_str(), Some("shaders"));
+
+        let rf = saved["mount"]["rules_file"].as_str().unwrap_or("");
+        assert!(!rf.is_empty(), "mount.rules_file should be auto-populated");
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn save_config_preserves_custom_presets_and_rules_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_ui_custom_presets_test_{}.toml",
+            std::process::id()
+        ));
+        let initial = r#"
+profile = "ultra_eco"
+
+[mount]
+cold_store = "F:\\Games"
+sync_root = "E:\\TideCacheRoot"
+rules_file = "D:\\Custom\\my_rules.toml"
+
+[[profiles]]
+id = "ultra_eco"
+label = "超级无敌保守"
+label_en = "Ultra Eco"
+daily_budget_mb = 4096
+min_residency_secs = 600
+
+[[pin_presets]]
+id = "images"
+label = "图片相关"
+label_en = "Images"
+extensions = [".png", ".jpg"]
+paths = ["images/"]
+"#;
+        std::fs::write(&tmp, initial).unwrap();
+
+        let ed = ConfigEditor {
+            cold_store: r"F:\Games".into(),
+            sync_root: r"E:\TideCacheRoot".into(),
+            profile: "ultra_eco".into(),
+            max_cache_gb: "50".into(),
+            daily_budget_gb: "4".into(),
+            ..Default::default()
+        };
+        save_config_toml(&tmp, &ed).unwrap();
+
+        let saved: toml::Value = std::fs::read_to_string(&tmp).unwrap().parse().unwrap();
+        assert_eq!(
+            saved["mount"]["rules_file"].as_str(),
+            Some(r"D:\Custom\my_rules.toml")
+        );
+        let profs = saved["profiles"].as_array().unwrap();
+        assert_eq!(profs.len(), 1);
+        assert_eq!(profs[0]["id"].as_str(), Some("ultra_eco"));
+        let pins = saved["pin_presets"].as_array().unwrap();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0]["id"].as_str(), Some("images"));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn ensure_rules_file_in_config_sets_mount_rules_file() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_ui_ensure_rf_test_{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, "profile = \"eco\"\n").unwrap();
+
+        let rules_path = Path::new(r"C:\Users\Test\AppData\Roaming\TideCache\rules.toml");
+        ensure_rules_file_in_config(&tmp, rules_path).unwrap();
+
+        let saved: toml::Value = std::fs::read_to_string(&tmp).unwrap().parse().unwrap();
+        assert_eq!(saved["profile"].as_str(), Some("eco"));
+        assert_eq!(
+            saved["mount"]["rules_file"].as_str(),
+            Some(r"C:\Users\Test\AppData\Roaming\TideCache\rules.toml")
+        );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn fmt_baseline_age_distinguishes_unscanned_and_aged() {
+        assert_eq!(fmt_baseline_age(0, Lang::Zh), "待首次扫描校准");
+        assert_eq!(fmt_baseline_age(0, Lang::En), "Awaiting first scan");
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert_eq!(fmt_baseline_age(now_ms.saturating_sub(15_000), Lang::Zh), "刚刚校准");
+        assert!(fmt_baseline_age(now_ms.saturating_sub(180_000), Lang::Zh).contains("分钟前"));
+        assert!(fmt_baseline_age(now_ms.saturating_sub(7_200_000), Lang::En).contains("2h ago"));
     }
 }
