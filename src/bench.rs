@@ -401,6 +401,11 @@ pub fn run_bench(
         .map(|i| (128 * MIB + i * MIB, MIB as usize))
         .collect();
 
+    // W4: 4 KiB sequential stream (8 MiB = 2,048 ops at offset 120..128 MiB, mirroring game .wad 4K scans)
+    let seq4k_ranges: Vec<(u64, usize)> = (0..2048u64)
+        .map(|i| (120 * MIB + i * 4 * KIB, 4 * KIB as usize))
+        .collect();
+
     // W3: 4-thread concurrent 64 KiB reads (4 x 32 ops = 8 MiB across 192..256 MiB)
     let mut conc_ranges: Vec<Vec<(u64, usize)>> = Vec::with_capacity(4);
     for t in 0..4u64 {
@@ -417,6 +422,7 @@ pub fn run_bench(
     // ---------------------------------------------------------
     println!("\n[1/3] Running Direct Cold Store baseline (FILE_FLAG_NO_BUFFERING)...");
     let d_4k = run_single_thread_workload(&cold_file, &rand4k_ranges, true)?;
+    let d_s4k = run_single_thread_workload(&cold_file, &seq4k_ranges, true)?;
     let d_1m = run_single_thread_workload(&cold_file, &seq1m_ranges, true)?;
     let d_cc = run_concurrent_workload(&cold_file, &conc_ranges, true)?;
 
@@ -440,6 +446,8 @@ pub fn run_bench(
         println!("\n[2/3] Running TideCache Cold Read (first-touch hydration from Cold Store)...");
         let c_4k = run_single_thread_workload(&sync_file, &rand4k_ranges, false)?;
         let phys_after_4k = get_compressed_file_size(&sync_file)?;
+        let c_s4k = run_single_thread_workload(&sync_file, &seq4k_ranges, false)?;
+        let phys_after_s4k = get_compressed_file_size(&sync_file)?;
         let c_1m = run_single_thread_workload(&sync_file, &seq1m_ranges, false)?;
         let phys_after_1m = get_compressed_file_size(&sync_file)?;
         let c_cc = run_concurrent_workload(&sync_file, &conc_ranges, false)?;
@@ -463,6 +471,8 @@ pub fn run_bench(
         println!("\n[3/3] Running TideCache Hot Read (hydrated NVMe, FILE_FLAG_NO_BUFFERING)...");
         let h_4k = run_single_thread_workload(&sync_file, &rand4k_ranges, true)?;
         let phys_h4k = get_compressed_file_size(&sync_file)?;
+        let h_s4k = run_single_thread_workload(&sync_file, &seq4k_ranges, true)?;
+        let phys_hs4k = get_compressed_file_size(&sync_file)?;
         let h_1m = run_single_thread_workload(&sync_file, &seq1m_ranges, true)?;
         let phys_h1m = get_compressed_file_size(&sync_file)?;
         let h_cc = run_concurrent_workload(&sync_file, &conc_ranges, true)?;
@@ -471,6 +481,9 @@ pub fn run_bench(
         // Verify 100% byte-exact checksums across Direct / Cold / Hot
         if d_4k.checksum != c_4k.checksum || d_4k.checksum != h_4k.checksum {
             bail!("4K Random checksum mismatch! direct={:x} cold={:x} hot={:x}", d_4k.checksum, c_4k.checksum, h_4k.checksum);
+        }
+        if d_s4k.checksum != c_s4k.checksum || d_s4k.checksum != h_s4k.checksum {
+            bail!("4K Seq checksum mismatch! direct={:x} cold={:x} hot={:x}", d_s4k.checksum, c_s4k.checksum, h_s4k.checksum);
         }
         if d_1m.checksum != c_1m.checksum || d_1m.checksum != h_1m.checksum {
             bail!("1M Seq checksum mismatch! direct={:x} cold={:x} hot={:x}", d_1m.checksum, c_1m.checksum, h_1m.checksum);
@@ -481,9 +494,10 @@ pub fn run_bench(
 
         let extra_hot_tbw = phys_after_hot.saturating_sub(phys_before_hot);
         println!(
-            "[Diag] Hot phys deltas: 4K=+{} B | 1M=+{} B | 4T=+{} B",
+            "[Diag] Hot phys deltas: 4K=+{} B | 4KSeq=+{} B | 1M=+{} B | 4T=+{} B",
             phys_h4k.saturating_sub(phys_before_hot),
-            phys_h1m.saturating_sub(phys_h4k),
+            phys_hs4k.saturating_sub(phys_h4k),
+            phys_h1m.saturating_sub(phys_hs4k),
             phys_after_hot.saturating_sub(phys_h1m),
         );
 
@@ -494,6 +508,10 @@ pub fn run_bench(
         print_row("4K Random (128)", "TideCache Cold", &c_4k);
         print_row("4K Random (128)", "TideCache Hot", &h_4k);
         println!("-------------------+-----------------+-------------+-----------+----------+---------");
+        print_row("4K Seq (8 MiB)", "Direct Cold", &d_s4k);
+        print_row("4K Seq (8 MiB)", "TideCache Cold", &c_s4k);
+        print_row("4K Seq (8 MiB)", "TideCache Hot", &h_s4k);
+        println!("-------------------+-----------------+-------------+-----------+----------+---------");
         print_row("1M Seq (64 MiB)", "Direct Cold", &d_1m);
         print_row("1M Seq (64 MiB)", "TideCache Cold", &c_1m);
         print_row("1M Seq (64 MiB)", "TideCache Hot", &h_1m);
@@ -503,15 +521,17 @@ pub fn run_bench(
         print_row("4T Mixed (8 MiB)", "TideCache Hot", &h_cc);
         println!("===================================================");
         println!(
-            "Speedup (Hot vs Direct): 4K Random={:.1}x IOPS ({:.1}x lower P50) | 1M Seq={:.1}x | 4T Mixed={:.1}x",
+            "Speedup (Hot vs Direct): 4K Random={:.1}x IOPS ({:.1}x lower P50) | 4K Seq={:.1}x | 1M Seq={:.1}x | 4T Mixed={:.1}x",
             h_4k.iops() / d_4k.iops().max(1e-6),
             d_4k.p50_ms / h_4k.p50_ms.max(1e-6),
+            h_s4k.mb_per_sec() / d_s4k.mb_per_sec().max(1e-6),
             h_1m.mb_per_sec() / d_1m.mb_per_sec().max(1e-6),
             h_cc.mb_per_sec() / d_cc.mb_per_sec().max(1e-6),
         );
         println!(
-            "SSD Footprint: after_4k={:.2} MiB | after_1m={:.2} MiB | total_cold={:.2} MiB / {} MiB | extra_hot_tbw={} B",
+            "SSD Footprint: after_4k={:.2} MiB | after_4k_seq={:.2} MiB | after_1m={:.2} MiB | total_cold={:.2} MiB / {} MiB | extra_hot_tbw={} B",
             phys_after_4k as f64 / MIB as f64,
+            phys_after_s4k as f64 / MIB as f64,
             phys_after_1m as f64 / MIB as f64,
             phys_after_cold as f64 / MIB as f64,
             size_mb,

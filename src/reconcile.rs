@@ -806,6 +806,15 @@ fn cold_sync_loop(
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
+                if dirty.is_self_cold_write_suppressed(&rel, allow_dir_walk) {
+                    crate::tc_debug!(
+                        "RECONCILE",
+                        "suppressed self-writeback cold event: {} (structural={})",
+                        rel,
+                        allow_dir_walk
+                    );
+                    continue;
+                }
                 let st = reconcile_single_path_inner(
                     &cold_store,
                     &sync_root,

@@ -34,10 +34,57 @@ struct DirtyEntry {
     next_retry_at: Instant,
 }
 
+const SELF_WRITE_SUPPRESS_TTL: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct SelfWriteSuppressor {
+    files: HashMap<String, Instant>,
+    dirs: HashMap<String, Instant>,
+}
+
+impl SelfWriteSuppressor {
+    fn record(&mut self, norm_rel: &str, now: Instant) {
+        if norm_rel.is_empty() {
+            return;
+        }
+        if self.files.len() >= 256 {
+            self.files
+                .retain(|_, ts| now.duration_since(*ts) < SELF_WRITE_SUPPRESS_TTL);
+        }
+        if self.dirs.len() >= 128 {
+            self.dirs
+                .retain(|_, ts| now.duration_since(*ts) < SELF_WRITE_SUPPRESS_TTL);
+        }
+        self.files.insert(norm_rel.to_string(), now);
+        if let Some((parent, _)) = norm_rel.rsplit_once('\\') {
+            if !parent.is_empty() {
+                self.dirs.insert(parent.to_string(), now);
+            }
+        }
+    }
+
+    fn is_suppressed(&self, norm_rel: &str, allow_dir_walk: bool, now: Instant) -> bool {
+        if let Some(&ts) = self.files.get(norm_rel) {
+            if now.duration_since(ts) < SELF_WRITE_SUPPRESS_TTL {
+                return true;
+            }
+        }
+        if !allow_dir_walk {
+            if let Some(&ts) = self.dirs.get(norm_rel) {
+                if now.duration_since(ts) < SELF_WRITE_SUPPRESS_TTL {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 pub struct DirtyTracker {
     dirty: Mutex<HashMap<String, DirtyEntry>>,
     pending_deletes: Mutex<HashMap<String, (String, Instant)>>,
     pending_renames: Mutex<Vec<(String, String, Instant)>>,
+    self_cold_writes: Mutex<SelfWriteSuppressor>,
     pub writebacks_completed: AtomicU64,
     pub writeback_errors: AtomicU64,
     pub writebacks_deferred_locked: AtomicU64,
@@ -56,6 +103,7 @@ impl DirtyTracker {
             dirty: Mutex::new(HashMap::new()),
             pending_deletes: Mutex::new(HashMap::new()),
             pending_renames: Mutex::new(Vec::new()),
+            self_cold_writes: Mutex::new(SelfWriteSuppressor::default()),
             writebacks_completed: AtomicU64::new(0),
             writeback_errors: AtomicU64::new(0),
             writebacks_deferred_locked: AtomicU64::new(0),
@@ -150,6 +198,32 @@ impl DirtyTracker {
         let key = Self::normalize(rel_path);
         let guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         guard.contains_key(&key)
+    }
+
+    /// Record a cold-store mutation initiated by `WritebackService` so `ColdStoreWatcher`
+    /// suppresses its own echo events for a short window (`SELF_WRITE_SUPPRESS_TTL`).
+    pub fn record_self_cold_write(&self, rel_path: &str) {
+        let key = Self::normalize(rel_path);
+        if key.is_empty() {
+            return;
+        }
+        self.self_cold_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(&key, Instant::now());
+    }
+
+    /// Returns `true` if `rel_path` was recently mutated on `cold_store` by `WritebackService`
+    /// itself (or is a non-structural `MODIFIED` event on its immediate parent directory).
+    pub fn is_self_cold_write_suppressed(&self, rel_path: &str, allow_dir_walk: bool) -> bool {
+        let key = Self::normalize(rel_path);
+        if key.is_empty() {
+            return false;
+        }
+        self.self_cold_writes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_suppressed(&key, allow_dir_walk, Instant::now())
     }
 
     pub fn pending_len(&self) -> usize {
@@ -719,7 +793,11 @@ fn process_pending_ops(
                 thread::sleep(Duration::from_millis(25));
             }
         }
+        tracker.record_self_cold_write(&old_rel);
+        tracker.record_self_cold_write(&new_rel);
         if handle_rename(sync_root, cold_store, &old_rel, &new_rel, tracker, verbose) {
+            tracker.record_self_cold_write(&old_rel);
+            tracker.record_self_cold_write(&new_rel);
             tracker.renames_propagated.fetch_add(1, Ordering::Relaxed);
             if let Some(at) = access_tracker {
                 at.remove(&old_rel);
@@ -740,6 +818,7 @@ fn process_pending_ops(
         .as_deref()
         .map(|cb| cb as &dyn Fn(Option<&str>) -> bool);
     for (norm_key, orig_rel, ts) in ready {
+        tracker.record_self_cold_write(&orig_rel);
         match flush_one_file_with_buf(
             sync_root,
             cold_store,
@@ -749,6 +828,7 @@ fn process_pending_ops(
             copy_buf,
         ) {
             Ok(FlushOutcome::Flushed(bytes_written)) => {
+                tracker.record_self_cold_write(&orig_rel);
                 tracker.clear_if_unchanged(&norm_key, ts);
                 tracker.writebacks_completed.fetch_add(1, Ordering::Relaxed);
                 if bytes_written > 0 {
@@ -778,6 +858,7 @@ fn process_pending_ops(
                 }
             }
             Ok(FlushOutcome::ModifiedDuringFlush(bytes_written)) => {
+                tracker.record_self_cold_write(&orig_rel);
                 tracker
                     .writebacks_toctou_retries
                     .fetch_add(1, Ordering::Relaxed);
@@ -831,6 +912,7 @@ fn process_pending_ops(
                     thread::sleep(Duration::from_millis(25));
                 }
             }
+            tracker.record_self_cold_write(&orig_rel);
             let res = if is_dir {
                 fs::remove_dir_all(&cold_path)
             } else {
@@ -838,6 +920,7 @@ fn process_pending_ops(
             };
             match res {
                 Ok(()) => {
+                    tracker.record_self_cold_write(&orig_rel);
                     tracker.deletes_propagated.fetch_add(1, Ordering::Relaxed);
                     tracker.report_cold_health(None);
                     if let Some(at) = access_tracker {
@@ -1464,5 +1547,32 @@ mod tests {
         assert!(q.events.is_empty());
         assert!(q.overflow_rescan);
         assert_eq!(tracker.watcher_overflows.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_self_write_suppressor_ttl_and_dir_scope() {
+        let mut sup = SelfWriteSuppressor::default();
+        let t0 = Instant::now();
+        sup.record("game\\logs\\match.log", t0);
+
+        // Same file suppressed within TTL (both structural and non-structural)
+        assert!(sup.is_suppressed("game\\logs\\match.log", false, t0));
+        assert!(sup.is_suppressed("game\\logs\\match.log", true, t0));
+
+        // Immediate parent dir suppressed ONLY for non-structural MODIFIED (allow_dir_walk=false)
+        assert!(sup.is_suppressed("game\\logs", false, t0));
+        assert!(
+            !sup.is_suppressed("game\\logs", true, t0),
+            "structural dir events (ADDED/RENAMED) must never be suppressed"
+        );
+
+        // Unrelated sibling file in same dir is never suppressed
+        assert!(!sup.is_suppressed("game\\logs\\external_new.txt", true, t0));
+        assert!(!sup.is_suppressed("game\\logs\\external_new.txt", false, t0));
+
+        // Expired after TTL
+        let after_ttl = t0 + SELF_WRITE_SUPPRESS_TTL + Duration::from_millis(1);
+        assert!(!sup.is_suppressed("game\\logs\\match.log", false, after_ttl));
+        assert!(!sup.is_suppressed("game\\logs", false, after_ttl));
     }
 }
