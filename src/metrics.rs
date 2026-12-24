@@ -58,6 +58,8 @@ pub struct ReconcileSummary {
     pub files_updated: u64,
     pub files_deleted: u64,
     pub conflicts_preserved: u64,
+    #[serde(default)]
+    pub locked_skipped: u64,
     pub errors_skipped: u64,
 }
 
@@ -70,6 +72,7 @@ impl ReconcileSummary {
             files_updated: st.files_updated as u64,
             files_deleted: st.files_deleted as u64,
             conflicts_preserved: st.conflicts_preserved as u64,
+            locked_skipped: st.locked_skipped as u64,
             errors_skipped: st.errors_skipped as u64,
         }
     }
@@ -84,6 +87,8 @@ pub struct EvictionSummary {
     pub evicted_files: u64,
     pub region_evicted: u64,
     pub bytes_reclaimed: u64,
+    #[serde(default)]
+    pub active_boosts: u64,
 }
 
 impl EvictionSummary {
@@ -96,6 +101,7 @@ impl EvictionSummary {
             evicted_files: st.evicted_files as u64,
             region_evicted: st.region_evicted as u64,
             bytes_reclaimed: st.bytes_reclaimed,
+            active_boosts: st.active_boosts as u64,
         }
     }
 }

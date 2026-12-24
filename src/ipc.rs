@@ -37,10 +37,13 @@ pub struct RulesSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfigSummary {
     pub workers: usize,
-    pub random_align_kb: u64,
+    #[serde(default)]
+    pub ram_cache_mb: u64,
     pub debounce_ms: u64,
     pub min_residency_secs: u64,
     pub reconcile_interval_secs: u64,
+    #[serde(default)]
+    pub watch_cold_store: bool,
     pub evict_interval_secs: u64,
 }
 
@@ -101,6 +104,8 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub wb_bytes_written: u64,
     #[serde(default)]
+    pub watcher_overflows: u64,
+    #[serde(default)]
     pub fetch_align_pad_bytes: u64,
     #[serde(default)]
     pub fetch_readahead_bytes: u64,
@@ -114,6 +119,12 @@ pub struct StatusSnapshot {
     pub fetch_optional_hint_requests: u64,
     #[serde(default)]
     pub fetch_optional_hint_bytes: u64,
+    #[serde(default)]
+    pub ram_cache_hits: u64,
+    #[serde(default)]
+    pub ram_cache_hit_bytes: u64,
+    #[serde(default)]
+    pub ram_cache_bytes: u64,
     #[serde(default)]
     pub fetch_size_buckets: Vec<FetchSizeBucketDto>,
     #[serde(default)]
@@ -741,6 +752,7 @@ mod tests {
                 wb_deferred_locked: 0,
                 wb_toctou_retries: 0,
                 wb_bytes_written: 0,
+                watcher_overflows: 0,
                 fetch_align_pad_bytes: 0,
                 fetch_readahead_bytes: 0,
                 fetch_speculative_confirmed_bytes: 0,
@@ -748,6 +760,9 @@ mod tests {
                 fetch_overlap_bytes: 0,
                 fetch_optional_hint_requests: 0,
                 fetch_optional_hint_bytes: 0,
+                ram_cache_hits: 0,
+                ram_cache_hit_bytes: 0,
+                ram_cache_bytes: 0,
                 fetch_size_buckets: vec![],
                 top_fetch_paths: vec![],
                 top_fetch_processes: vec![],
