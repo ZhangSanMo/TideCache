@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::mem::size_of;
@@ -23,8 +23,11 @@ use crate::tbw::{TbwBudget, TbwLevel};
 pub const CLUSTER_ALIGN_SIZE: u64 = 4 * 1024; // 4 KiB NTFS cluster (zero alignment waste)
 pub const SEQ_ALIGN_SIZE: u64 = 64 * 1024; // 64 KiB HDD-friendly / NTFS sparse unit boundary
 pub const DEFAULT_RANDOM_ALIGN_KB: u64 = 4; // Adaptive slow-start always begins at 4 KiB (zero backward pad)
-pub const MAX_READAHEAD_BYTES: u64 = 256 * 1024; // 256 KiB TBW-safe hard cap (Normal TBW)
-pub const SOFT_MAX_READAHEAD_BYTES: u64 = 64 * 1024; // 64 KiB cap (Soft TBW >= 70%)
+pub const MAX_READAHEAD_BYTES: u64 = 256 * 1024; // 256 KiB queue-coalescing cap
+pub const SSD_MAX_READAHEAD_BYTES: u64 = 128 * 1024; // 128 KiB SSD-side proportional cap (Normal TBW)
+pub const SOFT_MAX_READAHEAD_BYTES: u64 = 64 * 1024; // 64 KiB SSD-side cap (Soft TBW >= 70%)
+pub const RAM_CHUNK_SIZE: u64 = 512 * 1024; // 512 KiB HDD-optimal shared RAM read-ahead chunk
+const RAM_CACHE_IDLE_TTL: Duration = Duration::from_secs(90); // Reclaim idle cold RAM slabs promptly
 const STREAM_SLOTS: usize = 4; // Per-file concurrent sequential stream slots (prevents multi-thread streak resets)
 const TRANSFER_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per CfExecute call
 const MAX_SEQ_ENTRIES: usize = 4096; // Bounded seq_map prevents unbounded 7x24 memory growth
@@ -367,6 +370,9 @@ pub struct FetchStats {
     pub bucket_xfer_bytes: [AtomicU64; 5],
     pub in_flight_deduped: AtomicU64,
     pub in_flight_canceled_bytes: AtomicU64,
+    pub queue_coalesced: AtomicU64,
+    pub ram_cache_hits: AtomicU64,
+    pub ram_cache_hit_bytes: AtomicU64,
     pub errors: AtomicU64,
     pub cancellations: AtomicU64,
 }
@@ -424,10 +430,11 @@ impl FetchStats {
 
     pub fn summary(&self) -> String {
         format!(
-            "requests={} aligned={} seq_coalesced={} req_bytes={} xfer_bytes={} waf={:.2}x raw_ratio={:.2}x confirmed_spec={} pad={} ra={} overlap={} dedup={} cancel_saved={} errors={} cancels={}",
+            "requests={} aligned={} seq_coalesced={} q_coalesced={} req_bytes={} xfer_bytes={} waf={:.2}x raw_ratio={:.2}x confirmed_spec={} pad={} ra={} overlap={} dedup={} cancel_saved={} ram_hits={} ram_hit_bytes={} errors={} cancels={}",
             self.total_requests.load(Ordering::Relaxed),
             self.aligned_requests.load(Ordering::Relaxed),
             self.seq_coalesced.load(Ordering::Relaxed),
+            self.queue_coalesced.load(Ordering::Relaxed),
             self.requested_bytes.load(Ordering::Relaxed),
             self.bytes_transferred.load(Ordering::Relaxed),
             self.waf(),
@@ -438,14 +445,163 @@ impl FetchStats {
             self.overlap_retransfer_bytes.load(Ordering::Relaxed),
             self.in_flight_deduped.load(Ordering::Relaxed),
             self.in_flight_canceled_bytes.load(Ordering::Relaxed),
+            self.ram_cache_hits.load(Ordering::Relaxed),
+            self.ram_cache_hit_bytes.load(Ordering::Relaxed),
             self.errors.load(Ordering::Relaxed),
             self.cancellations.load(Ordering::Relaxed),
         )
     }
 }
 
+struct RamChunk {
+    data: Arc<Vec<u8>>,
+    gen: u64,
+    last_hit: Instant,
+    tick: u64,
+}
+
+/// Shared lazy-allocated LRU RAM read-ahead cache decoupling HDD sequential read granularity
+/// (`512 KiB`) from SSD `CfExecute` hydration granularity (exact / tightly bounded).
+/// Every entry is tagged with `handle_gen` so any writeback/reconcile/rename invalidates it
+/// immediately, and idle chunks expire after `RAM_CACHE_IDLE_TTL` to return memory to the OS.
+struct RamReadCache {
+    chunks: HashMap<(String, u64), RamChunk>,
+    total_bytes: u64,
+    max_bytes: u64,
+    tick: u64,
+    last_prune: Instant,
+}
+
+impl RamReadCache {
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            chunks: HashMap::new(),
+            total_bytes: 0,
+            max_bytes,
+            tick: 0,
+            last_prune: Instant::now(),
+        }
+    }
+
+    fn get(&mut self, rel_path: &str, chunk_idx: u64, cur_gen: u64) -> Option<Arc<Vec<u8>>> {
+        if self.max_bytes == 0 {
+            return None;
+        }
+        let key = (rel_path.to_string(), chunk_idx);
+        let expired = match self.chunks.get(&key) {
+            Some(c) => c.gen != cur_gen || c.last_hit.elapsed() > RAM_CACHE_IDLE_TTL,
+            None => return None,
+        };
+        if expired {
+            if let Some(old) = self.chunks.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.data.len() as u64);
+            }
+            return None;
+        }
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        let entry = self.chunks.get_mut(&key)?;
+        entry.last_hit = Instant::now();
+        entry.tick = tick;
+        Some(Arc::clone(&entry.data))
+    }
+
+    fn prune_stale(&mut self, cur_gen: u64) {
+        let now = Instant::now();
+        self.last_prune = now;
+        self.chunks.retain(|_, c| {
+            let keep = c.gen == cur_gen && now.duration_since(c.last_hit) <= RAM_CACHE_IDLE_TTL;
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(c.data.len() as u64);
+            }
+            keep
+        });
+    }
+
+    fn insert(&mut self, rel_path: String, chunk_idx: u64, data: Arc<Vec<u8>>, cur_gen: u64) {
+        let sz = data.len() as u64;
+        if self.max_bytes == 0 || sz == 0 || sz > self.max_bytes {
+            return;
+        }
+        if self.last_prune.elapsed() >= Duration::from_secs(15) {
+            self.prune_stale(cur_gen);
+        }
+        let key = (rel_path, chunk_idx);
+        if let Some(old) = self.chunks.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.data.len() as u64);
+        }
+        while self.total_bytes.saturating_add(sz) > self.max_bytes && !self.chunks.is_empty() {
+            if let Some(oldest_key) = self
+                .chunks
+                .iter()
+                .min_by_key(|(_, c)| c.tick)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(evicted) = self.chunks.remove(&oldest_key) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.data.len() as u64);
+                }
+            } else {
+                break;
+            }
+        }
+        self.tick = self.tick.saturating_add(1);
+        let now = Instant::now();
+        self.chunks.insert(
+            key,
+            RamChunk {
+                data,
+                gen: cur_gen,
+                last_hit: now,
+                tick: self.tick,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(sz);
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.total_bytes = 0;
+    }
+
+    fn contains(&self, rel_path: &str, chunk_idx: u64, cur_gen: u64) -> bool {
+        if self.max_bytes == 0 {
+            return false;
+        }
+        match self.chunks.get(&(rel_path.to_string(), chunk_idx)) {
+            Some(c) => c.gen == cur_gen && c.last_hit.elapsed() <= RAM_CACHE_IDLE_TTL,
+            None => false,
+        }
+    }
+
+    fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+}
+
+struct PrefetchQueue {
+    /// `(rel_path, chunk_idx, file_size, expected_gen)`
+    jobs: VecDeque<(String, u64, u64, u64)>,
+    in_flight: HashSet<(String, u64)>,
+    shutting_down: bool,
+}
+
+impl PrefetchQueue {
+    fn new() -> Self {
+        Self {
+            jobs: VecDeque::new(),
+            in_flight: HashSet::new(),
+            shutting_down: false,
+        }
+    }
+}
+
 struct SharedState {
-    queue: VecDeque<FetchJob>,
+    /// Higher-priority interactive jobs (`priority_hint > 0`).
+    high_queue: VecDeque<FetchJob>,
+    /// Default / background jobs (`priority_hint == 0`).
+    low_queue: VecDeque<FetchJob>,
+    /// Consecutive pops from `high_queue` used for 4:1 anti-starvation scheduling.
+    high_streak: u32,
     shutting_down: bool,
     seq_map: HashMap<String, SeqTracker>,
     /// Bounded per-path hydration stats for Top-N WAF/TBW attribution in diag-bundle.
@@ -464,8 +620,6 @@ struct SharedState {
 pub struct FetchEngine {
     cold_store: PathBuf,
     #[allow(dead_code)]
-    random_align_bytes: u64,
-    #[allow(dead_code)]
     verbose: bool,
     state: Arc<(Mutex<SharedState>, Condvar)>,
     /// Independent lock for process attribution so callback interning and per-process
@@ -473,8 +627,14 @@ pub struct FetchEngine {
     process_tracker: Mutex<ProcessTracker>,
     has_active_cancels: AtomicBool,
     /// Generation counter bumped whenever cold_store files are updated/renamed/deleted
-    /// so per-worker HDD handle caches immediately reopen fresh inodes (zero stale reads).
+    /// so per-worker HDD handle caches and the shared RAM read cache immediately drop stale data.
     handle_gen: AtomicU64,
+    /// Shared lazy-allocated LRU RAM read-ahead cache (`512 KiB` HDD-optimal slabs).
+    /// Independent mutex so RAM lookups never contend with the job queue mutex.
+    ram_cache: Mutex<RamReadCache>,
+    /// Single-thread async next-slab prefetcher so HDD reads pipeline with SSD `CfExecute` writes.
+    prefetch_state: Arc<(Mutex<PrefetchQueue>, Condvar)>,
+    prefetch_handle: Mutex<Option<JoinHandle<()>>>,
     stats: Arc<FetchStats>,
     access_tracker: Arc<AccessTracker>,
     #[allow(dead_code)]
@@ -486,23 +646,24 @@ pub struct FetchEngine {
 }
 
 impl FetchEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cold_store: PathBuf,
         num_workers: usize,
-        random_align_kb: u64,
+        ram_cache_mb: u64,
         access_tracker: Arc<AccessTracker>,
         rules: Arc<SharedRules>,
         tbw: Arc<TbwBudget>,
         verbose: bool,
     ) -> Arc<Self> {
         let num_workers = num_workers.clamp(1, 8);
-        // Clamp random alignment to [4 KiB, 64 KiB] on 4 KiB cluster boundaries
-        let clamped_kb = random_align_kb.clamp(4, 64);
-        let random_align_bytes = ((clamped_kb + 3) / 4) * 4 * 1024;
+        let ram_cache_bytes = ram_cache_mb.saturating_mul(1024 * 1024);
 
         let state = Arc::new((
             Mutex::new(SharedState {
-                queue: VecDeque::new(),
+                high_queue: VecDeque::new(),
+                low_queue: VecDeque::new(),
+                high_streak: 0,
                 shutting_down: false,
                 seq_map: HashMap::new(),
                 path_stats: HashMap::new(),
@@ -513,16 +674,19 @@ impl FetchEngine {
             }),
             Condvar::new(),
         ));
+        let prefetch_state = Arc::new((Mutex::new(PrefetchQueue::new()), Condvar::new()));
         let stats = Arc::new(FetchStats::default());
 
         let engine = Arc::new(Self {
             cold_store,
-            random_align_bytes,
             verbose,
             state,
             process_tracker: Mutex::new(ProcessTracker::new()),
             has_active_cancels: AtomicBool::new(false),
             handle_gen: AtomicU64::new(1),
+            ram_cache: Mutex::new(RamReadCache::new(ram_cache_bytes)),
+            prefetch_state,
+            prefetch_handle: Mutex::new(None),
             stats,
             access_tracker,
             rules,
@@ -543,7 +707,23 @@ impl FetchEngine {
         }
         drop(handles);
 
+        if ram_cache_bytes > 0 {
+            let eng = Arc::clone(&engine);
+            let ph = thread::Builder::new()
+                .name("tidecache-prefetch".to_string())
+                .spawn(move || eng.prefetch_loop())
+                .ok();
+            *engine.prefetch_handle.lock().unwrap_or_else(|e| e.into_inner()) = ph;
+        }
+
         engine
+    }
+
+    pub fn ram_cache_bytes(&self) -> u64 {
+        self.ram_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_bytes()
     }
 
     pub fn set_cold_health_cb(
@@ -639,11 +819,25 @@ impl FetchEngine {
             .record(caller_id, pid, req_bytes, xfer_bytes, confirmed_spec_bytes);
     }
 
-    /// Invalidate all per-worker cached HDD file handles (e.g., before/after reconcile or
-    /// writeback renames/deletes/replaces a file or directory on HDD) so workers immediately
-    /// release open OS handles and never block directory renames or serve stale inode data.
+    /// Invalidate all per-worker cached HDD file handles and shared RAM read-ahead chunks
+    /// (e.g., before/after reconcile or writeback renames/deletes/replaces a file or directory
+    /// on HDD) so workers immediately release open OS handles and never serve stale data.
     pub fn invalidate_handles(&self) {
         self.handle_gen.fetch_add(1, Ordering::Release);
+        self.ram_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        {
+            let mut pq = self
+                .prefetch_state
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pq.jobs.clear();
+            pq.in_flight.clear();
+        }
+        self.prefetch_state.1.notify_all();
         let (_, cv) = &*self.state;
         cv.notify_all();
     }
@@ -656,9 +850,83 @@ impl FetchEngine {
         }
         guard.event_seq = guard.event_seq.saturating_add(1);
         job.submit_seq = guard.event_seq;
-        guard.queue.push_back(job);
+        if job.priority_hint > 0 {
+            guard.high_queue.push_back(job);
+        } else {
+            guard.low_queue.push_back(job);
+        }
         cv.notify_one();
         true
+    }
+
+    /// Coalesce adjacent or overlapping queued jobs for the same `(rel_path, transfer_key)`
+    /// within `MAX_READAHEAD_BYTES` (256 KiB) total span so one HDD seek satisfies them all.
+    fn coalesce_queued_jobs(head: &mut FetchJob, queue: &mut VecDeque<FetchJob>) -> usize {
+        let mut merged = 0usize;
+        let mut head_start = head.required_offset;
+        let mut head_end = head.required_offset.saturating_add(head.required_len);
+        // Iterate until no more jobs in the front window can extend the contiguous/overlapping span.
+        loop {
+            let scan_limit = queue.len().min(16);
+            let mut found_idx: Option<usize> = None;
+            for i in 0..scan_limit {
+                let cand = &queue[i];
+                if cand.transfer_key != head.transfer_key
+                    || cand.connection_key.0 != head.connection_key.0
+                    || cand.rel_path != head.rel_path
+                {
+                    continue;
+                }
+                let cs = cand.required_offset;
+                let ce = cand.required_offset.saturating_add(cand.required_len);
+                // Adjacent or overlapping
+                if cs <= head_end && ce >= head_start {
+                    let new_s = head_start.min(cs);
+                    let new_e = head_end.max(ce);
+                    if new_e.saturating_sub(new_s) <= MAX_READAHEAD_BYTES {
+                        found_idx = Some(i);
+                        break;
+                    }
+                }
+            }
+            let Some(idx) = found_idx else {
+                break;
+            };
+            let cand = queue.remove(idx).unwrap();
+            let cs = cand.required_offset;
+            let ce = cand.required_offset.saturating_add(cand.required_len);
+            head_start = head_start.min(cs);
+            head_end = head_end.max(ce);
+            head.required_offset = head_start;
+            head.required_len = head_end.saturating_sub(head_start);
+            head.optional_len = head.optional_len.max(cand.optional_len);
+            head.submit_seq = head.submit_seq.max(cand.submit_seq);
+            head.priority_hint = head.priority_hint.max(cand.priority_hint);
+            merged += 1;
+        }
+        merged
+    }
+
+    /// Pop the next job respecting `priority_hint` with a 4:1 anti-starvation ratio,
+    /// coalescing adjacent/overlapping same-file jobs from the same queue.
+    fn pop_next_job(guard: &mut SharedState) -> Option<(FetchJob, usize)> {
+        let take_low_for_fairness = !guard.low_queue.is_empty() && guard.high_streak >= 4;
+        if !guard.high_queue.is_empty() && !take_low_for_fairness {
+            guard.high_streak = guard.high_streak.saturating_add(1);
+            let mut job = guard.high_queue.pop_front()?;
+            let merged = Self::coalesce_queued_jobs(&mut job, &mut guard.high_queue);
+            Some((job, merged))
+        } else if let Some(mut job) = guard.low_queue.pop_front() {
+            guard.high_streak = 0;
+            let merged = Self::coalesce_queued_jobs(&mut job, &mut guard.low_queue);
+            Some((job, merged))
+        } else if let Some(mut job) = guard.high_queue.pop_front() {
+            guard.high_streak = guard.high_streak.saturating_add(1);
+            let merged = Self::coalesce_queued_jobs(&mut job, &mut guard.high_queue);
+            Some((job, merged))
+        } else {
+            None
+        }
     }
 
     /// Cancel queued FETCH_DATA jobs matching exact (TransferKey, offset, len) range,
@@ -672,12 +940,14 @@ impl FetchEngine {
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         guard.event_seq = guard.event_seq.saturating_add(1);
         let cancel_seq = guard.event_seq;
-        guard.queue.retain(|j| {
+        let keep = |j: &FetchJob| {
             let job_end = j.required_offset.saturating_add(j.required_len);
             !(j.transfer_key == transfer_key
                 && j.required_offset >= cancel_offset
                 && job_end <= cancel_end)
-        });
+        };
+        guard.high_queue.retain(keep);
+        guard.low_queue.retain(keep);
         guard
             .canceled_ranges
             .retain(|(_, _, _, _, ts)| now.duration_since(*ts) < Duration::from_secs(5));
@@ -727,12 +997,158 @@ impl FetchEngine {
             guard.shutting_down = true;
             cv.notify_all();
         }
+        {
+            let (plock, pcv) = &*self.prefetch_state;
+            let mut pq = plock.lock().unwrap_or_else(|e| e.into_inner());
+            pq.shutting_down = true;
+            pq.jobs.clear();
+            pq.in_flight.clear();
+            pcv.notify_all();
+        }
         let handles: Vec<JoinHandle<()>> = {
             let mut w = self.workers.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *w)
         };
         for h in handles {
             let _ = h.join();
+        }
+        if let Some(ph) = self
+            .prefetch_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = ph.join();
+        }
+        self.ram_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn enqueue_next_slab_prefetch(
+        &self,
+        rel_path: &str,
+        next_chunk_idx: u64,
+        file_size: u64,
+        cur_gen: u64,
+    ) {
+        if next_chunk_idx.saturating_mul(RAM_CHUNK_SIZE) >= file_size {
+            return;
+        }
+        if self
+            .ram_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(rel_path, next_chunk_idx, cur_gen)
+        {
+            return;
+        }
+        let (plock, pcv) = &*self.prefetch_state;
+        let mut pq = plock.lock().unwrap_or_else(|e| e.into_inner());
+        if pq.shutting_down || pq.jobs.len() >= 8 {
+            return;
+        }
+        let key = (rel_path.to_string(), next_chunk_idx);
+        if pq.in_flight.insert(key) {
+            pq.jobs
+                .push_back((rel_path.to_string(), next_chunk_idx, file_size, cur_gen));
+            pcv.notify_one();
+        }
+    }
+
+    fn prefetch_loop(&self) {
+        let (plock, pcv) = &*self.prefetch_state;
+        let mut handle_cache: HashMap<String, (File, u64, Instant, u64)> = HashMap::new();
+        let mut seen_gen = self.handle_gen.load(Ordering::Acquire);
+
+        loop {
+            let job = {
+                let mut pq = plock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let cur_gen = self.handle_gen.load(Ordering::Acquire);
+                    if cur_gen != seen_gen {
+                        handle_cache.clear();
+                        seen_gen = cur_gen;
+                    }
+                    if let Some(item) = pq.jobs.pop_front() {
+                        break item;
+                    }
+                    if pq.shutting_down {
+                        return;
+                    }
+                    pq = pcv.wait(pq).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let (rel_path, chunk_idx, file_size, expected_gen) = job;
+            let key = (rel_path.clone(), chunk_idx);
+
+            let cur_gen = self.handle_gen.load(Ordering::Acquire);
+            if cur_gen == expected_gen
+                && !self
+                    .ram_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&rel_path, chunk_idx, cur_gen)
+            {
+                let chunk_start = chunk_idx.saturating_mul(RAM_CHUNK_SIZE);
+                if chunk_start < file_size {
+                    let slab_target =
+                        RAM_CHUNK_SIZE.min(file_size.saturating_sub(chunk_start)) as usize;
+                    let now = Instant::now();
+                    let needs_open = match handle_cache.get(&rel_path) {
+                        Some((_, _, opened_at, cached_gen)) => {
+                            *cached_gen != cur_gen
+                                || now.duration_since(*opened_at) > Duration::from_secs(2)
+                        }
+                        None => true,
+                    };
+                    if needs_open {
+                        if handle_cache.len() >= 8 {
+                            if let Some(oldest_key) = handle_cache
+                                .iter()
+                                .min_by_key(|(_, (_, _, opened_at, _))| *opened_at)
+                                .map(|(k, _)| k.clone())
+                            {
+                                handle_cache.remove(&oldest_key);
+                            }
+                        }
+                        let source_path = self.cold_store.join(&rel_path);
+                        if let Ok(f) = File::open(&source_path) {
+                            let sz = f.metadata().map(|m| m.len()).unwrap_or(file_size);
+                            handle_cache.insert(rel_path.clone(), (f, sz, now, cur_gen));
+                        }
+                    }
+                    if let Some((file, _, _, _)) = handle_cache.get_mut(&rel_path) {
+                        if file.seek(SeekFrom::Start(chunk_start)).is_ok() {
+                            let mut slab = vec![0u8; slab_target];
+                            let mut slab_filled = 0usize;
+                            while slab_filled < slab_target {
+                                match file.read(&mut slab[slab_filled..slab_target]) {
+                                    Ok(0) => break,
+                                    Ok(n) => slab_filled += n,
+                                    Err(_) => {
+                                        slab_filled = 0;
+                                        break;
+                                    }
+                                }
+                            }
+                            if slab_filled > 0
+                                && self.handle_gen.load(Ordering::Acquire) == cur_gen
+                            {
+                                slab.truncate(slab_filled);
+                                self.ram_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(rel_path, chunk_idx, Arc::new(slab), cur_gen);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut pq = plock.lock().unwrap_or_else(|e| e.into_inner());
+            pq.in_flight.remove(&key);
         }
     }
 
@@ -745,7 +1161,7 @@ impl FetchEngine {
         let mut seen_gen = self.handle_gen.load(Ordering::Acquire);
 
         loop {
-            let job = {
+            let (job, merged_count) = {
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     let cur_gen = self.handle_gen.load(Ordering::Acquire);
@@ -753,8 +1169,8 @@ impl FetchEngine {
                         handle_cache.clear();
                         seen_gen = cur_gen;
                     }
-                    if let Some(j) = guard.queue.pop_front() {
-                        break j;
+                    if let Some(pair) = Self::pop_next_job(&mut guard) {
+                        break pair;
                     }
                     if guard.shutting_down {
                         return;
@@ -762,6 +1178,11 @@ impl FetchEngine {
                     guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            if merged_count > 0 {
+                self.stats
+                    .queue_coalesced
+                    .fetch_add(merged_count as u64, Ordering::Relaxed);
+            }
 
             self.stats.total_requests.fetch_add(1, Ordering::Relaxed);
             self.stats
@@ -847,17 +1268,18 @@ impl FetchEngine {
         req_len: u64,
         file_size: u64,
     ) -> (u64, u64, u64) {
-        let (fid, start, len, _) = self.plan_and_register_flight_for_caller(
+        let (fid, start, len, _, _) = self.plan_and_register_flight_for_caller(
             rel_path,
             req_offset,
             req_len,
             file_size,
             CALLER_ID_KERNEL_NULL,
+            req_len,
         );
         (fid, start, len)
     }
 
-    /// Returns `(flight_id, aligned_start, final_len, confirmed_spec_for_caller)`.
+    /// Returns `(flight_id, aligned_start, final_len, confirmed_spec_for_caller, streak)`.
     fn plan_and_register_flight_for_caller(
         &self,
         rel_path: &str,
@@ -865,13 +1287,14 @@ impl FetchEngine {
         req_len: u64,
         file_size: u64,
         caller_id: u16,
-    ) -> (u64, u64, u64, u64) {
+        optional_len: u64,
+    ) -> (u64, u64, u64, u64, u32) {
         if file_size == 0 || req_offset >= file_size {
             let (lock, _) = &*self.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let id = guard.next_flight_id;
             guard.next_flight_id += 1;
-            return (id, req_offset, req_len, 0);
+            return (id, req_offset, req_len, 0, 0);
         }
 
         let tbw_level = self.tbw.level();
@@ -882,7 +1305,7 @@ impl FetchEngine {
         } else if tbw_level == TbwLevel::Soft {
             SOFT_MAX_READAHEAD_BYTES
         } else {
-            MAX_READAHEAD_BYTES
+            SSD_MAX_READAHEAD_BYTES
         };
 
         // Always start on exact 4 KiB NTFS cluster boundary (zero backward alignment waste)
@@ -895,9 +1318,15 @@ impl FetchEngine {
         let (lock, _) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Bound seq_map size to prevent unbounded memory growth over 7x24 operation
+        // Bound seq_map size to prevent unbounded memory growth over 7x24 operation:
+        // drop the least-recently-used half instead of cliff-clearing active hot streams.
         if guard.seq_map.len() >= MAX_SEQ_ENTRIES && !guard.seq_map.contains_key(rel_path) {
-            guard.seq_map.clear();
+            let mut entries: Vec<(String, SeqTracker)> = guard.seq_map.drain().collect();
+            entries.sort_by_key(|(_, st)| {
+                std::cmp::Reverse(st.slots.iter().map(|s| s.last_tick).max().unwrap_or(0))
+            });
+            entries.truncate(MAX_SEQ_ENTRIES / 2);
+            guard.seq_map = entries.into_iter().collect();
         }
 
         let (slot_idx, streak, confirmed_spec, confirmed_spec_for_caller, overlaps_recent, overlap_bytes) = {
@@ -932,7 +1361,7 @@ impl FetchEngine {
                 } else {
                     0
                 };
-                let next_streak = if !overlaps && max_window > 0 {
+                let next_streak = if !overlaps {
                     slot.streak.saturating_add(1)
                 } else {
                     0
@@ -965,49 +1394,34 @@ impl FetchEngine {
         }
 
         let mut aligned_end = base_aligned_end;
-        if streak >= 1 && max_window > 0 && !overlaps_recent {
-            let target_window = match streak {
-                1 => (16 * 1024).min(max_window),
-                2 => (64 * 1024).min(max_window),
-                3 => (128 * 1024).min(max_window),
+        // Decoupled SSD-side speculation:
+        // - `<= 4 KiB` callbacks (including Windows Cache Manager read-ahead probes) stay at
+        //   exact `base_aligned_end` (loop gain = 1.0x), breaking Cache Manager ping-pong while
+        //   the shared `512 KiB` RAM read-ahead cache still absorbs HDD seeks (`streak >= 1`).
+        // - Larger sequential callbacks (`> 4 KiB`) allow proportional SSD speculation
+        //   (`<= 2x req_len`, capped at `SSD_MAX_READAHEAD_BYTES` / `SOFT_MAX_READAHEAD_BYTES`).
+        let allow_spec = req_len > CLUSTER_ALIGN_SIZE && !(optional_len == 0 && streak <= 1);
+        if streak >= 1 && max_window > 0 && !overlaps_recent && allow_spec {
+            let prop_window = req_len.saturating_mul(2);
+            let ramp_cap = match streak {
+                1 => 32 * 1024,
+                2 => 64 * 1024,
                 _ => max_window,
             };
+            let target_window = prop_window.min(ramp_cap).min(max_window);
 
-            let mut candidate_end = if streak == 1 {
-                // Snap to next 16 KiB boundary (or advance 16 KiB if already aligned)
-                let snap = base_aligned_end
-                    .div_ceil(16 * 1024)
-                    .saturating_mul(16 * 1024);
-                if snap > base_aligned_end {
-                    snap
-                } else {
-                    base_aligned_end.saturating_add(target_window)
-                }
-            } else if streak == 2 {
-                // Finish current 64 KiB NTFS sparse unit (or advance 64 KiB if already aligned)
-                let snap = base_aligned_end
-                    .div_ceil(SEQ_ALIGN_SIZE)
-                    .saturating_mul(SEQ_ALIGN_SIZE);
-                if snap > base_aligned_end {
-                    snap
-                } else {
-                    base_aligned_end.saturating_add(target_window)
-                }
+            let min_span = base_aligned_end.saturating_sub(aligned_start);
+            let raw_end = aligned_start.saturating_add(target_window.max(min_span));
+            let snapped = (raw_end / SEQ_ALIGN_SIZE) * SEQ_ALIGN_SIZE;
+            let mut candidate_end = if snapped > base_aligned_end && raw_end < file_size {
+                snapped
             } else {
-                // 128 KiB / 256 KiB ramp, snapped to 64 KiB NTFS sparse boundaries
-                let min_span = base_aligned_end.saturating_sub(aligned_start);
-                let raw_end = aligned_start.saturating_add(target_window.max(min_span));
-                let snapped = (raw_end / SEQ_ALIGN_SIZE) * SEQ_ALIGN_SIZE;
-                if snapped > base_aligned_end && raw_end < file_size {
-                    snapped
-                } else {
-                    raw_end
-                }
+                raw_end
             };
 
-            // Enforce TBW ceiling relative to aligned_start (never shrinking below base_aligned_end)
+            // Enforce TBW & proportional ceiling relative to aligned_start (never shrinking below base_aligned_end)
             let ceiling = aligned_start
-                .saturating_add(max_window)
+                .saturating_add(target_window)
                 .max(base_aligned_end);
             candidate_end = candidate_end.min(ceiling).min(file_size);
 
@@ -1078,7 +1492,29 @@ impl FetchEngine {
         if final_len >= req_len && (aligned_start % CLUSTER_ALIGN_SIZE == 0) {
             self.stats.aligned_requests.fetch_add(1, Ordering::Relaxed);
         }
-        (flight_id, aligned_start, final_len, confirmed_spec_for_caller)
+        static TRACE_FETCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE_FETCH.get_or_init(|| std::env::var_os("TIDECACHE_TRACE_FETCH").is_some()) {
+            eprintln!(
+                "[TRACE_FETCH] file={} caller={} off={} req={} opt={} streak={} xfer=({},+{}) spec={} ov={}",
+                rel_path,
+                caller_id,
+                req_offset,
+                req_len,
+                optional_len,
+                streak,
+                aligned_start,
+                final_len,
+                spec_bytes,
+                overlap_bytes
+            );
+        }
+        (
+            flight_id,
+            aligned_start,
+            final_len,
+            confirmed_spec_for_caller,
+            streak,
+        )
     }
 
     fn execute_fetch(
@@ -1102,7 +1538,14 @@ impl FetchEngine {
         };
         if needs_open {
             if handle_cache.len() >= 16 {
-                handle_cache.clear();
+                // Evict only the single oldest cached handle instead of clearing all hot handles.
+                if let Some(oldest_key) = handle_cache
+                    .iter()
+                    .min_by_key(|(_, (_, _, opened_at, _))| *opened_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    handle_cache.remove(&oldest_key);
+                }
             }
             let f = File::open(&source_path)
                 .with_context(|| format!("failed to open cold source {}", source_path.display()))?;
@@ -1124,24 +1567,26 @@ impl FetchEngine {
             );
         }
 
-        let (flight_id, start, total_len, confirmed_spec_for_caller) =
+        let (flight_id, start, total_len, confirmed_spec_for_caller, streak) =
             self.plan_and_register_flight_for_caller(
                 &job.rel_path,
                 job.required_offset,
                 job.required_len,
                 file_size,
                 job.caller_id,
+                job.optional_len,
             );
 
         // Record both file-level and 16 MiB region-level heat for S3-FIFO / partial dehydration
         self.access_tracker
             .record_fetch_range(&job.rel_path, start, total_len, file_size);
 
+        let use_ram_prefetch = streak >= 1 || total_len >= 64 * 1024;
         let mut job_transferred = 0u64;
         let res = (|| -> Result<()> {
             crate::tc_debug!(
                 "FETCH",
-                "file={} caller={} pid={:?} prio={} req=({},{}) aligned=({},{})",
+                "file={} caller={} pid={:?} prio={} req=({},{}) aligned=({},{}) streak={}",
                 job.rel_path,
                 job.caller_id,
                 job.caller_pid,
@@ -1149,15 +1594,19 @@ impl FetchEngine {
                 job.required_offset,
                 job.required_len,
                 start,
-                total_len
+                total_len,
+                streak
             );
 
-            file.seek(SeekFrom::Start(start))?;
             let mut remaining = total_len;
             let mut current_offset = start;
 
             while remaining > 0 {
-                let to_read = (remaining as usize).min(transfer_buf.len());
+                let chunk_idx = current_offset / RAM_CHUNK_SIZE;
+                let chunk_start = chunk_idx.saturating_mul(RAM_CHUNK_SIZE);
+                let in_chunk_off = (current_offset - chunk_start) as usize;
+                let avail_in_chunk = RAM_CHUNK_SIZE - (current_offset - chunk_start);
+                let to_read = (remaining.min(avail_in_chunk) as usize).min(transfer_buf.len());
                 let chunk_end = current_offset.saturating_add(to_read as u64);
 
                 // Mid-transfer cancellation check (only for speculative tail chunks beyond
@@ -1177,19 +1626,91 @@ impl FetchEngine {
                     break;
                 }
 
-                let mut filled = 0usize;
-                while filled < to_read {
-                    let n = file.read(&mut transfer_buf[filled..to_read])?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
-                }
-                if filled == 0 {
-                    bail!(
-                        "unexpected EOF reading {} at offset {}",
-                        source_path.display(),
-                        current_offset
+                // Fast path: check shared RAM read-ahead cache (zero HDD seek, zero copy)
+                let cached_slab = self
+                    .ram_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&job.rel_path, chunk_idx, cur_gen);
+
+                let (slab_hold, data_ptr, filled): (Option<Arc<Vec<u8>>>, *const u8, usize) =
+                    if let Some(arc_slab) = cached_slab.filter(|s| in_chunk_off < s.len()) {
+                        let n = to_read.min(arc_slab.len() - in_chunk_off);
+                        let ptr = unsafe { arc_slab.as_ptr().add(in_chunk_off) };
+                        self.stats.ram_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        self.stats
+                            .ram_cache_hit_bytes
+                            .fetch_add(n as u64, Ordering::Relaxed);
+                        (Some(arc_slab), ptr, n)
+                    } else if use_ram_prefetch {
+                        // Sequential / large cold read: fetch one 512 KiB HDD-optimal slab into RAM,
+                        // then commit only the requested SSD slice via CfExecute.
+                        let slab_target =
+                            RAM_CHUNK_SIZE.min(file_size.saturating_sub(chunk_start)) as usize;
+                        file.seek(SeekFrom::Start(chunk_start))?;
+                        let mut slab = vec![0u8; slab_target];
+                        let mut slab_filled = 0usize;
+                        while slab_filled < slab_target {
+                            let n = file.read(&mut slab[slab_filled..slab_target])?;
+                            if n == 0 {
+                                break;
+                            }
+                            slab_filled += n;
+                        }
+                        if slab_filled <= in_chunk_off {
+                            bail!(
+                                "unexpected EOF reading {} at offset {}",
+                                source_path.display(),
+                                current_offset
+                            );
+                        }
+                        slab.truncate(slab_filled);
+                        let arc_slab = Arc::new(slab);
+                        // Only populate RAM cache if no invalidation occurred during the HDD read
+                        if self.handle_gen.load(Ordering::Acquire) == cur_gen {
+                            self.ram_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(
+                                    job.rel_path.clone(),
+                                    chunk_idx,
+                                    Arc::clone(&arc_slab),
+                                    cur_gen,
+                                );
+                        }
+                        let n = to_read.min(arc_slab.len() - in_chunk_off);
+                        let ptr = unsafe { arc_slab.as_ptr().add(in_chunk_off) };
+                        (Some(arc_slab), ptr, n)
+                    } else {
+                        // Pure random small read (streak == 0, < 64 KiB): read exact range directly
+                        // into per-worker transfer_buf without polluting the RAM cache.
+                        file.seek(SeekFrom::Start(current_offset))?;
+                        let mut filled = 0usize;
+                        while filled < to_read {
+                            let n = file.read(&mut transfer_buf[filled..to_read])?;
+                            if n == 0 {
+                                break;
+                            }
+                            filled += n;
+                        }
+                        if filled == 0 {
+                            bail!(
+                                "unexpected EOF reading {} at offset {}",
+                                source_path.display(),
+                                current_offset
+                            );
+                        }
+                        (None, transfer_buf.as_ptr(), filled)
+                    };
+
+                // Pipeline sequential cold streams: prefetch next 512 KiB slab from HDD into RAM
+                // asynchronously *before* CfExecute blocks on the SSD write.
+                if use_ram_prefetch {
+                    self.enqueue_next_slab_prefetch(
+                        &job.rel_path,
+                        chunk_idx.saturating_add(1),
+                        file_size,
+                        cur_gen,
                     );
                 }
 
@@ -1210,7 +1731,7 @@ impl FetchEngine {
                             TransferData: CF_OPERATION_PARAMETERS_0_6 {
                                 Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
                                 CompletionStatus: NTSTATUS(STATUS_SUCCESS),
-                                Buffer: transfer_buf.as_ptr() as *const _,
+                                Buffer: data_ptr as *const _,
                                 Offset: current_offset as i64,
                                 Length: filled as i64,
                             },
@@ -1219,6 +1740,7 @@ impl FetchEngine {
 
                     CfExecute(&op_info, &mut op_params)?;
                 }
+                drop(slab_hold);
 
                 self.stats
                     .bytes_transferred
@@ -1311,7 +1833,7 @@ mod tests {
         let eng = FetchEngine::new(
             PathBuf::from(r"E:\TideCache\.nonexistent_unit_test"),
             1,
-            16,
+            64,
             tracker,
             Arc::new(SharedRules::new(rules)),
             tbw,
@@ -1368,38 +1890,50 @@ mod tests {
         let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
         let file_sz = 10 * 1024 * 1024;
 
-        // Simulate a true sequential 4 KiB stream (like LoL loading a .wad.client from 0 to EOF):
-        // Each callback lands at the exact `last_xfer_end` because cldflt.sys served the hydrated
-        // intermediate pages from SSD cache without waking us up.
+        // 1. 4 KiB sequential probes (Windows Cache Manager ping-pong pattern):
+        // SSD hydration MUST stay exact 4 KiB (gain = 1.0x), while `streak` still climbs
+        // so the shared 512 KiB RAM cache absorbs HDD seeks.
+        let mut off4k = 0u64;
+        for step in 0..6u32 {
+            let (fid, s, len, _, streak) = eng.plan_and_register_flight_for_caller(
+                "probe_4k.pak",
+                off4k,
+                4096,
+                file_sz,
+                CALLER_ID_KERNEL_NULL,
+                file_sz - off4k,
+            );
+            assert_eq!((s, len), (off4k, 4096));
+            assert_eq!(streak, step);
+            release_flight(&eng, fid);
+            off4k += len;
+        }
+
+        // 2. Genuine larger sequential reads (64 KiB): SSD side ramps proportionally
+        // (`<= 2x req_len`, capped at `SSD_MAX_READAHEAD_BYTES` = 128 KiB).
         let expected: &[(u64, u64)] = &[
-            (0, 4 * 1024),                 // streak 0: exact 4K
-            (4 * 1024, 12 * 1024),         // streak 1: [4K, 16K)
-            (16 * 1024, 48 * 1024),        // streak 2: [16K, 64K) (exact 64K sparse boundary)
-            (64 * 1024, 128 * 1024),       // streak 3: [64K, 192K)
-            (192 * 1024, 256 * 1024),      // streak 4: [192K, 448K)
-            (448 * 1024, 256 * 1024),      // streak 5: [448K, 704K)
+            (0, 64 * 1024),                 // streak 0: exact 64K
+            (64 * 1024, 64 * 1024),         // streak 1: ramp cap 32K < 64K -> exact 64K
+            (128 * 1024, 64 * 1024),        // streak 2: ramp cap 64K -> exact 64K
+            (192 * 1024, 128 * 1024),       // streak 3: 2x 64K = 128K
+            (320 * 1024, 128 * 1024),       // streak 4: 2x 64K = 128K
         ];
 
         let mut offset = 0u64;
         for &(exp_start, exp_len) in expected {
-            eng.stats.requested_bytes.fetch_add(4096, Ordering::Relaxed);
-            let (fid, s, len) = eng.plan_and_register_flight("Ahri.wad.client", offset, 4096, file_sz);
+            eng.stats.requested_bytes.fetch_add(64 * 1024, Ordering::Relaxed);
+            let (fid, s, len) = eng.plan_and_register_flight("Ahri.wad.client", offset, 64 * 1024, file_sz);
             assert_eq!((s, len), (exp_start, exp_len));
             eng.stats.bytes_transferred.fetch_add(len, Ordering::Relaxed);
             release_flight(&eng, fid);
             offset = s + len;
         }
 
-        // All speculative tails except the final in-flight tail (252 KiB) were proven consumed!
+        // Streak 3's 64 KiB speculative tail was confirmed by Streak 4; Streak 4's tail is unconfirmed.
         let confirmed = eng.stats.speculative_confirmed_bytes.load(Ordering::Relaxed);
-        // Confirmed = 8K + 44K + 124K + 252K = 428 KiB
-        assert_eq!(confirmed, (8 + 44 + 124 + 252) * 1024);
-        // Raw ratio = 704K / 24K = 29.33x fewer CFAPI callbacks
-        assert!(eng.stats.raw_ratio() > 25.0);
-        // Effective WAF honestly accounts for the unconfirmed 252 KiB tail at stream end:
-        // 704K / (24K + 428K) = 704 / 452 = 1.557x (and approaches 1.00x over a full 200 MiB file!)
+        assert_eq!(confirmed, 64 * 1024);
         let eff_waf = eng.stats.waf();
-        assert!(eff_waf > 1.5 && eff_waf < 1.6, "unexpected effective WAF: {}", eff_waf);
+        assert!(eff_waf >= 1.0 && eff_waf < 1.25, "unexpected effective WAF: {}", eff_waf);
     }
 
     #[test]
@@ -1419,25 +1953,25 @@ mod tests {
         assert_eq!(eng.stats.seq_coalesced.load(Ordering::Relaxed), 0);
         assert_eq!(eng.stats.waf(), 1.0);
 
-        // 2. Soft TBW (>= 70%) caps slow-start ramp at 64 KiB
+        // 2. Soft TBW (>= 70%) caps SSD-side read-ahead at 64 KiB
         eng.tbw.record_ssd_write(700);
         assert_eq!(eng.tbw.level(), TbwLevel::Soft);
         let mut off = 0u64;
         for step in 0..5 {
-            let (fid, s, len) = eng.plan_and_register_flight("soft.wad", off, 4096, file_sz);
+            let (fid, s, len) = eng.plan_and_register_flight("soft.wad", off, 32 * 1024, file_sz);
             release_flight(&eng, fid);
             assert!(len <= SOFT_MAX_READAHEAD_BYTES, "step {} exceeded 64K Soft cap: {}", step, len);
             off = s + len;
         }
-        assert_eq!(off, 4 * 1024 + 12 * 1024 + 48 * 1024 + 64 * 1024 + 64 * 1024);
+        assert!(off >= 5 * 32 * 1024);
 
-        // 3. Hard TBW (>= 100%) locks all reads to exact 4 KiB even on contiguous streams
+        // 3. Hard TBW (>= 100%) locks all reads to exact req_len even on contiguous streams
         eng.tbw.record_ssd_write(300);
         assert_eq!(eng.tbw.level(), TbwLevel::Hard);
         for i in 0..4u64 {
-            let (fid, s, len) = eng.plan_and_register_flight("hard.wad", i * 4096, 4096, file_sz);
+            let (fid, s, len) = eng.plan_and_register_flight("hard.wad", i * 32 * 1024, 32 * 1024, file_sz);
             release_flight(&eng, fid);
-            assert_eq!((s, len), (i * 4096, 4096));
+            assert_eq!((s, len), (i * 32 * 1024, 32 * 1024));
         }
     }
 
@@ -1445,18 +1979,18 @@ mod tests {
     fn test_four_slot_concurrent_interleaved_streams() {
         let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
         let file_sz = 64 * 1024 * 1024;
-        // Two independent sequential streams interleaved inside the SAME file
+        // Two independent sequential 32 KiB streams interleaved inside the SAME file
         let mut off_a = 0u64;
         let mut off_b = 16 * 1024 * 1024;
 
-        let expected_lens = [4 * 1024, 12 * 1024, 48 * 1024, 128 * 1024, 256 * 1024];
+        let expected_lens = [32 * 1024, 32 * 1024, 64 * 1024, 64 * 1024];
         for &exp_len in &expected_lens {
-            let (fa, sa, la) = eng.plan_and_register_flight("multi.wad", off_a, 4096, file_sz);
+            let (fa, sa, la) = eng.plan_and_register_flight("multi.wad", off_a, 32 * 1024, file_sz);
             assert_eq!((sa, la), (off_a, exp_len));
             release_flight(&eng, fa);
             off_a += la;
 
-            let (fb, sb, lb) = eng.plan_and_register_flight("multi.wad", off_b, 4096, file_sz);
+            let (fb, sb, lb) = eng.plan_and_register_flight("multi.wad", off_b, 32 * 1024, file_sz);
             assert_eq!((sb, lb), (off_b, exp_len));
             release_flight(&eng, fb);
             off_b += lb;
@@ -1540,31 +2074,34 @@ mod tests {
         assert_eq!(top[2].process, "<kernel/null>");
 
         // Cross-process confirmed_spec_bytes must not leak across different callers
-        let (f1, _, l1, c1) = eng.plan_and_register_flight_for_caller(
+        let (f1, _, l1, c1, _) = eng.plan_and_register_flight_for_caller(
             "shared.wad",
             0,
-            4096,
+            16 * 1024,
             10 * 1024 * 1024,
             lol,
+            64 * 1024,
         );
         release_flight(&eng, f1);
         assert_eq!(c1, 0);
-        let (f2, _, l2, c2) = eng.plan_and_register_flight_for_caller(
+        let (f2, _, l2, c2, _) = eng.plan_and_register_flight_for_caller(
             "shared.wad",
             l1,
-            4096,
+            16 * 1024,
             10 * 1024 * 1024,
             lol,
+            64 * 1024,
         );
         release_flight(&eng, f2);
-        assert_eq!(c2, 0); // first chunk had 0 spec bytes, second chunk has 8 KiB spec bytes
-        // Different caller lands at exact end -> must NOT get lol's 8 KiB confirmed_spec_bytes
-        let (f3, _, _, c3) = eng.plan_and_register_flight_for_caller(
+        assert_eq!(c2, 0); // first chunk had 0 spec bytes, second chunk has 16 KiB spec bytes
+        // Different caller lands at exact end -> must NOT get lol's 16 KiB confirmed_spec_bytes
+        let (f3, _, _, c3, _) = eng.plan_and_register_flight_for_caller(
             "shared.wad",
             l1 + l2,
-            4096,
+            16 * 1024,
             10 * 1024 * 1024,
             svc_a,
+            64 * 1024,
         );
         release_flight(&eng, f3);
         assert_eq!(c3, 0);
@@ -1577,5 +2114,226 @@ mod tests {
         }
         let overflow_id = eng.intern_process(Some(99999), Some(r"C:\overflow_proc.exe"), None);
         assert_eq!(overflow_id, CALLER_ID_OTHER);
+    }
+
+    #[test]
+    fn test_queue_level_coalescing_merges_adjacent_same_file_jobs() {
+        let mk = |rel: &str, tk: i64, off: u64, len: u64, prio: u8| FetchJob {
+            rel_path: rel.to_string(),
+            connection_key: CF_CONNECTION_KEY(1),
+            transfer_key: tk,
+            request_key: 0,
+            required_offset: off,
+            required_len: len,
+            optional_len: 0,
+            submit_seq: off / 4096 + 1,
+            caller_id: CALLER_ID_KERNEL_NULL,
+            caller_pid: None,
+            priority_hint: prio,
+        };
+
+        let mut q = VecDeque::new();
+        q.push_back(mk("a.pak", 10, 4096, 4096, 1));
+        q.push_back(mk("other.pak", 20, 8192, 4096, 1)); // different file: must stay
+        q.push_back(mk("a.pak", 10, 8192, 4096, 1)); // contiguous
+        q.push_back(mk("a.pak", 10, 12288, 4096, 1)); // contiguous
+        q.push_back(mk("a.pak", 10, 16384, 4096, 1)); // contiguous
+        q.push_back(mk("a.pak", 10, 64 * 1024, 4096, 1)); // non-contiguous gap: must stay
+
+        let mut head = q.pop_front().unwrap();
+        let merged = FetchEngine::coalesce_queued_jobs(&mut head, &mut q);
+        assert_eq!(merged, 3);
+        assert_eq!(head.required_offset, 4096);
+        assert_eq!(head.required_len, 16384);
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].rel_path, "other.pak");
+        assert_eq!(q[1].required_offset, 64 * 1024);
+    }
+
+    #[test]
+    fn test_ram_read_cache_lru_and_gen_invalidation() {
+        // Budget = 2 chunks (1 MiB)
+        let mut cache = RamReadCache::new(2 * RAM_CHUNK_SIZE);
+        let c0 = Arc::new(vec![0xAAu8; RAM_CHUNK_SIZE as usize]);
+        let c1 = Arc::new(vec![0xBBu8; RAM_CHUNK_SIZE as usize]);
+        let c2 = Arc::new(vec![0xCCu8; RAM_CHUNK_SIZE as usize]);
+
+        cache.insert("a.pak".into(), 0, Arc::clone(&c0), 1);
+        cache.insert("a.pak".into(), 1, Arc::clone(&c1), 1);
+        assert_eq!(cache.total_bytes, 2 * RAM_CHUNK_SIZE);
+
+        // Touch chunk 0 so chunk 1 becomes LRU
+        assert_eq!(cache.get("a.pak", 0, 1).unwrap()[0], 0xAA);
+
+        // Inserting chunk 2 must evict chunk 1, keeping chunk 0 and chunk 2
+        cache.insert("a.pak".into(), 2, Arc::clone(&c2), 1);
+        assert_eq!(cache.total_bytes, 2 * RAM_CHUNK_SIZE);
+        assert!(cache.get("a.pak", 1, 1).is_none());
+        assert_eq!(cache.get("a.pak", 0, 1).unwrap()[0], 0xAA);
+        assert_eq!(cache.get("a.pak", 2, 1).unwrap()[0], 0xCC);
+
+        // Bumping handle_gen immediately rejects stale generation slabs
+        assert!(cache.get("a.pak", 0, 2).is_none());
+        assert_eq!(cache.total_bytes, RAM_CHUNK_SIZE);
+
+        cache.clear();
+        assert_eq!(cache.total_bytes, 0);
+    }
+
+    #[test]
+    fn test_no_cache_manager_ping_pong_amplification() {
+        // Exact replay of the `phase4_trace.txt` Gate 3B "left-foot-stepping-on-right-foot"
+        // feedback loop: on a 1 GiB file at offset 16 MiB, Windows Cache Manager / cldflt.sys
+        // sends an initial 64 KiB read followed by 42 consecutive 4 KiB probes landing at
+        // `last_xfer_end` with `OptionalLength` pointing all the way to EOF (~1 GiB).
+        //
+        // Invariants:
+        // 1. SSD-side loop gain on 4 KiB probes stays strictly 1.0x (exact 4096 B each,
+        //    zero speculative amplification, total probe transfer = 42 * 4 KiB = 168 KiB,
+        //    NOT 10.81 MiB).
+        // 2. `streak` still climbs so the shared 512 KiB RAM read-ahead cache absorbs HDD seeks.
+        // 3. `speculative_confirmed_bytes` and `readahead_bytes` stay 0 (no fake waf=1.01x).
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
+        let file_sz: u64 = 1024 * 1024 * 1024;
+        let start_off: u64 = 16 * 1024 * 1024;
+
+        let (fid0, s0, len0, c0, streak0) = eng.plan_and_register_flight_for_caller(
+            "world_1024mb.pak",
+            start_off,
+            64 * 1024,
+            file_sz,
+            3,
+            file_sz - start_off - 64 * 1024,
+        );
+        assert_eq!((s0, len0, c0, streak0), (start_off, 64 * 1024, 0, 0));
+        release_flight(&eng, fid0);
+
+        let mut cursor = s0 + len0;
+        let mut total_probe_xfer = 0u64;
+        let mut max_streak = 0u32;
+        for step in 1..=42u32 {
+            let (fid, s, len, conf, streak) = eng.plan_and_register_flight_for_caller(
+                "world_1024mb.pak",
+                cursor,
+                4096,
+                file_sz,
+                3,
+                file_sz - cursor - 4096,
+            );
+            assert_eq!(
+                (s, len, conf),
+                (cursor, 4096, 0),
+                "step {} amplified 4 KiB probe to {} B (ping-pong regression!)",
+                step,
+                len
+            );
+            max_streak = max_streak.max(streak);
+            total_probe_xfer += len;
+            release_flight(&eng, fid);
+            cursor = s + len;
+        }
+
+        assert_eq!(total_probe_xfer, 42 * 4096);
+        assert_eq!(max_streak, 42, "streak must keep climbing for RAM prefetch");
+        assert_eq!(eng.stats.readahead_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            eng.stats.speculative_confirmed_bytes.load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn test_priority_queue_and_anti_starvation() {
+        let mk = |rel: &str, prio: u8| FetchJob {
+            rel_path: rel.to_string(),
+            connection_key: CF_CONNECTION_KEY(1),
+            transfer_key: 1,
+            request_key: 0,
+            required_offset: 0,
+            required_len: 4096,
+            optional_len: 0,
+            submit_seq: 1,
+            caller_id: CALLER_ID_KERNEL_NULL,
+            caller_pid: None,
+            priority_hint: prio,
+        };
+        let mut st = SharedState {
+            high_queue: VecDeque::new(),
+            low_queue: VecDeque::new(),
+            high_streak: 0,
+            shutting_down: false,
+            seq_map: HashMap::new(),
+            path_stats: HashMap::new(),
+            in_flight: Vec::new(),
+            next_flight_id: 1,
+            event_seq: 1,
+            canceled_ranges: Vec::new(),
+        };
+        for i in 0..6 {
+            st.high_queue.push_back(mk(&format!("hi_{}.pak", i), 5));
+        }
+        st.low_queue.push_back(mk("lo_0.pak", 0));
+        st.low_queue.push_back(mk("lo_1.pak", 0));
+
+        // 4:1 anti-starvation: 4 high pops, then 1 low pop, then 2 remaining high pops, then 1 low pop
+        let mut order = Vec::new();
+        while let Some((j, _)) = FetchEngine::pop_next_job(&mut st) {
+            order.push(j.rel_path);
+        }
+        assert_eq!(
+            order,
+            vec![
+                "hi_0.pak", "hi_1.pak", "hi_2.pak", "hi_3.pak",
+                "lo_0.pak",
+                "hi_4.pak", "hi_5.pak",
+                "lo_1.pak",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_optional_len_zero_suppresses_streak1_readahead() {
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
+        let file_size = 16 * 1024 * 1024;
+
+        // First 16 KiB read -> streak 0, exact 16 KiB
+        let (f1, _, l1, _, s1) = eng.plan_and_register_flight_for_caller(
+            "opt.pak",
+            0,
+            16 * 1024,
+            file_size,
+            CALLER_ID_KERNEL_NULL,
+            0,
+        );
+        release_flight(&eng, f1);
+        assert_eq!(s1, 0);
+        assert_eq!(l1, 16 * 1024);
+
+        // Second contiguous 16 KiB read with optional_len == 0 -> streak 1,
+        // speculative read-ahead MUST be suppressed (stays exact 16 KiB).
+        let (f2, _, l2, _, s2) = eng.plan_and_register_flight_for_caller(
+            "opt.pak",
+            l1,
+            16 * 1024,
+            file_size,
+            CALLER_ID_KERNEL_NULL,
+            0,
+        );
+        release_flight(&eng, f2);
+        assert_eq!(s2, 1);
+        assert_eq!(l2, 16 * 1024, "optional_len == 0 must suppress streak-1 speculation");
+
+        // Third contiguous 16 KiB read -> streak 2 overrides optional_len == 0 and ramps up
+        let (f3, _, l3, _, s3) = eng.plan_and_register_flight_for_caller(
+            "opt.pak",
+            l1 + l2,
+            16 * 1024,
+            file_size,
+            CALLER_ID_KERNEL_NULL,
+            0,
+        );
+        release_flight(&eng, f3);
+        assert_eq!(s3, 2);
+        assert!(l3 > 16 * 1024, "streak >= 2 should ramp proportional speculation");
     }
 }

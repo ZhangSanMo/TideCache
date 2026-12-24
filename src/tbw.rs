@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Multi-stage SSD TBW protection level.
@@ -45,7 +46,7 @@ pub struct TbwBudget {
 
 impl TbwBudget {
     pub fn new(daily_limit_bytes: u64, state_file: Option<PathBuf>) -> Self {
-        Self::with_day_provider(daily_limit_bytes, state_file, Arc::new(current_utc_day))
+        Self::with_day_provider(daily_limit_bytes, state_file, Arc::new(current_local_day))
     }
 
     pub fn with_day_provider(
@@ -185,7 +186,15 @@ impl TbwBudget {
     }
 }
 
-fn current_utc_day() -> u64 {
+#[cfg(windows)]
+fn current_local_day() -> u64 {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let st = unsafe { GetLocalTime() };
+    (st.wYear as u64) * 10_000 + (st.wMonth as u64) * 100 + (st.wDay as u64)
+}
+
+#[cfg(not(windows))]
+fn current_local_day() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() / 86_400)

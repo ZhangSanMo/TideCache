@@ -34,10 +34,11 @@ pub struct CallbackContext {
 }
 
 impl CallbackContext {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cold_store: PathBuf,
         num_workers: usize,
-        random_align_kb: u64,
+        ram_cache_mb: u64,
         dirty_tracker: Arc<DirtyTracker>,
         access_tracker: Arc<AccessTracker>,
         rules: Arc<SharedRules>,
@@ -47,7 +48,7 @@ impl CallbackContext {
         let fetch_engine = FetchEngine::new(
             cold_store,
             num_workers,
-            random_align_kb,
+            ram_cache_mb,
             access_tracker,
             Arc::clone(&rules),
             tbw,

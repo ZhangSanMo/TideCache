@@ -205,11 +205,17 @@ impl Default for WritebackSection {
 #[serde(default)]
 pub struct ReconcileSection {
     pub interval_secs: u64,
+    /// Passive event-driven `ReadDirectoryChangesW` watcher on `cold_store` (default `true`).
+    /// Syncs external HDD edits/deletes automatically without polling or waking idle HDDs.
+    pub watch_cold_store: bool,
 }
 
 impl Default for ReconcileSection {
     fn default() -> Self {
-        Self { interval_secs: 0 }
+        Self {
+            interval_secs: 0,
+            watch_cold_store: true,
+        }
     }
 }
 
@@ -217,6 +223,9 @@ impl Default for ReconcileSection {
 #[serde(default)]
 pub struct CacheSection {
     pub max_cache_mb: u64,
+    /// Shared RAM read-ahead cache ceiling in MiB (0 = auto: clamp(total_ram / 64, 64, 512)).
+    /// Lazily allocated on sequential cold reads and pruned after idle TTL.
+    pub ram_cache_mb: u64,
     pub high_watermark: u8,
     pub low_watermark: u8,
     pub emergency_watermark: u8,
@@ -231,6 +240,7 @@ impl Default for CacheSection {
     fn default() -> Self {
         Self {
             max_cache_mb: 0,
+            ram_cache_mb: 0,
             high_watermark: 85,
             low_watermark: 70,
             emergency_watermark: 95,
@@ -313,7 +323,7 @@ impl TideConfig {
         self.logging.file = self.logging.file.take().map(expand_env_path);
     }
 
-    /// Resolve effective worker count (0 = auto: clamp(cores / 2, 2, 8)).
+    /// Resolve effective worker count (0 = auto: clamp(cores / 4, 2, 4), tuned for single-spindle HDD).
     pub fn effective_workers(&self) -> usize {
         if self.mount.workers > 0 {
             self.mount.workers
@@ -321,7 +331,32 @@ impl TideConfig {
             let cores = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(8);
-            (cores / 2).clamp(2, 8)
+            (cores / 4).clamp(2, 4)
+        }
+    }
+
+    /// Resolve effective shared RAM read-ahead cache ceiling in MiB.
+    /// `0` = auto-scale to `clamp(total_phys_ram / 64, 64, 512)` (e.g. 256 MiB on 16 GiB, 512 MiB on 32 GiB).
+    /// Lazily allocated on demand; explicit config allows up to 4096 MiB.
+    pub fn effective_ram_cache_mb(&self) -> u64 {
+        if self.cache.ram_cache_mb > 0 {
+            self.cache.ram_cache_mb.clamp(16, 4096)
+        } else {
+            #[cfg(windows)]
+            {
+                use windows::Win32::System::SystemInformation::{
+                    GlobalMemoryStatusEx, MEMORYSTATUSEX,
+                };
+                let mut status = MEMORYSTATUSEX {
+                    dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                    ..Default::default()
+                };
+                if unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok() && status.ullTotalPhys > 0 {
+                    let total_mb = status.ullTotalPhys / (1024 * 1024);
+                    return (total_mb / 64).clamp(64, 512);
+                }
+            }
+            128
         }
     }
 
