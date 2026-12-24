@@ -589,6 +589,10 @@ struct PrefetchQueue {
     /// `(rel_path, chunk_idx, file_size, expected_gen)`
     jobs: VecDeque<(String, u64, u64, u64)>,
     in_flight: HashSet<(String, u64)>,
+    /// The slab currently being read from HDD by `tidecache-prefetch`.
+    /// Workers wait on `prefetch_state.1` only when requesting this exact active slab,
+    /// eliminating duplicate HDD seeks without blocking behind unrelated queued slabs.
+    active_key: Option<(String, u64)>,
     shutting_down: bool,
 }
 
@@ -597,6 +601,7 @@ impl PrefetchQueue {
         Self {
             jobs: VecDeque::new(),
             in_flight: HashSet::new(),
+            active_key: None,
             shutting_down: false,
         }
     }
@@ -613,6 +618,11 @@ struct SharedState {
     seq_map: HashMap<String, SeqTracker>,
     /// Bounded per-path hydration stats for Top-N WAF/TBW attribution in diag-bundle.
     path_stats: HashMap<String, PathFetchAccum>,
+    /// Files currently being executed by a worker thread.
+    /// Guaranteeing at most 1 in-flight worker per `rel_path` prevents concurrent/out-of-order
+    /// `CfExecute` calls on the same file from hitting cldflt.sys's ~15.625 ms timer stall
+    /// while preserving full cross-file parallelism.
+    active_files: HashSet<String>,
     /// Active worker transfer ranges: (worker_slot_id, rel_path, start, end)
     in_flight: Vec<(u64, String, u64, u64)>,
     next_flight_id: u64,
@@ -674,6 +684,7 @@ impl FetchEngine {
                 shutting_down: false,
                 seq_map: HashMap::new(),
                 path_stats: HashMap::new(),
+                active_files: HashSet::new(),
                 in_flight: Vec::new(),
                 next_flight_id: 1,
                 event_seq: 1,
@@ -835,6 +846,7 @@ impl FetchEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        // Invalidate handles clears prefetch active_key and wakes any waiters safely
         {
             let mut pq = self
                 .prefetch_state
@@ -843,6 +855,7 @@ impl FetchEngine {
                 .unwrap_or_else(|e| e.into_inner());
             pq.jobs.clear();
             pq.in_flight.clear();
+            pq.active_key = None;
         }
         self.prefetch_state.1.notify_all();
         let (_, cv) = &*self.state;
@@ -915,26 +928,40 @@ impl FetchEngine {
         merged
     }
 
-    /// Pop the next job respecting `priority_hint` with a 4:1 anti-starvation ratio,
-    /// coalescing adjacent/overlapping same-file jobs from the same queue.
+    /// Pop the first job from `queue` whose `rel_path` is not currently active on another worker.
+    fn pop_eligible_from(
+        queue: &mut VecDeque<FetchJob>,
+        active_files: &mut HashSet<String>,
+    ) -> Option<(FetchJob, usize)> {
+        let idx = queue
+            .iter()
+            .position(|j| !active_files.contains(&j.rel_path))?;
+        let mut job = queue.remove(idx)?;
+        active_files.insert(job.rel_path.clone());
+        let merged = Self::coalesce_queued_jobs(&mut job, queue);
+        Some((job, merged))
+    }
+
+    /// Pop the next eligible job respecting `priority_hint` with a 4:1 anti-starvation ratio,
+    /// per-file exclusive serialization (`active_files`), and adjacent same-file coalescing.
     fn pop_next_job(guard: &mut SharedState) -> Option<(FetchJob, usize)> {
         let take_low_for_fairness = !guard.low_queue.is_empty() && guard.high_streak >= 4;
         if !guard.high_queue.is_empty() && !take_low_for_fairness {
-            guard.high_streak = guard.high_streak.saturating_add(1);
-            let mut job = guard.high_queue.pop_front()?;
-            let merged = Self::coalesce_queued_jobs(&mut job, &mut guard.high_queue);
-            Some((job, merged))
-        } else if let Some(mut job) = guard.low_queue.pop_front() {
-            guard.high_streak = 0;
-            let merged = Self::coalesce_queued_jobs(&mut job, &mut guard.low_queue);
-            Some((job, merged))
-        } else if let Some(mut job) = guard.high_queue.pop_front() {
-            guard.high_streak = guard.high_streak.saturating_add(1);
-            let merged = Self::coalesce_queued_jobs(&mut job, &mut guard.high_queue);
-            Some((job, merged))
-        } else {
-            None
+            if let Some(pair) = Self::pop_eligible_from(&mut guard.high_queue, &mut guard.active_files)
+            {
+                guard.high_streak = guard.high_streak.saturating_add(1);
+                return Some(pair);
+            }
         }
+        if let Some(pair) = Self::pop_eligible_from(&mut guard.low_queue, &mut guard.active_files) {
+            guard.high_streak = 0;
+            return Some(pair);
+        }
+        if let Some(pair) = Self::pop_eligible_from(&mut guard.high_queue, &mut guard.active_files) {
+            guard.high_streak = guard.high_streak.saturating_add(1);
+            return Some(pair);
+        }
+        None
     }
 
     /// Cancel queued FETCH_DATA jobs matching exact (TransferKey, offset, len) range,
@@ -1054,7 +1081,7 @@ impl FetchEngine {
         }
         let (plock, pcv) = &*self.prefetch_state;
         let mut pq = plock.lock().unwrap_or_else(|e| e.into_inner());
-        if pq.shutting_down || pq.jobs.len() >= 8 {
+        if pq.shutting_down || pq.jobs.len() >= 16 {
             return;
         }
         let key = (rel_path.to_string(), next_chunk_idx);
@@ -1080,6 +1107,7 @@ impl FetchEngine {
                         seen_gen = cur_gen;
                     }
                     if let Some(item) = pq.jobs.pop_front() {
+                        pq.active_key = Some((item.0.clone(), item.1));
                         break item;
                     }
                     if pq.shutting_down {
@@ -1161,6 +1189,10 @@ impl FetchEngine {
 
             let mut pq = plock.lock().unwrap_or_else(|e| e.into_inner());
             pq.in_flight.remove(&key);
+            if pq.active_key.as_ref() == Some(&key) {
+                pq.active_key = None;
+            }
+            pcv.notify_all();
         }
     }
 
@@ -1195,6 +1227,22 @@ impl FetchEngine {
                     .queue_coalesced
                     .fetch_add(merged_count as u64, Ordering::Relaxed);
             }
+            struct ActiveFileGuard<'a> {
+                state: &'a (Mutex<SharedState>, Condvar),
+                rel_path: String,
+            }
+            impl Drop for ActiveFileGuard<'_> {
+                fn drop(&mut self) {
+                    let (lock, cv) = self.state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.active_files.remove(&self.rel_path);
+                    cv.notify_all();
+                }
+            }
+            let _active_guard = ActiveFileGuard {
+                state: &*self.state,
+                rel_path: job.rel_path.clone(),
+            };
             if let Some(enq) = job.enqueued_at {
                 self.stats
                     .queue_wait_us
@@ -1534,6 +1582,33 @@ impl FetchEngine {
         )
     }
 
+    /// If `tidecache-prefetch` is actively reading `(rel_path, chunk_idx)` from HDD right now,
+    /// wait briefly for it to finish and populate `ram_cache` instead of issuing a duplicate seek.
+    fn wait_for_active_prefetch(&self, rel_path: &str, chunk_idx: u64, cur_gen: u64) -> Option<Arc<Vec<u8>>> {
+        let (plock, pcv) = &*self.prefetch_state;
+        let target = (rel_path.to_string(), chunk_idx);
+        let mut pq = plock.lock().unwrap_or_else(|e| e.into_inner());
+        if pq.active_key.as_ref() != Some(&target) || pq.shutting_down {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(25);
+        while pq.active_key.as_ref() == Some(&target) && !pq.shutting_down {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = pcv
+                .wait_timeout(pq, deadline.duration_since(now))
+                .unwrap_or_else(|e| e.into_inner());
+            pq = guard;
+        }
+        drop(pq);
+        self.ram_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(rel_path, chunk_idx, cur_gen)
+    }
+
     fn execute_fetch(
         &self,
         job: &FetchJob,
@@ -1649,12 +1724,17 @@ impl FetchEngine {
                 let t_src_start = Instant::now();
                 let src_kind: &'static str;
 
-                // Fast path: check shared RAM read-ahead cache (zero HDD seek, zero copy)
-                let cached_slab = self
+                // Fast path: check shared RAM read-ahead cache (zero HDD seek, zero copy).
+                // If miss and `tidecache-prefetch` is actively reading this exact slab right now,
+                // wait briefly to coalesce instead of issuing a competing HDD seek.
+                let mut cached_slab = self
                     .ram_cache
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .get(&job.rel_path, chunk_idx, cur_gen);
+                if cached_slab.is_none() && use_ram_prefetch {
+                    cached_slab = self.wait_for_active_prefetch(&job.rel_path, chunk_idx, cur_gen);
+                }
 
                 let (slab_hold, data_ptr, filled): (Option<Arc<Vec<u8>>>, *const u8, usize) =
                     if let Some(arc_slab) = cached_slab.filter(|s| in_chunk_off < s.len()) {
@@ -1735,15 +1815,20 @@ impl FetchEngine {
                         .fetch_add(src_us as u64, Ordering::Relaxed);
                 }
 
-                // Pipeline sequential cold streams: prefetch next 512 KiB slab from HDD into RAM
+                // Pipeline sequential cold streams: prefetch next 512 KiB slab(s) from HDD into RAM
                 // asynchronously *before* CfExecute blocks on the SSD write.
+                // Once streak >= 2 (confirmed sequential stream), keep 2 slabs (1 MiB) ahead so
+                // multi-slab 1 MiB reads overlap HDD I/O with CfExecute without stalling.
                 if use_ram_prefetch {
-                    self.enqueue_next_slab_prefetch(
-                        &job.rel_path,
-                        chunk_idx.saturating_add(1),
-                        file_size,
-                        cur_gen,
-                    );
+                    let depth: u64 = if streak >= 2 { 2 } else { 1 };
+                    for ahead in 1..=depth {
+                        self.enqueue_next_slab_prefetch(
+                            &job.rel_path,
+                            chunk_idx.saturating_add(ahead),
+                            file_size,
+                            cur_gen,
+                        );
+                    }
                 }
 
                 let t_cf_start = Instant::now();
@@ -2309,6 +2394,7 @@ mod tests {
             shutting_down: false,
             seq_map: HashMap::new(),
             path_stats: HashMap::new(),
+            active_files: HashSet::new(),
             in_flight: Vec::new(),
             next_flight_id: 1,
             event_seq: 1,
@@ -2380,5 +2466,101 @@ mod tests {
         release_flight(&eng, f3);
         assert_eq!(s3, 2);
         assert!(l3 > 16 * 1024, "streak >= 2 should ramp proportional speculation");
+    }
+
+    #[test]
+    fn test_per_file_serialization_preserves_cross_file_parallelism() {
+        let mk = |name: &str, off: u64, prio: u8| FetchJob {
+            rel_path: name.to_string(),
+            connection_key: CF_CONNECTION_KEY(1),
+            transfer_key: 1,
+            request_key: 0,
+            required_offset: off,
+            required_len: 4096,
+            optional_len: 0,
+            submit_seq: 1,
+            caller_id: CALLER_ID_KERNEL_NULL,
+            caller_pid: None,
+            priority_hint: prio,
+            enqueued_at: None,
+        };
+        let mut st = SharedState {
+            high_queue: VecDeque::new(),
+            low_queue: VecDeque::new(),
+            high_streak: 0,
+            shutting_down: false,
+            seq_map: HashMap::new(),
+            path_stats: HashMap::new(),
+            active_files: HashSet::new(),
+            in_flight: Vec::new(),
+            next_flight_id: 1,
+            event_seq: 1,
+            canceled_ranges: Vec::new(),
+        };
+        // Two jobs for file A (at disjoint offsets > 256 KiB so they don't coalesce), one for file B
+        st.high_queue.push_back(mk("a.pak", 0, 5));
+        st.high_queue.push_back(mk("a.pak", 1024 * 1024, 5));
+        st.high_queue.push_back(mk("b.pak", 0, 5));
+
+        // Worker 1 picks up a.pak
+        let (j1, _) = FetchEngine::pop_next_job(&mut st).expect("worker 1 should get a.pak");
+        assert_eq!(j1.rel_path, "a.pak");
+        assert!(st.active_files.contains("a.pak"));
+
+        // Worker 2 skips the second a.pak job and picks up b.pak (cross-file parallelism)
+        let (j2, _) = FetchEngine::pop_next_job(&mut st).expect("worker 2 should skip a.pak and get b.pak");
+        assert_eq!(j2.rel_path, "b.pak");
+        assert!(st.active_files.contains("b.pak"));
+
+        // Worker 3 gets None while a.pak is still active (strict per-file serialization)
+        assert!(FetchEngine::pop_next_job(&mut st).is_none());
+
+        // Once worker 1 finishes a.pak, the second a.pak job becomes eligible immediately
+        st.active_files.remove(&j1.rel_path);
+        let (j3, _) = FetchEngine::pop_next_job(&mut st).expect("second a.pak job should run after release");
+        assert_eq!(j3.rel_path, "a.pak");
+        assert_eq!(j3.required_offset, 1024 * 1024);
+    }
+
+    #[test]
+    fn test_prefetch_active_key_coordination_and_wakeup() {
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 16);
+        let cur_gen = eng.handle_gen.load(Ordering::Acquire);
+        let key = ("pref.pak".to_string(), 3u64);
+
+        // When active_key does NOT match, wait returns immediately with None
+        let t0 = Instant::now();
+        assert!(eng.wait_for_active_prefetch("pref.pak", 3, cur_gen).is_none());
+        assert!(t0.elapsed() < Duration::from_millis(10));
+
+        // Simulate tidecache-prefetch actively reading (pref.pak, 3) and populating ram_cache
+        // (make_test_engine calls shutdown(), so reset shutting_down for the simulated active state)
+        {
+            let mut pq = eng.prefetch_state.0.lock().unwrap();
+            pq.shutting_down = false;
+            pq.active_key = Some(key.clone());
+            pq.in_flight.insert(key.clone());
+        }
+        let eng_bg = Arc::clone(&eng);
+        let key_bg = key.clone();
+        let bg = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(8));
+            let slab = Arc::new(vec![0xABu8; 64]);
+            eng_bg
+                .ram_cache
+                .lock()
+                .unwrap()
+                .insert("pref.pak".to_string(), 3, slab, cur_gen);
+            let mut pq = eng_bg.prefetch_state.0.lock().unwrap();
+            pq.in_flight.remove(&key_bg);
+            pq.active_key = None;
+            eng_bg.prefetch_state.1.notify_all();
+        });
+
+        let got = eng.wait_for_active_prefetch("pref.pak", 3, cur_gen);
+        bg.join().unwrap();
+        let data = got.expect("wait_for_active_prefetch must return the slab inserted by prefetcher");
+        assert_eq!(data.len(), 64);
+        assert_eq!(data[0], 0xAB);
     }
 }

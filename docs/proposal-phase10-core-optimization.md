@@ -33,7 +33,7 @@ Phases 1–9 established a working, crash-safe CFAPI tiering engine. However, co
   - **7/7 CFAPI suites PASS** (`phase1/2/4/5/6/7/8`, `cargo test` **49/49**, `ui` **12/12**, `cargo build --release` 0 warnings).
   - `phase2-test` Gate 4 caught `queue_coalesced` incrementing `seq_coalesced` under Hard TBW (`18 -> 19`); split into dedicated `queue_coalesced` (`q_coalesced`) counter and re-verified (`seq_coalesced=19 -> 19`, `q_coalesced=2`, PASS).
   - `phase4-test` Gate 3B: **`before=8.00 MiB -> after=4.00 MiB`** (**0 B overshoot**), `region_evicted=1`, `waf=1.00x`, `ram_hits=156`, offline hot Region 1 verified byte-exact.
-  - `bench` with async `tidecache-prefetch`: `ram_hit_bytes` rose **`8.3 MB -> 56.7 MB` (6.8×)**, `4K Random` Hot P50 **`0.414 ms -> 0.210 ms`**, `4T Mixed` Cold `4.3 -> 4.5 MB/s`, `waf=1.00x`, 0 checksum errors. `1M Seq` Cold stayed at `~53 MB/s` (`P50 14.5 ms`), proving the remaining ceiling is `cldflt.sys`/`CfExecute` synchronous kernel round-trip latency rather than HDD read latency.
+  - `bench` follow-up (Session 3, `TIDECACHE_TRACE_TIMING=1`): the initial `~53 MB/s` (`P50 14.5 ms`) `1M Seq Cold` plateau was **not** single-thread `CfExecute` latency—it was same-file concurrent/out-of-order `CfExecute` hitting Windows' `15.625 ms` timer tick. Adding `active_files` per-file serialization + `PrefetchQueue.active_key` dedup + adaptive 2-slab prefetch (`streak >= 2`) restored `1M Seq Cold` to **`191.4 MB/s` (`100.0%` of raw HDD)**, cut worker HDD misses **`128 -> 1`** (`99.5%` RAM hit, `71.20 MB` global `ram_hit_bytes`), lifted `4T Mixed Hot` **`21.0 -> 291.4 MB/s`**, kept `waf=1.00x`, and passed `cargo test --lib` (`52/52`) + all `7/7` CFAPI suites. Details and invariants: `docs/cfapi-gotchas.md`.
 
 ---
 

@@ -289,6 +289,11 @@ struct BenchMount {
 impl BenchMount {
     fn spawn(exe: &Path, cold_store: &Path, sync_root: &Path, stop_file: PathBuf) -> Result<Self> {
         let _ = fs::remove_file(&stop_file);
+        let workers = std::env::var("TIDECACHE_BENCH_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&w| w >= 1 && w <= 8)
+            .unwrap_or(4);
         let child = Command::new(exe)
             .arg("mount")
             .arg("--cold-store")
@@ -296,7 +301,7 @@ impl BenchMount {
             .arg("--sync-root")
             .arg(sync_root)
             .arg("--workers")
-            .arg("4")
+            .arg(workers.to_string())
             .arg("--stop-file")
             .arg(&stop_file)
             .stdout(Stdio::inherit())

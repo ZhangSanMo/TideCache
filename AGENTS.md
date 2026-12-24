@@ -14,7 +14,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 
 ## Context pointers
 
-- **CFAPI & Win32 gotchas** — read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) before changing Cloud Files calls, `CANCEL_FETCH_DATA` ordering, placeholder attributes (`NOT_CONTENT_INDEXED`), sparse-unit WAF accounting, `FILE_FLAG_NO_BUFFERING` I/O, or `Cargo.toml` dependencies under `x86_64-pc-windows-gnu`.
+- **CFAPI & Win32 gotchas** — read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) before changing Cloud Files calls, per-file `CfExecute` serialization (`active_files`), `PrefetchQueue.active_key` dedup, `CANCEL_FETCH_DATA` ordering, placeholder attributes (`NOT_CONTENT_INDEXED`), sparse-unit WAF accounting, `FILE_FLAG_NO_BUFFERING` I/O, or `Cargo.toml` dependencies under `x86_64-pc-windows-gnu`.
 - **Cross-module invariants** — read [`docs/architecture.md`](docs/architecture.md) before changing hydration, write-back timestamps, live reconcile, region/Ghost S3-FIFO eviction, Pin rules, tiered TBW throttling, IPC/discovery, `cold_store_health`, or `reload-rules` semantics.
 - **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase or checking verified acceptance metrics and known test timing caveats.
 - **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, CLI (`tidecache-cli.exe`), tray daemon (`tidecache-tray.exe`), or isolated `iced` UI (`tidecache-ui.exe`).
