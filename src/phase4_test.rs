@@ -296,8 +296,8 @@ pub fn run_phase4_test(sandbox_dir: &Path) -> Result<()> {
     fs::write(
         &rules_path,
         r#"
-[never_cache]
-extensions = ["nocache"]
+[pin]
+extensions = ["sav"]
 "#,
     )?;
 
@@ -361,12 +361,11 @@ extensions = ["nocache"]
         println!("[P4 Gate 1] PASS - Writeback preserved LastWriteTime; reconcile updated=0 and hot SSD data retained");
 
         // ============================================================
-        // Gate 2: Adaptive 4K/16K Alignment WAF & NOT_CONTENT_INDEXED
+        // Gate 2: Adaptive 4K Alignment WAF & NOT_CONTENT_INDEXED
         // ============================================================
-        println!("[P4 Gate 2] Testing adaptive 4K/16K alignment WAF & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED...");
+        println!("[P4 Gate 2] Testing adaptive 4K alignment WAF & FILE_ATTRIBUTE_NOT_CONTENT_INDEXED...");
         prepare_sync_root(&p4_cold, &sync_root)?;
         {
-            let sync_nc = sync_root.join("stream.nocache");
             let sync_norm = sync_root.join("file_a.bin");
 
             // Check FILE_ATTRIBUTE_NOT_CONTENT_INDEXED on placeholder
@@ -382,7 +381,7 @@ extensions = ["nocache"]
                 "--rules-file".into(),
                 rules_path.to_string_lossy().to_string(),
                 "--random-align-kb".into(),
-                "16".into(),
+                "4".into(),
             ];
             let mount = P4Mount::spawn(
                 &exe,
@@ -394,19 +393,7 @@ extensions = ["nocache"]
                 &args,
             )?;
 
-            // 8 scattered 4 KiB unbuffered reads (512 KiB apart) on NeverCache -> should transfer ~32 KiB (4K exact align)
-            for i in 0..8u64 {
-                let off = i * 512 * 1024;
-                let got = read_unbuffered_4k(&sync_nc, off)?;
-                let exp = read_unbuffered_4k(&p4_cold.join("stream.nocache"), off)?;
-                if got != exp {
-                    bail!("Gate 2 FAILED: NeverCache 4K read mismatch at {}", off);
-                }
-            }
-            let snap_nc = mount.trigger_evict()?;
-            let tbw_nc = parse_kv_u64(&snap_nc, "tbw_written").unwrap_or(u64::MAX);
-
-            // 8 scattered 4 KiB unbuffered reads (512 KiB apart) on Normal (16 KiB align) -> should transfer ~128 KiB (vs 512 KiB before!)
+            // 8 scattered 4 KiB unbuffered reads (512 KiB apart) -> should transfer ~32 KiB (4K exact align)
             for i in 0..8u64 {
                 let off = i * 512 * 1024;
                 let got = read_unbuffered_4k(&sync_norm, off)?;
@@ -416,69 +403,26 @@ extensions = ["nocache"]
                 }
             }
             let snap_norm = mount.trigger_evict()?;
-            let tbw_total = parse_kv_u64(&snap_norm, "tbw_written").unwrap_or(u64::MAX);
-            let tbw_norm = tbw_total.saturating_sub(tbw_nc);
+            let tbw_norm = parse_kv_u64(&snap_norm, "tbw_written").unwrap_or(u64::MAX);
             println!(
-                "[P4 Gate 2] 8x4K random reads actual CfExecute SSD transfer: NeverCache={} KiB (WAF {:.2}x), Normal(16K align)={} KiB (WAF {:.2}x) | old 64K align would be 512 KiB each",
-                tbw_nc / 1024,
-                tbw_nc as f64 / (32.0 * 1024.0),
+                "[P4 Gate 2] 8x4K random reads actual CfExecute SSD transfer: {} KiB (WAF {:.2}x) | old 64K align would be 512 KiB",
                 tbw_norm / 1024,
                 tbw_norm as f64 / (32.0 * 1024.0),
             );
-            if tbw_nc > 64 * 1024 || tbw_norm > 192 * 1024 {
+            if tbw_norm > 64 * 1024 {
                 bail!(
-                    "Gate 2 FAILED: transfer WAF too high! tbw_nc={} B (expected <=64 KiB), tbw_norm={} B (expected <=192 KiB)",
-                    tbw_nc, tbw_norm
+                    "Gate 2 FAILED: transfer WAF too high! tbw_norm={} B (expected <=64 KiB)",
+                    tbw_norm
                 );
             }
             mount.stop_gracefully()?;
         }
-        println!("[P4 Gate 2] PASS - NeverCache 4K exact align, Normal 16K align (vs 64K before), NOT_CONTENT_INDEXED set");
+        println!("[P4 Gate 2] PASS - 4K exact align (vs 64K before), NOT_CONTENT_INDEXED set");
 
         // ============================================================
-        // Gate 3: Proactive NeverCache Idle Dehydration + 1 GiB Region Partial Dehydration
+        // Gate 3: 1 GiB Region Partial Dehydration
         // ============================================================
-        println!("[P4 Gate 3] Testing proactive NeverCache idle dehydration & 1 GiB partial region dehydration...");
-        // 3A: NeverCache proactive idle reclamation with max_cache_mb = 0
-        prepare_sync_root(&p4_cold, &sync_root)?;
-        {
-            let args = vec![
-                "--max-cache-mb".into(),
-                "0".into(),
-                "--never-cache-idle-secs".into(),
-                "2".into(),
-                "--rules-file".into(),
-                rules_path.to_string_lossy().to_string(),
-            ];
-            let mount = P4Mount::spawn(
-                &exe,
-                &p4_cold,
-                &sync_root,
-                stop_file.clone(),
-                evict_trig.clone(),
-                rec_trig.clone(),
-                &args,
-            )?;
-
-            let sync_nc = sync_root.join("stream.nocache");
-            let _ = sha256_file(&sync_nc)?;
-            let phys_before = get_compressed_file_size(&sync_nc)?;
-            if phys_before == 0 {
-                bail!("Gate 3A FAILED: stream.nocache was not hydrated");
-            }
-            thread::sleep(Duration::from_millis(2300));
-            let res = mount.trigger_evict()?;
-            println!("[P4 Gate 3A] NeverCache idle evict: {}", res);
-            let phys_after = get_compressed_file_size(&sync_nc)?;
-            let nc_evicted = parse_kv_u64(&res, "nc_idle_evicted").unwrap_or(0);
-            if nc_evicted < 1 || phys_after != 0 {
-                bail!(
-                    "Gate 3A FAILED: NeverCache did not proactively dehydrate (nc_idle_evicted={}, phys_after={})",
-                    nc_evicted, phys_after
-                );
-            }
-            mount.stop_gracefully()?;
-        }
+        println!("[P4 Gate 3] Testing 1 GiB partial region dehydration...");
 
         // 3B: 1 GiB file region-level partial dehydration (keep Hot Region 1, evict Cold Region 4)
         prepare_sync_root(&cold_store, &sync_root)?;
@@ -547,7 +491,7 @@ extensions = ["nocache"]
                 bail!("Gate 3B FAILED: offline hot region SHA-256 mismatch!");
             }
         }
-        println!("[P4 Gate 3] PASS - NeverCache proactively reclaimed & 1 GiB cold region evicted while hot region stayed offline-readable");
+        println!("[P4 Gate 3] PASS - 1 GiB cold region evicted while hot region stayed offline-readable");
 
         // ============================================================
         // Gate 4: S3-FIFO Ghost Queue Promotion + HDD Heat Persistence Across Restart

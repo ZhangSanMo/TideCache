@@ -84,8 +84,6 @@ struct InstanceDiscovery {
 struct RulesSummary {
     pin_extensions: Vec<String>,
     pin_paths: Vec<String>,
-    never_cache_extensions: Vec<String>,
-    never_cache_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -136,6 +134,10 @@ struct StatusSnapshot {
     config_file: Option<String>,
     #[serde(default)]
     can_restart: bool,
+    #[serde(default)]
+    log_level: String,
+    #[serde(default)]
+    profile: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -163,8 +165,6 @@ struct RulesEditor {
     loaded_from: String,
     pin_ext: String,
     pin_paths: String,
-    nc_ext: String,
-    nc_paths: String,
     error: Option<String>,
 }
 
@@ -174,15 +174,9 @@ struct ConfigEditor {
     loaded_from: String,
     cold_store: String,
     sync_root: String,
-    max_cache_mb: String,
-    daily_budget_mb: String,
-    low_watermark: String,
-    high_watermark: String,
-    emergency_watermark: String,
-    min_residency_secs: String,
-    never_cache_idle_secs: String,
-    evict_interval_secs: String,
-    log_level: String,
+    profile: String,
+    max_cache_gb: String,
+    daily_budget_gb: String,
     error: Option<String>,
 }
 
@@ -231,22 +225,16 @@ enum Message {
     // Rules editor
     PinExtChanged(String),
     PinPathsChanged(String),
-    NcExtChanged(String),
-    NcPathsChanged(String),
+    ApplyPinPreset(&'static str),
     SaveAndReloadRules,
     ReloadRulesFromDisk,
-    // Config editor
+    // Config editor (streamlined)
     CfgColdStoreChanged(String),
     CfgSyncRootChanged(String),
-    CfgMaxCacheChanged(String),
-    CfgTbwBudgetChanged(String),
-    CfgLowWmChanged(String),
-    CfgHighWmChanged(String),
-    CfgEmergWmChanged(String),
-    CfgMinResChanged(String),
-    CfgNcIdleChanged(String),
-    CfgEvictIntChanged(String),
-    CfgLogLevelChanged(String),
+    CfgProfileSelected(&'static str),
+    CfgMaxCacheGbChanged(String),
+    CfgTbwBudgetGbChanged(String),
+    ToggleRuntimeDebugLog,
     SaveConfig,
     SaveAndRestartConfig,
     ReloadConfigFromDisk,
@@ -376,7 +364,7 @@ fn parse_and_validate_paths(
         {
             return Err(lang.err_illegal_path(label, tok));
         }
-        let norm = tok.replace('\\', "/").trim_start_matches('/').to_string();
+        let norm = tok.replace('\\', "/").trim_matches('/').to_string();
         if norm.is_empty() {
             return Err(lang.err_empty_path(label, tok));
         }
@@ -392,8 +380,6 @@ fn parse_and_validate_paths(
 struct ValidatedRules {
     pin_ext: Vec<String>,
     pin_paths: Vec<String>,
-    nc_ext: Vec<String>,
-    nc_paths: Vec<String>,
 }
 
 fn validate_rules_editor(ed: &RulesEditor, lang: Lang) -> Result<ValidatedRules, String> {
@@ -402,39 +388,13 @@ fn validate_rules_editor(ed: &RulesEditor, lang: Lang) -> Result<ValidatedRules,
         &ed.pin_ext,
         lang,
     )?;
-    let nc_ext = parse_and_validate_extensions(
-        lang.tr("[never_cache] extensions", "[never_cache] 不缓存扩展名"),
-        &ed.nc_ext,
-        lang,
-    )?;
     let pin_paths = parse_and_validate_paths(
         lang.tr("[pin] paths", "[pin] 常驻路径"),
         &ed.pin_paths,
         lang,
     )?;
-    let nc_paths = parse_and_validate_paths(
-        lang.tr("[never_cache] paths", "[never_cache] 不缓存路径"),
-        &ed.nc_paths,
-        lang,
-    )?;
 
-    for e in &pin_ext {
-        if nc_ext.contains(e) {
-            return Err(lang.err_conflict_ext(e));
-        }
-    }
-    for p in &pin_paths {
-        if nc_paths.contains(p) {
-            return Err(lang.err_conflict_path(p));
-        }
-    }
-
-    Ok(ValidatedRules {
-        pin_ext,
-        pin_paths,
-        nc_ext,
-        nc_paths,
-    })
+    Ok(ValidatedRules { pin_ext, pin_paths })
 }
 
 fn format_csv_list(items: &[String]) -> String {
@@ -468,8 +428,6 @@ fn load_rules_into_editor(path: &Path, fallback: &RulesSummary) -> RulesEditor {
                 loaded_from: path.display().to_string(),
                 pin_ext: format_csv_list(&get_arr("pin", "extensions")),
                 pin_paths: format_csv_list(&get_arr("pin", "paths")),
-                nc_ext: format_csv_list(&get_arr("never_cache", "extensions")),
-                nc_paths: format_csv_list(&get_arr("never_cache", "paths")),
                 error: None,
             };
         }
@@ -479,8 +437,6 @@ fn load_rules_into_editor(path: &Path, fallback: &RulesSummary) -> RulesEditor {
         loaded_from: path.display().to_string(),
         pin_ext: format_csv_list(&fallback.pin_extensions),
         pin_paths: format_csv_list(&fallback.pin_paths),
-        nc_ext: format_csv_list(&fallback.never_cache_extensions),
-        nc_paths: format_csv_list(&fallback.never_cache_paths),
         error: None,
     }
 }
@@ -490,16 +446,38 @@ fn write_rules_toml(path: &Path, vr: &ValidatedRules) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {}", e))?;
     }
     let body = format!(
-        "[pin]\nextensions = {}\npaths = {}\n\n[never_cache]\nextensions = {}\npaths = {}\n",
+        "[pin]\nextensions = {}\npaths = {}\n",
         format_toml_array(&vr.pin_ext),
         format_toml_array(&vr.pin_paths),
-        format_toml_array(&vr.nc_ext),
-        format_toml_array(&vr.nc_paths),
     );
     body.parse::<toml::Value>()
         .map_err(|e| format!("invalid TOML generated: {}", e))?;
     std::fs::write(path, body).map_err(|e| format!("write rules.toml failed: {}", e))?;
     Ok(())
+}
+
+fn mb_to_gb_string(mb: u64) -> String {
+    if mb == 0 {
+        "0".into()
+    } else {
+        ((mb + 512) / 1024).max(1).to_string()
+    }
+}
+
+fn normalize_profile_key(s: &str) -> &'static str {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "performance" | "perf" | "fast" => "performance",
+        "eco" | "saver" | "strict" | "tbw" => "eco",
+        _ => "balanced",
+    }
+}
+
+fn profile_defaults(profile: &str) -> (u64 /* tbw_gb */, i64 /* min_res_secs */) {
+    match normalize_profile_key(profile) {
+        "performance" => (50, 60),
+        "eco" => (10, 240),
+        _ => (20, 120),
+    }
 }
 
 fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> ConfigEditor {
@@ -508,30 +486,23 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
         loaded_from: path.display().to_string(),
         cold_store: status.map(|s| s.cold_store.clone()).unwrap_or_default(),
         sync_root: status.map(|s| s.sync_root.clone()).unwrap_or_default(),
-        max_cache_mb: status
-            .map(|s| (s.max_cache_bytes / (1024 * 1024)).to_string())
-            .unwrap_or_else(|| "51200".into()),
-        daily_budget_mb: status
-            .map(|s| (s.tbw_daily_limit_bytes / (1024 * 1024)).to_string())
-            .unwrap_or_else(|| "20480".into()),
-        low_watermark: status
-            .map(|s| s.low_watermark_pct.to_string())
-            .unwrap_or_else(|| "70".into()),
-        high_watermark: status
-            .map(|s| s.high_watermark_pct.to_string())
-            .unwrap_or_else(|| "85".into()),
-        emergency_watermark: status
-            .map(|s| s.emergency_watermark_pct.to_string())
-            .unwrap_or_else(|| "95".into()),
-        min_residency_secs: "120".into(),
-        never_cache_idle_secs: "30".into(),
-        evict_interval_secs: "10".into(),
-        log_level: "info".into(),
+        profile: status
+            .map(|s| normalize_profile_key(&s.profile).to_string())
+            .unwrap_or_else(|| "balanced".into()),
+        max_cache_gb: status
+            .map(|s| mb_to_gb_string(s.max_cache_bytes / (1024 * 1024)))
+            .unwrap_or_else(|| "50".into()),
+        daily_budget_gb: status
+            .map(|s| mb_to_gb_string(s.tbw_daily_limit_bytes / (1024 * 1024)))
+            .unwrap_or_else(|| "20".into()),
         error: None,
     };
 
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(val) = raw.parse::<toml::Value>() {
+            if let Some(v) = val.get("profile").and_then(|x| x.as_str()) {
+                ed.profile = normalize_profile_key(v).to_string();
+            }
             if let Some(v) = val.get("mount").and_then(|c| c.get("cold_store")).and_then(|x| x.as_str()) {
                 ed.cold_store = v.to_string();
             }
@@ -539,31 +510,10 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
                 ed.sync_root = v.to_string();
             }
             if let Some(v) = val.get("cache").and_then(|c| c.get("max_cache_mb")).and_then(|x| x.as_integer()) {
-                ed.max_cache_mb = v.to_string();
-            }
-            if let Some(v) = val.get("cache").and_then(|c| c.get("low_watermark")).and_then(|x| x.as_integer()) {
-                ed.low_watermark = v.to_string();
-            }
-            if let Some(v) = val.get("cache").and_then(|c| c.get("high_watermark")).and_then(|x| x.as_integer()) {
-                ed.high_watermark = v.to_string();
-            }
-            if let Some(v) = val.get("cache").and_then(|c| c.get("emergency_watermark")).and_then(|x| x.as_integer()) {
-                ed.emergency_watermark = v.to_string();
-            }
-            if let Some(v) = val.get("cache").and_then(|c| c.get("min_residency_secs")).and_then(|x| x.as_integer()) {
-                ed.min_residency_secs = v.to_string();
-            }
-            if let Some(v) = val.get("cache").and_then(|c| c.get("never_cache_idle_secs")).and_then(|x| x.as_integer()) {
-                ed.never_cache_idle_secs = v.to_string();
-            }
-            if let Some(v) = val.get("cache").and_then(|c| c.get("evict_interval_secs")).and_then(|x| x.as_integer()) {
-                ed.evict_interval_secs = v.to_string();
+                ed.max_cache_gb = mb_to_gb_string(v.max(0) as u64);
             }
             if let Some(v) = val.get("tbw").and_then(|c| c.get("daily_budget_mb")).and_then(|x| x.as_integer()) {
-                ed.daily_budget_mb = v.to_string();
-            }
-            if let Some(v) = val.get("logging").and_then(|c| c.get("level")).and_then(|x| x.as_str()) {
-                ed.log_level = v.to_string();
+                ed.daily_budget_gb = mb_to_gb_string(v.max(0) as u64);
             }
         }
     }
@@ -571,47 +521,23 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
 }
 
 fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
-    let parse_u64 = |label: &str, s: &str| -> Result<i64, String> {
-        let v: u64 = s
-            .trim()
-            .parse()
-            .map_err(|_| format!("{} must be a non-negative integer", label))?;
-        Ok(v as i64)
+    let parse_u64 = |label: &str, s: &str| -> Result<u64, String> {
+        s.trim()
+            .parse::<u64>()
+            .map_err(|_| format!("{} must be a non-negative integer", label))
     };
-    let max_cache_mb = parse_u64("Max Cache (MiB)", &ed.max_cache_mb)?;
-    let daily_budget_mb = parse_u64("Daily TBW Budget (MiB)", &ed.daily_budget_mb)?;
-    let low = parse_u64("Low Watermark (%)", &ed.low_watermark)?;
-    let high = parse_u64("High Watermark (%)", &ed.high_watermark)?;
-    let emerg = parse_u64("Emergency Watermark (%)", &ed.emergency_watermark)?;
-    let min_res = parse_u64("Min Residency (s)", &ed.min_residency_secs)?;
-    let nc_idle = parse_u64("NeverCache Idle (s)", &ed.never_cache_idle_secs)?;
-    let evict_int = parse_u64("Evict Interval (s)", &ed.evict_interval_secs)?;
+    let max_cache_gb = parse_u64("Max Cache (GB)", &ed.max_cache_gb)?;
+    let daily_budget_gb = parse_u64("Daily TBW Budget (GB)", &ed.daily_budget_gb)?;
 
-    if max_cache_mb != 0 && !(16..=16_777_216).contains(&max_cache_mb) {
-        return Err("Max Cache (MiB) must be 0 (unlimited) or between 16 and 16777216".into());
+    if max_cache_gb != 0 && !(1..=16_384).contains(&max_cache_gb) {
+        return Err("Max Cache (GB) must be 0 (unlimited) or between 1 and 16384".into());
     }
-    if daily_budget_mb != 0 && !(16..=16_777_216).contains(&daily_budget_mb) {
-        return Err("Daily TBW Budget (MiB) must be 0 (unlimited) or between 16 and 16777216".into());
+    if daily_budget_gb != 0 && !(1..=16_384).contains(&daily_budget_gb) {
+        return Err("Daily TBW Budget (GB) must be 0 (unlimited) or between 1 and 16384".into());
     }
-    if !(1 <= low && low < high && high <= emerg && emerg <= 100) {
-        return Err(format!(
-            "Watermarks must satisfy 1 <= low < high <= emergency <= 100 (got {}/{}/{})",
-            low, high, emerg
-        ));
-    }
-    if min_res > 604_800 {
-        return Err("Min Residency (s) must be <= 604800 (7 days)".into());
-    }
-    if nc_idle > 86_400 {
-        return Err("NeverCache Idle (s) must be <= 86400 (1 day)".into());
-    }
-    if !(1..=3600).contains(&evict_int) {
-        return Err("Evict Interval (s) must be between 1 and 3600".into());
-    }
-    let lvl = ed.log_level.trim().to_ascii_lowercase();
-    if !matches!(lvl.as_str(), "off" | "error" | "warn" | "info" | "debug") {
-        return Err("Log Level must be one of: off, error, warn, info, debug".into());
-    }
+
+    let profile_key = normalize_profile_key(&ed.profile);
+    let (_, profile_min_res) = profile_defaults(profile_key);
 
     let mut root: toml::Value = if path.exists() {
         let raw = std::fs::read_to_string(path)
@@ -636,6 +562,7 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
             .unwrap()
     }
 
+    tbl.insert("profile".into(), toml::Value::String(profile_key.to_string()));
     {
         let mount = ensure_table(tbl, "mount");
         let cs = ed.cold_store.trim();
@@ -649,21 +576,19 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
     }
     {
         let cache = ensure_table(tbl, "cache");
-        cache.insert("max_cache_mb".into(), toml::Value::Integer(max_cache_mb));
-        cache.insert("low_watermark".into(), toml::Value::Integer(low));
-        cache.insert("high_watermark".into(), toml::Value::Integer(high));
-        cache.insert("emergency_watermark".into(), toml::Value::Integer(emerg));
-        cache.insert("min_residency_secs".into(), toml::Value::Integer(min_res));
-        cache.insert("never_cache_idle_secs".into(), toml::Value::Integer(nc_idle));
-        cache.insert("evict_interval_secs".into(), toml::Value::Integer(evict_int));
+        cache.insert(
+            "max_cache_mb".into(),
+            toml::Value::Integer((max_cache_gb * 1024) as i64),
+        );
+        cache.insert("min_residency_secs".into(), toml::Value::Integer(profile_min_res));
+        cache.remove("never_cache_idle_secs");
     }
     {
         let tbw = ensure_table(tbl, "tbw");
-        tbw.insert("daily_budget_mb".into(), toml::Value::Integer(daily_budget_mb));
-    }
-    {
-        let logging = ensure_table(tbl, "logging");
-        logging.insert("level".into(), toml::Value::String(lvl));
+        tbw.insert(
+            "daily_budget_mb".into(),
+            toml::Value::Integer((daily_budget_gb * 1024) as i64),
+        );
     }
 
     if let Some(parent) = path.parent() {
@@ -1375,13 +1300,22 @@ impl TideUi {
                 self.rules_ed.error = None;
                 Task::none()
             }
-            Message::NcExtChanged(v) => {
-                self.rules_ed.nc_ext = v;
-                self.rules_ed.error = None;
-                Task::none()
-            }
-            Message::NcPathsChanged(v) => {
-                self.rules_ed.nc_paths = v;
+            Message::ApplyPinPreset(preset) => {
+                let add_exts: &[&str] = match preset {
+                    "saves" => &[".ini", ".cfg", ".json", ".toml", ".sav", ".save"],
+                    "shaders" => &[".exe", ".dll", ".dxbc", ".pso"],
+                    _ => &[],
+                };
+                let mut existing: Vec<String> = split_strict_csv(&self.rules_ed.pin_ext)
+                    .into_iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                for &ext in add_exts {
+                    if !existing.iter().any(|e| e == ext) {
+                        existing.push(ext.to_string());
+                    }
+                }
+                self.rules_ed.pin_ext = format_csv_list(&existing);
                 self.rules_ed.error = None;
                 Task::none()
             }
@@ -1403,8 +1337,6 @@ impl TideUi {
                 // Write normalized, deduplicated values back so the user sees the clean result.
                 self.rules_ed.pin_ext = format_csv_list(&vr.pin_ext);
                 self.rules_ed.pin_paths = format_csv_list(&vr.pin_paths);
-                self.rules_ed.nc_ext = format_csv_list(&vr.nc_ext);
-                self.rules_ed.nc_paths = format_csv_list(&vr.nc_paths);
                 self.rules_ed.error = None;
                 self.rules_ed.loaded_from = path.display().to_string();
                 let disc_opt = self.discovery.clone();
@@ -1456,43 +1388,21 @@ impl TideUi {
                 self.toast = Some((format!("Loaded rules from {}", path.display()), false));
                 Task::none()
             }
-            Message::CfgMaxCacheChanged(v) => {
-                self.cfg_ed.max_cache_mb = v;
+            Message::CfgProfileSelected(prof) => {
+                let key = normalize_profile_key(prof);
+                let (tbw_gb, _) = profile_defaults(key);
+                self.cfg_ed.profile = key.to_string();
+                self.cfg_ed.daily_budget_gb = tbw_gb.to_string();
                 self.cfg_ed.error = None;
                 Task::none()
             }
-            Message::CfgTbwBudgetChanged(v) => {
-                self.cfg_ed.daily_budget_mb = v;
+            Message::CfgMaxCacheGbChanged(v) => {
+                self.cfg_ed.max_cache_gb = v;
                 self.cfg_ed.error = None;
                 Task::none()
             }
-            Message::CfgLowWmChanged(v) => {
-                self.cfg_ed.low_watermark = v;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::CfgHighWmChanged(v) => {
-                self.cfg_ed.high_watermark = v;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::CfgEmergWmChanged(v) => {
-                self.cfg_ed.emergency_watermark = v;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::CfgMinResChanged(v) => {
-                self.cfg_ed.min_residency_secs = v;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::CfgNcIdleChanged(v) => {
-                self.cfg_ed.never_cache_idle_secs = v;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::CfgEvictIntChanged(v) => {
-                self.cfg_ed.evict_interval_secs = v;
+            Message::CfgTbwBudgetGbChanged(v) => {
+                self.cfg_ed.daily_budget_gb = v;
                 self.cfg_ed.error = None;
                 Task::none()
             }
@@ -1506,10 +1416,47 @@ impl TideUi {
                 self.cfg_ed.error = None;
                 Task::none()
             }
-            Message::CfgLogLevelChanged(v) => {
-                self.cfg_ed.log_level = v;
-                self.cfg_ed.error = None;
-                Task::none()
+            Message::ToggleRuntimeDebugLog => {
+                let lang = self.lang;
+                let Some(disc) = self.discovery.clone() else {
+                    self.toast = Some((
+                        lang.tr("No active TideCache connection", "未连接到 TideCache 后台服务")
+                            .to_string(),
+                        true,
+                    ));
+                    return Task::none();
+                };
+                let currently_debug = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.log_level.eq_ignore_ascii_case("debug"))
+                    .unwrap_or(false);
+                let target = if currently_debug { "info" } else { "debug" };
+                let endpoint = format!("/api/actions/log-level?level={}", target);
+                Task::perform(
+                    async move {
+                        match http_req(&disc, "POST", &endpoint) {
+                            Ok((200, _)) => {
+                                if target == "debug" {
+                                    lang.tr(
+                                        "Debug logging enabled (live, no restart needed)",
+                                        "已开启调试日志（即时生效，无需重启）",
+                                    )
+                                    .to_string()
+                                } else {
+                                    lang.tr(
+                                        "Debug logging disabled (back to INFO)",
+                                        "已关闭调试日志（恢复为 INFO 级别）",
+                                    )
+                                    .to_string()
+                                }
+                            }
+                            Ok((c, b)) => format!("ERR: HTTP {} {}", c, b),
+                            Err(e) => format!("ERR: {}", e),
+                        }
+                    },
+                    Message::ActionDone,
+                )
             }
             Message::SaveConfig => {
                 let path = self.active_config_path();
@@ -1807,7 +1754,13 @@ impl TideUi {
                 Tab::Overview => view_overview(s, lang),
                 Tab::Trends => view_trends(&self.series, lang),
                 Tab::Config => view_config(s, &self.rules_ed, &self.cfg_ed, lang),
-                Tab::Logs => view_logs(&self.logs, &self.log_level, &self.log_query, lang),
+                Tab::Logs => view_logs(
+                    &self.logs,
+                    &self.log_level,
+                    &self.log_query,
+                    s.log_level.eq_ignore_ascii_case("debug"),
+                    lang,
+                ),
             }
         } else {
             container(
@@ -2281,38 +2234,38 @@ fn view_config<'a>(
         .spacing(8)
         .align_y(iced::Alignment::Center),
         text(lang.tr(
-            "[pin] = keep on SSD after first read (never evicted, overrides [never_cache]).  [never_cache] = 4K align, no read-ahead, reclaim when idle.",
-            "[pin] 常驻 SSD（首次读取后永不驱逐，优先于不缓存）· [never_cache] 不缓存（4K 对齐不预读，闲置自动回收）"
+            "[pin] = keep on SSD after first read (never evicted). Ideal for saves, configs, and shaders.",
+            "[pin] 常驻 SSD（首次读取后永不驱逐，适合游戏存档、配置文件与着色器等小文件）"
         ))
         .size(11)
         .color(TEXT_MUTED),
         row![
+            text(lang.tr("Quick presets:", "快捷预设："))
+                .size(12)
+                .color(TEXT_SECONDARY),
+            button(text(lang.tr("+ Saves & Configs", "+ 存档与配置")).size(11))
+                .style(button::secondary)
+                .padding([4, 10])
+                .on_press(Message::ApplyPinPreset("saves")),
+            button(text(lang.tr("+ Binaries & Shaders", "+ 程序与着色器")).size(11))
+                .style(button::secondary)
+                .padding([4, 10])
+                .on_press(Message::ApplyPinPreset("shaders")),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center),
+        row![
             field_row(
                 lang.tr("[pin] extensions (comma-separated)", "[pin] 常驻扩展名（逗号分隔）"),
-                ".ini, .cfg, .json",
+                ".ini, .cfg, .json, .sav",
                 &rules_ed.pin_ext,
                 Message::PinExtChanged,
             ),
             field_row(
                 lang.tr("[pin] paths (prefix or glob *, **, ?)", "[pin] 常驻路径（前缀或 glob）"),
-                "games/meta/*.ini",
+                "config/, saves/, shaders/",
                 &rules_ed.pin_paths,
                 Message::PinPathsChanged,
-            ),
-        ]
-        .spacing(12),
-        row![
-            field_row(
-                lang.tr("[never_cache] extensions", "[never_cache] 不缓存扩展名"),
-                ".iso, .mkv",
-                &rules_ed.nc_ext,
-                Message::NcExtChanged,
-            ),
-            field_row(
-                lang.tr("[never_cache] paths (prefix or glob)", "[never_cache] 不缓存路径（前缀或 glob）"),
-                "games/meta/*.txt",
-                &rules_ed.nc_paths,
-                Message::NcPathsChanged,
             ),
         ]
         .spacing(12),
@@ -2383,71 +2336,68 @@ fn view_config<'a>(
         );
     }
 
+    let active_prof = normalize_profile_key(&cfg_ed.profile);
+    let profile_btn = |key: &'static str, label: &'static str| -> Element<'a, Message> {
+        let b = button(text(label).size(12)).padding([6, 12]);
+        if active_prof == key {
+            b.style(button::primary)
+                .on_press(Message::CfgProfileSelected(key))
+                .into()
+        } else {
+            b.style(button::secondary)
+                .on_press(Message::CfgProfileSelected(key))
+                .into()
+        }
+    };
+    let profile_desc = match active_prof {
+        "performance" => lang.tr(
+            "Performance: 50 GB/day TBW budget · 60s base residency · faster warmup",
+            "极速性能：每日 50 GB TBW 预算 · 60 秒基准驻留 · 更快预热",
+        ),
+        "eco" => lang.tr(
+            "Eco: 10 GB/day TBW budget · 240s base residency · maximum SSD endurance",
+            "极致省盘：每日 10 GB TBW 预算 · 240 秒基准驻留 · 最大化延长 SSD 寿命",
+        ),
+        _ => lang.tr(
+            "Balanced (Recommended): 20 GB/day TBW budget · 120s base residency",
+            "均衡护盘（推荐）：每日 20 GB TBW 预算 · 120 秒基准驻留",
+        ),
+    };
+
     let mut cfg_col = column![
         cfg_header,
         row![
-            field_row(
-                lang.tr("Max Cache Quota (MiB, 0=unlimited)", "缓存上限 (MiB，0=不限)"),
-                "51200",
-                &cfg_ed.max_cache_mb,
-                Message::CfgMaxCacheChanged,
-            ),
-            field_row(
-                lang.tr("Daily TBW Budget (MiB, 0=unlimited)", "每日 TBW 预算 (MiB，0=不限)"),
-                "20480",
-                &cfg_ed.daily_budget_mb,
-                Message::CfgTbwBudgetChanged,
-            ),
-            field_row(
-                lang.tr("Log Level (off|error|warn|info|debug)", "日志级别 (off|error|warn|info|debug)"),
-                "info",
-                &cfg_ed.log_level,
-                Message::CfgLogLevelChanged,
-            ),
+            text(lang.tr("Protection Mode:", "护盘模式："))
+                .size(12)
+                .color(TEXT_SECONDARY),
+            profile_btn("performance", lang.tr("Performance", "极速性能")),
+            profile_btn("balanced", lang.tr("Balanced", "均衡护盘")),
+            profile_btn("eco", lang.tr("Eco", "极致省盘")),
         ]
-        .spacing(12),
+        .spacing(8)
+        .align_y(iced::Alignment::Center),
+        text(profile_desc).size(11).color(TEXT_MUTED),
         row![
             field_row(
-                lang.tr("Low Watermark (%)", "低水位 (%)"),
-                "70",
-                &cfg_ed.low_watermark,
-                Message::CfgLowWmChanged,
+                lang.tr("Max Cache Quota (GB, 0=unlimited)", "SSD 缓存上限 (GB，0=不限)"),
+                "50",
+                &cfg_ed.max_cache_gb,
+                Message::CfgMaxCacheGbChanged,
             ),
             field_row(
-                lang.tr("High Watermark (%)", "高水位 (%)"),
-                "85",
-                &cfg_ed.high_watermark,
-                Message::CfgHighWmChanged,
-            ),
-            field_row(
-                lang.tr("Emergency Watermark (%)", "紧急水位 (%)"),
-                "95",
-                &cfg_ed.emergency_watermark,
-                Message::CfgEmergWmChanged,
+                lang.tr("Daily TBW Budget (GB, 0=unlimited)", "每日 TBW 预算 (GB，0=不限)"),
+                "20",
+                &cfg_ed.daily_budget_gb,
+                Message::CfgTbwBudgetGbChanged,
             ),
         ]
         .spacing(12),
-        row![
-            field_row(
-                lang.tr("Min Residency (secs)", "最短驻留 (秒)"),
-                "120",
-                &cfg_ed.min_residency_secs,
-                Message::CfgMinResChanged,
-            ),
-            field_row(
-                lang.tr("NeverCache Idle (secs)", "不缓存回收延迟 (秒)"),
-                "30",
-                &cfg_ed.never_cache_idle_secs,
-                Message::CfgNcIdleChanged,
-            ),
-            field_row(
-                lang.tr("Evict Interval (secs)", "回收检查周期 (秒)"),
-                "10",
-                &cfg_ed.evict_interval_secs,
-                Message::CfgEvictIntChanged,
-            ),
-        ]
-        .spacing(12),
+        text(lang.tr(
+            "Watermarks (70/85/95%), SSD free-space guard (<10 GB emergency reclaim), churn damping, and scan cadence are managed automatically (advanced overrides remain supported in config.toml).",
+            "水位滞回 (70/85/95%)、SSD 物理剩余空间红线 (<10 GB 紧急回收)、回流防抖驻留及扫描周期均由引擎自动管理（高级参数仍可在 config.toml 中覆写）。"
+        ))
+        .size(11)
+        .color(TEXT_MUTED),
     ]
     .spacing(10);
     if let Some(ref err) = cfg_ed.error {
@@ -2468,8 +2418,24 @@ fn view_logs<'a>(
     logs: &'a [LogEntryDto],
     level: &'a str,
     query: &'a str,
+    debug_enabled: bool,
     lang: Lang,
 ) -> Element<'a, Message> {
+    let dbg_btn = button(
+        text(if debug_enabled {
+            lang.tr("Debug Log: ON", "调试日志：开")
+        } else {
+            lang.tr("Debug Log: OFF", "调试日志：关")
+        })
+        .size(12),
+    )
+    .style(if debug_enabled {
+        button::primary
+    } else {
+        button::secondary
+    })
+    .on_press(Message::ToggleRuntimeDebugLog);
+
     let controls = row![
         text(lang.tr("Level:", "级别:")).size(13).color(TEXT_SECONDARY),
         lvl_btn("ERROR", level),
@@ -2480,8 +2446,9 @@ fn view_logs<'a>(
             .on_input(Message::LogSearchChanged)
             .size(13)
             .padding(6)
-            .width(Length::Fixed(210.0)),
+            .width(Length::Fixed(190.0)),
         Space::with_width(Length::Fill),
+        dbg_btn,
         button(text(lang.tr("Export Diag Bundle", "导出诊断包")).size(12))
             .style(button::secondary)
             .on_press(Message::ExportDiagBundle),
@@ -2650,11 +2617,10 @@ fn setup_input_style(_theme: &Theme, status: text_input::Status) -> text_input::
     }
 }
 
-fn format_mib_hint(s: &str, lang: Lang) -> String {
+fn format_gb_hint(s: &str, lang: Lang) -> String {
     match s.trim().parse::<u64>() {
         Ok(0) => lang.tr("Unlimited", "不限制").to_string(),
-        Ok(mb) if mb >= 1024 => format!("≈ {:.1} GiB", mb as f64 / 1024.0),
-        Ok(mb) => format!("{} MiB", mb),
+        Ok(gb) => format!("{} GiB", gb),
         Err(_) => String::new(),
     }
 }
@@ -2708,8 +2674,21 @@ fn view_setup<'a>(
     ]
     .align_y(iced::Alignment::Center);
 
-    let cache_hint = format_mib_hint(&cfg_ed.max_cache_mb, lang);
-    let tbw_hint = format_mib_hint(&cfg_ed.daily_budget_mb, lang);
+    let cache_hint = format_gb_hint(&cfg_ed.max_cache_gb, lang);
+    let tbw_hint = format_gb_hint(&cfg_ed.daily_budget_gb, lang);
+    let active_prof = normalize_profile_key(&cfg_ed.profile);
+    let setup_prof_btn = |key: &'static str, label: &'static str| -> Element<'a, Message> {
+        let b = button(text(label).size(12)).padding([5, 11]);
+        if active_prof == key {
+            b.style(button::primary)
+                .on_press(Message::CfgProfileSelected(key))
+                .into()
+        } else {
+            b.style(button::secondary)
+                .on_press(Message::CfgProfileSelected(key))
+                .into()
+        }
+    };
 
     let mut form = column![
         row![
@@ -2739,16 +2718,26 @@ fn view_setup<'a>(
             .size(13),
         Space::with_height(4),
         row![
+            text(lang.tr("Protection mode:", "护盘模式："))
+                .size(12)
+                .color(TEXT_SECONDARY),
+            setup_prof_btn("performance", lang.tr("Performance", "极速性能")),
+            setup_prof_btn("balanced", lang.tr("Balanced", "均衡护盘")),
+            setup_prof_btn("eco", lang.tr("Eco", "极致省盘")),
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center),
+        row![
             column![
                 row![
-                    text(lang.tr("Max cache (MiB)", "最大缓存上限 (MiB)"))
+                    text(lang.tr("Max cache (GB)", "最大缓存上限 (GB)"))
                         .size(12)
                         .color(TEXT_SECONDARY),
                     Space::with_width(Length::Fill),
                     text(cache_hint).size(11).color(TEXT_MUTED),
                 ],
-                text_input("51200", &cfg_ed.max_cache_mb)
-                    .on_input(Message::CfgMaxCacheChanged)
+                text_input("50", &cfg_ed.max_cache_gb)
+                    .on_input(Message::CfgMaxCacheGbChanged)
                     .style(setup_input_style)
                     .padding([8, 11])
                     .size(13),
@@ -2757,14 +2746,14 @@ fn view_setup<'a>(
             .width(Length::Fill),
             column![
                 row![
-                    text(lang.tr("Daily TBW budget (MiB)", "每日 TBW 预算 (MiB)"))
+                    text(lang.tr("Daily TBW budget (GB)", "每日 TBW 预算 (GB)"))
                         .size(12)
                         .color(TEXT_SECONDARY),
                     Space::with_width(Length::Fill),
                     text(tbw_hint).size(11).color(TEXT_MUTED),
                 ],
-                text_input("20480", &cfg_ed.daily_budget_mb)
-                    .on_input(Message::CfgTbwBudgetChanged)
+                text_input("20", &cfg_ed.daily_budget_gb)
+                    .on_input(Message::CfgTbwBudgetGbChanged)
                     .style(setup_input_style)
                     .padding([8, 11])
                     .size(13),
@@ -2869,7 +2858,7 @@ fn lvl_btn<'a>(label: &'static str, active: &'a str) -> Element<'a, Message> {
 pub fn main() -> iced::Result {
     let (setup_mode, _) = parse_setup_args();
     let (win_size, resizable) = if setup_mode {
-        (Size::new(560.0, 460.0), false)
+        (Size::new(560.0, 505.0), false)
     } else {
         (Size::new(1060.0, 680.0), true)
     };
@@ -2919,14 +2908,25 @@ mod tests {
     }
 
     #[test]
-    fn detects_cross_section_conflicts() {
+    fn validates_pin_rules_cleanly() {
         let ed = RulesEditor {
-            pin_ext: ".ini, .cfg".into(),
-            nc_ext: ".iso, .INI".into(),
+            pin_ext: ".INI, .cfg, .sav".into(),
+            pin_paths: "saves/, games/meta/*.ini".into(),
             ..Default::default()
         };
-        let err = validate_rules_editor(&ed, Lang::En).unwrap_err();
-        assert!(err.contains("Conflict"), "unexpected error: {}", err);
+        let vr = validate_rules_editor(&ed, Lang::En).unwrap();
+        assert_eq!(vr.pin_ext, vec![".ini", ".cfg", ".sav"]);
+        assert_eq!(vr.pin_paths, vec!["saves", "games/meta/*.ini"]);
+    }
+
+    #[test]
+    fn profile_and_gb_conversion() {
+        assert_eq!(mb_to_gb_string(0), "0");
+        assert_eq!(mb_to_gb_string(51200), "50");
+        assert_eq!(mb_to_gb_string(20480), "20");
+        assert_eq!(profile_defaults("performance"), (50, 60));
+        assert_eq!(profile_defaults("balanced"), (20, 120));
+        assert_eq!(profile_defaults("eco"), (10, 240));
     }
 
     #[test]
@@ -2952,5 +2952,63 @@ mod tests {
 
         ed.sync_root = r"E:\__tidecache_distinct_sync_root__".into();
         assert!(validate_setup_paths(&ed, Lang::Zh).is_ok());
+    }
+
+    #[test]
+    fn save_config_preserves_advanced_and_rejects_bad_input() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_ui_cfg_test_{}.toml",
+            std::process::id()
+        ));
+        let initial = r#"
+[mount]
+cold_store = "F:\\Games"
+sync_root = "E:\\TideCacheRoot"
+workers = 6
+
+[cache]
+max_cache_mb = 51200
+high_watermark = 90
+never_cache_idle_secs = 30
+"#;
+        std::fs::write(&tmp, initial).unwrap();
+
+        // Bad GB inputs must fail without touching the file on disk
+        let bad = ConfigEditor {
+            cold_store: r"F:\Games".into(),
+            sync_root: r"E:\TideCacheRoot".into(),
+            profile: "balanced".into(),
+            max_cache_gb: "-5".into(),
+            daily_budget_gb: "20".into(),
+            ..Default::default()
+        };
+        assert!(save_config_toml(&tmp, &bad).is_err());
+        let bad2 = ConfigEditor {
+            max_cache_gb: "999999".into(),
+            ..bad.clone()
+        };
+        assert!(save_config_toml(&tmp, &bad2).is_err());
+
+        // Valid save updates core fields, strips legacy never_cache_idle_secs,
+        // and preserves manually configured advanced overrides (workers=6, high_watermark=90).
+        let good = ConfigEditor {
+            cold_store: r"F:\Games".into(),
+            sync_root: r"E:\TideCacheRoot".into(),
+            profile: "eco".into(),
+            max_cache_gb: "80".into(),
+            daily_budget_gb: "10".into(),
+            ..Default::default()
+        };
+        save_config_toml(&tmp, &good).unwrap();
+        let saved: toml::Value = std::fs::read_to_string(&tmp).unwrap().parse().unwrap();
+        assert_eq!(saved["profile"].as_str(), Some("eco"));
+        assert_eq!(saved["mount"]["workers"].as_integer(), Some(6));
+        assert_eq!(saved["cache"]["high_watermark"].as_integer(), Some(90));
+        assert_eq!(saved["cache"]["max_cache_mb"].as_integer(), Some(80 * 1024));
+        assert_eq!(saved["cache"]["min_residency_secs"].as_integer(), Some(240));
+        assert!(saved["cache"].get("never_cache_idle_secs").is_none());
+        assert_eq!(saved["tbw"]["daily_budget_mb"].as_integer(), Some(10 * 1024));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

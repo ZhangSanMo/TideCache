@@ -32,8 +32,6 @@ pub struct InstanceDiscovery {
 pub struct RulesSummary {
     pub pin_extensions: Vec<String>,
     pub pin_paths: Vec<String>,
-    pub never_cache_extensions: Vec<String>,
-    pub never_cache_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,7 +40,6 @@ pub struct RuntimeConfigSummary {
     pub random_align_kb: u64,
     pub debounce_ms: u64,
     pub min_residency_secs: u64,
-    pub never_cache_idle_secs: u64,
     pub reconcile_interval_secs: u64,
     pub evict_interval_secs: u64,
 }
@@ -123,6 +120,10 @@ pub struct StatusSnapshot {
     pub top_fetch_paths: Vec<TopFetchPathDto>,
     #[serde(default)]
     pub runtime_config: Option<RuntimeConfigSummary>,
+    #[serde(default)]
+    pub log_level: String,
+    #[serde(default)]
+    pub profile: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -575,6 +576,24 @@ fn handle_connection(
                 r#"{"accepted":true,"action":"shutdown"}"#,
             );
         }
+        ("POST", "/api/actions/log-level") => {
+            if let Some(lvl) = parse_query_param(query, "level").and_then(|s| LogLevel::parse(&s)) {
+                crate::logging::set_global_level(lvl);
+                crate::tc_info!("LOGGING", "runtime log level changed to {}", lvl.as_str());
+                let body = format!(
+                    r#"{{"accepted":true,"action":"log-level","level":"{}"}}"#,
+                    lvl.as_str().to_lowercase()
+                );
+                write_json(&mut stream, 200, "OK", &body);
+            } else {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    r#"{"accepted":false,"error":"invalid level (expected off|error|warn|info|debug)"}"#,
+                );
+            }
+        }
         ("POST", "/api/actions/restart") => {
             if metrics.trigger_restart() {
                 write_json(
@@ -711,8 +730,6 @@ mod tests {
                 rules: RulesSummary {
                     pin_extensions: vec!["sav".into()],
                     pin_paths: vec![],
-                    never_cache_extensions: vec!["mkv".into()],
-                    never_cache_paths: vec![],
                 },
                 rules_file: None,
                 rules_reload_seq: 0,
@@ -732,6 +749,8 @@ mod tests {
                 fetch_size_buckets: vec![],
                 top_fetch_paths: vec![],
                 runtime_config: None,
+                log_level: "info".into(),
+                profile: "balanced".into(),
             }
         }
     }
@@ -807,7 +826,28 @@ mod tests {
         assert_eq!(cr2, 202);
         assert!(body2.contains("\"prev_seq\":0"));
 
-        // 6. restart rejected with 409 when can_restart=false, accepted (202) when true
+        // 6. live log-level endpoint rejects invalid input (400) and switches valid levels (200)
+        crate::logging::set_global_level(LogLevel::Info);
+        let (lc_bad, _) =
+            send_ipc_request(&srv.discovery, "POST", "/api/actions/log-level?level=bogus").unwrap();
+        assert_eq!(lc_bad, 400);
+        assert_eq!(crate::logging::current_global_level(), LogLevel::Info);
+
+        let (lc_missing, _) =
+            send_ipc_request(&srv.discovery, "POST", "/api/actions/log-level").unwrap();
+        assert_eq!(lc_missing, 400);
+
+        let (lc_dbg, _) =
+            send_ipc_request(&srv.discovery, "POST", "/api/actions/log-level?level=debug").unwrap();
+        assert_eq!(lc_dbg, 200);
+        assert_eq!(crate::logging::current_global_level(), LogLevel::Debug);
+
+        let (lc_info, _) =
+            send_ipc_request(&srv.discovery, "POST", "/api/actions/log-level?level=info").unwrap();
+        assert_eq!(lc_info, 200);
+        assert_eq!(crate::logging::current_global_level(), LogLevel::Info);
+
+        // 7. restart rejected with 409 when can_restart=false, accepted (202) when true
         let (rr1, _) = send_ipc_request(&srv.discovery, "POST", "/api/actions/restart").unwrap();
         assert_eq!(rr1, 409);
         assert!(!metrics.restart_requested());

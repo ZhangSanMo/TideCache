@@ -262,10 +262,6 @@ pub fn run_phase2_test(sandbox_dir: &Path) -> Result<()> {
 [pin]
 extensions = ["pin"]
 paths = ["pinned/"]
-
-[never_cache]
-extensions = ["nocache"]
-paths = ["temp/"]
 "#,
     )?;
 
@@ -357,7 +353,7 @@ paths = ["temp/"]
         // ============================================================
         // Gate 3: Pin Rules & Dirty File Immunity
         // ============================================================
-        println!("[P2 Gate 3] Testing Pin rules, NeverCache priority & dirty file immunity...");
+        println!("[P2 Gate 3] Testing Pin rules & dirty file immunity...");
         prepare_sync_root(&p2_cold, &sync_root)?;
         {
             let mount = MountHandle::spawn(
@@ -400,7 +396,7 @@ paths = ["temp/"]
             }
             mount.stop_gracefully()?;
         }
-        println!("[P2 Gate 3] PASS - NeverCache evicted to 0 B; Pin & dirty files 100% protected");
+        println!("[P2 Gate 3] PASS - Normal file evicted to 0 B; Pin & dirty files 100% protected");
 
         // ============================================================
         // Gate 4: Daily TBW Write Budget Throttling (reusing 1 GiB file)

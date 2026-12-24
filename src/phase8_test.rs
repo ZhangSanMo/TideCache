@@ -141,7 +141,7 @@ fn run_gates(sandbox: &Path) -> Result<()> {
 
         fs::write(
             &rules_path,
-            "[pin]\nextensions = [\".sav\", \".cfg\"]\n[never_cache]\nextensions = [\".mkv\"]\n",
+            "[pin]\nextensions = [\".sav\", \".cfg\"]\n",
         )?;
         let (cr, _) = send_ipc_request(&disc, "POST", "/api/actions/reload-rules")?;
         assert_eq!(cr, 202);
@@ -149,7 +149,6 @@ fn run_gates(sandbox: &Path) -> Result<()> {
         let s1 = wait_for_status(&disc, Duration::from_secs(5), |s| s.rules_reload_seq >= 1)?;
         if s1.last_rules_reload_error.is_some()
             || s1.rules.pin_extensions != vec!["sav", "cfg"]
-            || s1.rules.never_cache_extensions != vec!["mkv"]
         {
             bail!("Gate 2 FAIL: unexpected rules after reload: {:?}", s1.rules);
         }
@@ -162,9 +161,7 @@ fn run_gates(sandbox: &Path) -> Result<()> {
         if s2.last_rules_reload_error.is_none() {
             bail!("Gate 2 FAIL: expected last_rules_reload_error when rules.toml missing");
         }
-        if s2.rules.pin_extensions != vec!["sav", "cfg"]
-            || s2.rules.never_cache_extensions != vec!["mkv"]
-        {
+        if s2.rules.pin_extensions != vec!["sav", "cfg"] {
             bail!("Gate 2 FAIL: previous rules were not preserved on reload error");
         }
         println!("[P8 Gate 2] PASS");

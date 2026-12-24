@@ -76,6 +76,14 @@ pub fn enabled(level: LogLevel) -> bool {
     level != LogLevel::Off && (level as u8) <= cur
 }
 
+pub fn set_global_level(level: LogLevel) {
+    GLOBAL_LEVEL.store(level as u8, Ordering::Relaxed);
+}
+
+pub fn current_global_level() -> LogLevel {
+    LogLevel::from_u8(GLOBAL_LEVEL.load(Ordering::Relaxed))
+}
+
 #[allow(dead_code)]
 pub fn default_log_dir() -> PathBuf {
     if let Some(base) = std::env::var_os("LOCALAPPDATA") {

@@ -3,15 +3,78 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// High-level user-facing protection profile preset.
+/// Individual advanced parameters in `config.toml` or CLI still override defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectionProfile {
+    Performance,
+    Balanced,
+    Eco,
+}
+
+impl ProtectionProfile {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "performance" | "perf" | "fast" => Self::Performance,
+            "eco" | "saver" | "strict" | "tbw" => Self::Eco,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Performance => "performance",
+            Self::Balanced => "balanced",
+            Self::Eco => "eco",
+        }
+    }
+
+    pub fn default_daily_budget_mb(self) -> u64 {
+        match self {
+            Self::Performance => 51200, // 50 GiB
+            Self::Balanced => 20480,    // 20 GiB
+            Self::Eco => 10240,         // 10 GiB
+        }
+    }
+
+    pub fn default_min_residency_secs(self) -> u64 {
+        match self {
+            Self::Performance => 60,
+            Self::Balanced => 120,
+            Self::Eco => 240,
+        }
+    }
+}
+
+fn default_profile_str() -> String {
+    "balanced".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TideConfig {
+    #[serde(default = "default_profile_str")]
+    pub profile: String,
     pub mount: MountSection,
     pub writeback: WritebackSection,
     pub reconcile: ReconcileSection,
     pub cache: CacheSection,
     pub tbw: TbwSection,
     pub logging: LoggingSection,
+}
+
+impl Default for TideConfig {
+    fn default() -> Self {
+        Self {
+            profile: default_profile_str(),
+            mount: MountSection::default(),
+            writeback: WritebackSection::default(),
+            reconcile: ReconcileSection::default(),
+            cache: CacheSection::default(),
+            tbw: TbwSection::default(),
+            logging: LoggingSection::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,7 +92,8 @@ impl Default for MountSection {
         Self {
             cold_store: None,
             sync_root: None,
-            workers: 4,
+            // 0 = auto-detect clamp(cores / 2, 2, 8)
+            workers: 0,
             random_align_kb: 4,
             rules_file: None,
         }
@@ -72,7 +136,6 @@ pub struct CacheSection {
     pub low_watermark: u8,
     pub emergency_watermark: u8,
     pub min_residency_secs: u64,
-    pub never_cache_idle_secs: u64,
     pub freq_cooldown_ms: u64,
     pub evict_interval_secs: u64,
     pub heat_state_file: Option<PathBuf>,
@@ -86,8 +149,7 @@ impl Default for CacheSection {
             high_watermark: 85,
             low_watermark: 70,
             emergency_watermark: 95,
-            min_residency_secs: 60,
-            never_cache_idle_secs: 30,
+            min_residency_secs: 120,
             freq_cooldown_ms: 1000,
             evict_interval_secs: 10,
             heat_state_file: None,
@@ -166,43 +228,45 @@ impl TideConfig {
         self.logging.file = self.logging.file.take().map(expand_env_path);
     }
 
+    /// Resolve effective worker count (0 = auto: clamp(cores / 2, 2, 8)).
+    pub fn effective_workers(&self) -> usize {
+        if self.mount.workers > 0 {
+            self.mount.workers
+        } else {
+            let cores = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+            (cores / 2).clamp(2, 8)
+        }
+    }
+
+    pub fn protection_profile(&self) -> ProtectionProfile {
+        ProtectionProfile::parse(&self.profile)
+    }
+
     pub fn default_template() -> &'static str {
-        r#"[mount]
+        r#"# TideCache Configuration
+# Protection profile: "performance" | "balanced" | "eco"
+# Advanced tuning knobs (watermarks, workers, residency, logging) are managed automatically
+# and remain optional overrides if needed.
+profile = "balanced"
+
+[mount]
 cold_store = "F:\\Games"
 sync_root = "E:\\TideCacheRoot"
-workers = 4
-# Adaptive slow-start always begins at 4 KiB (zero backward pad) and ramps up to 256 KiB on proven sequential streams
-random_align_kb = 4
 # rules_file = "E:\\TideCache\\rules.toml"
 
 [writeback]
 enabled = true
-debounce_ms = 1500
 
 [reconcile]
 interval_secs = 60
 
 [cache]
 max_cache_mb = 51200
-high_watermark = 85
-low_watermark = 70
-emergency_watermark = 95
-min_residency_secs = 120
-never_cache_idle_secs = 30
-freq_cooldown_ms = 1000
-evict_interval_secs = 10
-# heat_state_file = "F:\\Games\\.tidecache_heat.state"
-state_persist_interval_secs = 1800
 
 [tbw]
 daily_budget_mb = 20480
-# state_file = "F:\\Games\\.tidecache_tbw.state"
-
-[logging]
-level = "info" # off | error | warn | info | debug
-dir = "%LOCALAPPDATA%\\TideCache\\logs"
-max_file_mb = 5
-max_files = 3
 "#
     }
 }
@@ -263,7 +327,6 @@ pub struct MountCliOverrides {
     pub low_watermark: Option<u8>,
     pub emergency_watermark: Option<u8>,
     pub min_residency_secs: Option<u64>,
-    pub never_cache_idle_secs: Option<u64>,
     pub freq_cooldown_ms: Option<u64>,
     pub daily_tbw_budget_mb: Option<u64>,
     pub tbw_state_file: Option<PathBuf>,
@@ -314,9 +377,6 @@ pub fn apply_overrides(mut cfg: TideConfig, ov: &MountCliOverrides) -> TideConfi
     if let Some(v) = ov.min_residency_secs {
         cfg.cache.min_residency_secs = v;
     }
-    if let Some(v) = ov.never_cache_idle_secs {
-        cfg.cache.never_cache_idle_secs = v;
-    }
     if let Some(v) = ov.freq_cooldown_ms {
         cfg.cache.freq_cooldown_ms = v;
     }
@@ -356,7 +416,9 @@ mod tests {
     #[test]
     fn test_config_default_template_and_precedence() {
         let cfg = TideConfig::from_toml_str(TideConfig::default_template()).unwrap();
-        assert_eq!(cfg.mount.workers, 4);
+        assert_eq!(cfg.mount.workers, 0);
+        assert!((2..=8).contains(&cfg.effective_workers()));
+        assert_eq!(cfg.protection_profile(), ProtectionProfile::Balanced);
         assert_eq!(cfg.cache.max_cache_mb, 51200);
         assert!(cfg.writeback.enabled);
         assert_eq!(cfg.logging.max_files, 3);
@@ -368,10 +430,10 @@ mod tests {
             ..Default::default()
         };
         let merged = apply_overrides(cfg, &ov);
-        assert_eq!(merged.mount.workers, 8);
+        assert_eq!(merged.effective_workers(), 8);
         assert_eq!(merged.cache.max_cache_mb, 1024);
         assert_eq!(merged.logging.level, "warn");
-        // Untouched field stays from config.toml
+        // Untouched field stays from defaults/config.toml
         assert_eq!(merged.cache.high_watermark, 85);
         assert_eq!(merged.tbw.daily_budget_mb, 20480);
     }
@@ -385,5 +447,33 @@ mod tests {
 
         // Unknown var stays verbatim
         assert_eq!(expand_env_str(r"%NO_SUCH_VAR_XYZ%\a"), r"%NO_SUCH_VAR_XYZ%\a");
+    }
+
+    #[test]
+    fn test_legacy_and_malformed_config_fault_tolerance() {
+        // Legacy config containing removed `never_cache_idle_secs` and unknown profile
+        // must still parse cleanly and fall back to safe defaults.
+        let legacy = r#"
+profile = "invalid_garbage_mode"
+[mount]
+cold_store = "F:\\Games"
+sync_root = "E:\\TideCacheRoot"
+workers = 0
+
+[cache]
+max_cache_mb = 20480
+never_cache_idle_secs = 30
+unknown_future_key = 123
+"#;
+        let cfg = TideConfig::from_toml_str(legacy).unwrap();
+        assert_eq!(cfg.protection_profile(), ProtectionProfile::Balanced);
+        assert!((2..=8).contains(&cfg.effective_workers()));
+        assert_eq!(cfg.cache.max_cache_mb, 20480);
+        assert_eq!(cfg.cache.high_watermark, 85);
+        assert_eq!(cfg.cache.low_watermark, 70);
+        assert_eq!(cfg.cache.emergency_watermark, 95);
+
+        // Broken TOML syntax must return Err rather than panic
+        assert!(TideConfig::from_toml_str("[mount\ncold_store = ???").is_err());
     }
 }

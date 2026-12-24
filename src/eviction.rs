@@ -29,10 +29,50 @@ pub struct EvictionConfig {
     pub high_watermark_pct: u8,
     pub low_watermark_pct: u8,
     pub min_residency_secs: u64,
-    /// Proactively dehydrate idle NeverCache files after this many seconds (0 = disabled).
-    pub never_cache_idle_secs: u64,
     /// Emergency watermark (%) that still allows eviction even when TBW Hard budget is active.
     pub emergency_watermark_pct: u8,
+}
+
+/// Query free and total bytes of the physical volume backing `path` via Win32 `GetDiskFreeSpaceExW`.
+pub fn query_volume_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free_avail: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            PCWSTR(wide.as_ptr()),
+            Some(&mut free_avail),
+            Some(&mut total_bytes),
+            Some(&mut total_free),
+        )
+        .is_ok()
+    };
+    if ok && total_bytes > 0 {
+        Some((free_avail, total_bytes))
+    } else {
+        None
+    }
+}
+
+/// Returns true if the physical SSD volume is critically low on free space
+/// (< 5% of total volume or < 10 GiB, ignoring tiny < 20 GiB virtual/test disks).
+pub fn is_volume_critically_low(path: &Path) -> bool {
+    const MIN_REAL_VOLUME_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+    const MIN_FREE_FLOOR_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+    let Some((free, total)) = query_volume_space(path) else {
+        return false;
+    };
+    if total < MIN_REAL_VOLUME_BYTES {
+        return false;
+    }
+    let threshold = (total / 20).max(MIN_FREE_FLOOR_BYTES);
+    free < threshold
 }
 
 impl EvictionConfig {
@@ -309,20 +349,6 @@ impl AccessTracker {
             .clone()
     }
 
-    /// Fast in-memory check for whether any tracked NeverCache file has gone idle.
-    pub fn has_idle_never_cache(&self, rules: &RuleEngine, idle_secs: u64) -> bool {
-        if idle_secs == 0 {
-            return false;
-        }
-        let now = Instant::now();
-        let threshold = Duration::from_secs(idle_secs);
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.entries.values().any(|e| {
-            rules.evaluate(&e.rel_orig) == CachePolicy::NeverCache
-                && now.duration_since(e.last_access) >= threshold
-        })
-    }
-
     pub fn serialize_state(&self) -> String {
         let now = Instant::now();
         let mut out = String::from("version=1\n");
@@ -465,7 +491,6 @@ pub struct EvictionStats {
     pub total_physical_after: u64,
     pub evicted_files: usize,
     pub region_evicted: usize,
-    pub nc_idle_evicted: usize,
     pub bytes_reclaimed: u64,
     pub skipped_pinned: usize,
     pub skipped_dirty: usize,
@@ -480,14 +505,13 @@ struct Candidate {
     offset: i64,
     length: i64,
     region_idx: Option<u64>,
-    is_never_cache: bool,
-    priority_bucket: u8, // 0 = NeverCache, 1 = Small (scan/one-hit), 2 = Main (hot)
+    priority_bucket: u8, // 1 = Small (scan/one-hit), 2 = Main (hot)
     freq: u32,
     last_access: Instant,
 }
 
-/// Run proactive NeverCache idle reclamation + watermark S3-FIFO eviction (with region-level
-/// partial dehydration for large files >= 64 MiB and TBW-level churn dampening).
+/// Run watermark S3-FIFO eviction with region-level partial dehydration for large files
+/// (>= 64 MiB), physical SSD free-space safety guard, and TBW-level churn dampening.
 pub fn run_eviction_cycle(
     sync_root: &Path,
     config: &EvictionConfig,
@@ -504,57 +528,8 @@ pub fn run_eviction_cycle(
 
     let now = Instant::now();
 
-    // =========================================================================
-    // Phase A: Proactive NeverCache idle dehydration (independent of watermark)
-    // =========================================================================
-    if config.never_cache_idle_secs > 0 {
-        let idle_dur = Duration::from_secs(config.never_cache_idle_secs);
-        let snap = tracker.snapshot();
-        for entry in snap.values() {
-            if rules.evaluate(&entry.rel_orig) != CachePolicy::NeverCache {
-                continue;
-            }
-            if now.duration_since(entry.last_access) < idle_dur {
-                continue;
-            }
-            let full_path = sync_root.join(&entry.rel_orig);
-            if !full_path.exists() {
-                tracker.record_evicted(&entry.rel_orig, false);
-                continue;
-            }
-            if dirty.is_dirty(&entry.rel_orig) || !is_placeholder_in_sync(&full_path).unwrap_or(false)
-            {
-                stats.skipped_dirty += 1;
-                continue;
-            }
-            let before = get_compressed_file_size(&full_path).unwrap_or(0);
-            if before == 0 {
-                tracker.record_evicted(&entry.rel_orig, false);
-                continue;
-            }
-            if safe_dehydrate_placeholder(&full_path, 0, -1, Some(&entry.rel_orig), Some(dirty))
-                .is_ok()
-            {
-                let after = get_compressed_file_size(&full_path).unwrap_or(0);
-                let freed = before.saturating_sub(after);
-                stats.nc_idle_evicted += 1;
-                stats.evicted_files += 1;
-                stats.bytes_reclaimed += freed;
-                tracker.record_evicted(&entry.rel_orig, false);
-                crate::tc_debug!(
-                    "EVICT",
-                    "NEVER_CACHE_IDLE dehydrated {} (freed={} B)",
-                    entry.rel_orig,
-                    freed
-                );
-            }
-        }
-    }
-
-    // =========================================================================
-    // Phase B: Watermark-driven S3-FIFO eviction (whole-file + 16 MiB regions)
-    // =========================================================================
-    if !config.is_enabled() {
+    let disk_low_emergency = is_volume_critically_low(sync_root);
+    if !config.is_enabled() && !disk_low_emergency {
         return Ok(stats);
     }
 
@@ -566,8 +541,20 @@ pub fn run_eviction_cycle(
     stats.total_physical_after = total_before;
 
     let high_bytes = config.high_bytes();
-    let low_bytes = config.low_bytes();
-    if total_before < high_bytes {
+    let low_bytes = if disk_low_emergency {
+        crate::tc_warn!(
+            "EVICT",
+            "SSD physical volume free space critically low (<5% or <10 GiB): forcing emergency reclamation"
+        );
+        if config.is_enabled() {
+            config.low_bytes().min(total_before / 2)
+        } else {
+            total_before / 2
+        }
+    } else {
+        config.low_bytes()
+    };
+    if !disk_low_emergency && total_before < high_bytes {
         return Ok(stats);
     }
 
@@ -578,7 +565,9 @@ pub fn run_eviction_cycle(
         _ => config.min_residency_secs,
     };
     let min_residency = Duration::from_secs(effective_min_res_secs);
-    let hard_freeze = tbw_level == TbwLevel::Hard && total_before < config.emergency_bytes();
+    let hard_freeze = !disk_low_emergency
+        && tbw_level == TbwLevel::Hard
+        && total_before < config.emergency_bytes();
 
     let access_map = tracker.snapshot();
     let mut live_phys_by_path: HashMap<PathBuf, u64> = HashMap::new();
@@ -602,7 +591,7 @@ pub fn run_eviction_cycle(
             stats.skipped_dirty += 1;
             continue;
         }
-        if hard_freeze && policy != CachePolicy::NeverCache {
+        if hard_freeze {
             stats.skipped_tbw_frozen += 1;
             continue;
         }
@@ -610,11 +599,11 @@ pub fn run_eviction_cycle(
         let norm = AccessTracker::normalize(&rel);
         let tracked = access_map.get(&norm);
 
-        if policy != CachePolicy::NeverCache && logical_size >= REGION_MIN_FILE_BYTES {
+        if logical_size >= REGION_MIN_FILE_BYTES {
             if let Some(entry) = tracked {
                 if !entry.regions.is_empty() {
                     for (&ridx, re) in &entry.regions {
-                        if now.duration_since(re.first_hydrated) < min_residency {
+                        if !disk_low_emergency && now.duration_since(re.first_hydrated) < min_residency {
                             stats.skipped_residency += 1;
                             continue;
                         }
@@ -637,7 +626,6 @@ pub fn run_eviction_cycle(
                             offset: reg_off as i64,
                             length: reg_len,
                             region_idx: Some(ridx),
-                            is_never_cache: false,
                             priority_bucket: bucket,
                             freq: re.freq,
                             last_access: re.last_access,
@@ -658,15 +646,14 @@ pub fn run_eviction_cycle(
             ),
         };
 
-        if policy != CachePolicy::NeverCache && now.duration_since(first_hydrated) < min_residency {
+        if !disk_low_emergency && now.duration_since(first_hydrated) < min_residency {
             stats.skipped_residency += 1;
             continue;
         }
 
-        let priority_bucket = match (policy, tier) {
-            (CachePolicy::NeverCache, _) => 0,
-            (_, QueueTier::Small) => 1,
-            (_, QueueTier::Main) => 2,
+        let priority_bucket = match tier {
+            QueueTier::Small => 1,
+            QueueTier::Main => 2,
         };
 
         candidates.push(Candidate {
@@ -675,7 +662,6 @@ pub fn run_eviction_cycle(
             offset: 0,
             length: -1,
             region_idx: None,
-            is_never_cache: policy == CachePolicy::NeverCache,
             priority_bucket,
             freq,
             last_access,
@@ -714,7 +700,7 @@ pub fn run_eviction_cycle(
 
                 if let Some(ridx) = cand.region_idx {
                     stats.region_evicted += 1;
-                    tracker.record_region_evicted(&cand.rel, ridx, !cand.is_never_cache);
+                    tracker.record_region_evicted(&cand.rel, ridx, true);
                     crate::tc_debug!(
                         "EVICT",
                         "REGION dehydrated {} region={} (off={}, bucket={}, freq={}, freed={} B)",
@@ -727,7 +713,7 @@ pub fn run_eviction_cycle(
                     );
                 } else {
                     stats.evicted_files += 1;
-                    tracker.record_evicted(&cand.rel, !cand.is_never_cache);
+                    tracker.record_evicted(&cand.rel, true);
                     crate::tc_debug!(
                         "EVICT",
                         "dehydrated {} (bucket={}, freq={}, freed={} B)",
@@ -871,5 +857,40 @@ mod tests {
         let reg0_2 = e_big2.regions.get(&0).unwrap();
         assert_eq!(reg0_2.tier, QueueTier::Main);
         assert_eq!(reg0_2.freq, 2);
+    }
+
+    #[test]
+    fn test_eviction_config_adversarial_watermarks_and_disk_guard_fail_safe() {
+        // Inverted / out-of-range watermarks must never invert byte thresholds or panic
+        let inverted = EvictionConfig {
+            max_cache_bytes: 100 * 1024 * 1024,
+            high_watermark_pct: 70,
+            low_watermark_pct: 95,
+            min_residency_secs: 0,
+            emergency_watermark_pct: 50,
+        };
+        assert!(inverted.low_bytes() <= inverted.high_bytes());
+        assert!(inverted.high_bytes() <= inverted.emergency_bytes());
+        assert!(inverted.emergency_bytes() <= inverted.max_cache_bytes);
+
+        // Extreme values (0 and u64::MAX / 255%) must not overflow or divide by zero
+        let extreme = EvictionConfig {
+            max_cache_bytes: u64::MAX,
+            high_watermark_pct: 255,
+            low_watermark_pct: 255,
+            min_residency_secs: u64::MAX,
+            emergency_watermark_pct: 255,
+        };
+        assert!(extreme.high_bytes() > 0);
+        assert!(extreme.low_bytes() <= extreme.high_bytes());
+        assert!(extreme.emergency_bytes() >= extreme.high_bytes());
+
+        // Nonexistent path must fail-safe to false (never trigger false emergency eviction)
+        assert!(!is_volume_critically_low(Path::new(
+            r"Z:\__nonexistent_tidecache_volume_check__"
+        )));
+        // Real existing temp dir should return valid positive volume size
+        let space = query_volume_space(&std::env::temp_dir());
+        assert!(space.map(|(_, total)| total > 0).unwrap_or(false));
     }
 }

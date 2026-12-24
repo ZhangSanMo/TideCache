@@ -177,32 +177,6 @@ impl Lang {
             Lang::Zh => format!("{}：路径规则 '{}' 不能包含空段 '//' 或 '..'", label, tok),
         }
     }
-
-    pub fn err_conflict_ext(self, ext: &str) -> String {
-        match self {
-            Lang::En => format!(
-                "Conflict: extension '{}' is listed in both [pin] and [never_cache]",
-                ext
-            ),
-            Lang::Zh => format!(
-                "规则冲突：扩展名 '{}' 同时出现在「常驻 SSD」和「不缓存」中",
-                ext
-            ),
-        }
-    }
-
-    pub fn err_conflict_path(self, path: &str) -> String {
-        match self {
-            Lang::En => format!(
-                "Conflict: path '{}' is listed in both [pin] and [never_cache]",
-                path
-            ),
-            Lang::Zh => format!(
-                "规则冲突：路径 '{}' 同时出现在「常驻 SSD」和「不缓存」中",
-                path
-            ),
-        }
-    }
 }
 
 #[cfg(test)]

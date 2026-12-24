@@ -43,6 +43,7 @@ pub struct MountRuntimeArgs {
 struct EngineStatusProvider {
     sync_root: PathBuf,
     cold_store: PathBuf,
+    profile: String,
     config_file: Option<String>,
     rules_file: Option<String>,
     evict_cfg: EvictionConfig,
@@ -144,6 +145,8 @@ impl StatusProvider for EngineStatusProvider {
             fetch_size_buckets: fstats.size_buckets(),
             top_fetch_paths: self.fetch_engine.top_fetch_paths(10),
             runtime_config: Some(self.runtime_cfg.clone()),
+            log_level: crate::logging::current_global_level().as_str().to_lowercase(),
+            profile: self.profile.clone(),
         }
     }
 }
@@ -192,12 +195,15 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         },
         ..Default::default()
     });
+    let effective_workers = cfg.effective_workers();
+    let profile_str = cfg.protection_profile().as_str().to_string();
     crate::tc_info!(
         "MOUNT",
-        "starting sync_root={} cold_store={} workers={} level={} log_file={}",
+        "starting sync_root={} cold_store={} profile={} workers={} level={} log_file={}",
         sync_root.display(),
         cold_store.display(),
-        cfg.mount.workers,
+        profile_str,
+        effective_workers,
         parsed_level.as_str(),
         resolved_log_file
             .as_ref()
@@ -226,7 +232,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         high_watermark_pct: cfg.cache.high_watermark,
         low_watermark_pct: cfg.cache.low_watermark,
         min_residency_secs: cfg.cache.min_residency_secs,
-        never_cache_idle_secs: cfg.cache.never_cache_idle_secs,
         emergency_watermark_pct: cfg.cache.emergency_watermark,
     };
 
@@ -244,7 +249,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
 
     let ctx = CallbackContext::new(
         cold_store.clone(),
-        cfg.mount.workers,
+        effective_workers,
         cfg.mount.random_align_kb,
         dirty_tracker.clone(),
         access_tracker.clone(),
@@ -272,11 +277,10 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     };
 
     let runtime_cfg = RuntimeConfigSummary {
-        workers: cfg.mount.workers,
+        workers: effective_workers,
         random_align_kb: cfg.mount.random_align_kb,
         debounce_ms: cfg.writeback.debounce_ms,
         min_residency_secs: cfg.cache.min_residency_secs,
-        never_cache_idle_secs: cfg.cache.never_cache_idle_secs,
         reconcile_interval_secs: cfg.reconcile.interval_secs,
         evict_interval_secs: cfg.cache.evict_interval_secs,
     };
@@ -284,6 +288,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let status_provider: Arc<dyn StatusProvider> = Arc::new(EngineStatusProvider {
         sync_root: sync_root.clone(),
         cold_store: cold_store.clone(),
+        profile: profile_str,
         config_file: args.config_path.as_ref().map(|p| p.display().to_string()),
         rules_file: cfg.mount.rules_file.as_ref().map(|p| p.display().to_string()),
         evict_cfg: evict_cfg.clone(),
@@ -325,6 +330,8 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let mut last_heat_persist = Instant::now();
     let mut last_ts_sample = Instant::now();
     let mut last_evict_hydrated_bytes = 0u64;
+    let mut last_churn_count = 0u64;
+    let mut churn_residency_mult = 1u64;
 
     loop {
         if args.external_shutdown.load(Ordering::SeqCst)
@@ -360,12 +367,10 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                         metrics.record_rules_reload_ok();
                         crate::tc_info!(
                             "RULES",
-                            "hot-reloaded from {}: pin_ext={:?} pin_paths={:?} nc_ext={:?} nc_paths={:?}",
+                            "hot-reloaded from {}: pin_ext={:?} pin_paths={:?}",
                             p.display(),
                             sum.pin_extensions,
-                            sum.pin_paths,
-                            sum.never_cache_extensions,
-                            sum.never_cache_paths
+                            sum.pin_paths
                         );
                     }
                     Err(e) => {
@@ -475,27 +480,50 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             .as_ref()
             .map(|p| p.exists())
             .unwrap_or(false);
-        let evict_int_due = (evict_cfg.is_enabled() || evict_cfg.never_cache_idle_secs > 0)
+        let evict_int_due = evict_cfg.is_enabled()
             && cfg.cache.evict_interval_secs > 0
             && last_evict.elapsed() >= Duration::from_secs(cfg.cache.evict_interval_secs);
 
         let cur_session_hydrated = tbw.session_written();
+        let hydrated_delta = cur_session_hydrated.saturating_sub(last_evict_hydrated_bytes);
+        // Event-driven fast reaction during heavy hydration bursts (>= 1% quota or 64 MiB),
+        // otherwise periodic check only when new data was hydrated or 5-min safety scan elapsed.
+        let burst_threshold = (evict_cfg.max_cache_bytes / 100).max(64 * 1024 * 1024);
+        let burst_due = evict_cfg.is_enabled()
+            && hydrated_delta >= burst_threshold
+            && last_evict.elapsed() >= Duration::from_secs(2);
         let rules_snap = rules.snapshot();
-        let should_run_periodic = evict_int_due
-            && (cur_session_hydrated != last_evict_hydrated_bytes
-                || access_tracker.has_idle_never_cache(&rules_snap, evict_cfg.never_cache_idle_secs)
-                || last_full_scan.elapsed() >= Duration::from_secs(300));
+        let should_run_periodic = burst_due
+            || (evict_int_due
+                && (hydrated_delta > 0 || last_full_scan.elapsed() >= Duration::from_secs(300)));
 
         if ipc_evict || evict_trig_fired || should_run_periodic {
             last_evict = Instant::now();
             last_full_scan = Instant::now();
             last_evict_hydrated_bytes = cur_session_hydrated;
 
+            // Churn-adaptive residency damping: stretch min_residency_secs (up to 4x, capped 600s)
+            // when rehydration churn rises, and decay back to 1x once stable.
+            let cur_churn = access_tracker.rehydration_churn.load(Ordering::Relaxed);
+            if cur_churn > last_churn_count {
+                churn_residency_mult = (churn_residency_mult * 2).min(4);
+                last_churn_count = cur_churn;
+            } else if churn_residency_mult > 1 {
+                churn_residency_mult /= 2;
+            }
+            let mut effective_evict_cfg = evict_cfg.clone();
+            if effective_evict_cfg.min_residency_secs > 0 && churn_residency_mult > 1 {
+                effective_evict_cfg.min_residency_secs = effective_evict_cfg
+                    .min_residency_secs
+                    .saturating_mul(churn_residency_mult)
+                    .min(600);
+            }
+
             let tbw_level = tbw.level();
             metrics.evict_running.store(true, Ordering::SeqCst);
             let res = run_eviction_cycle(
                 &sync_root,
-                &evict_cfg,
+                &effective_evict_cfg,
                 &access_tracker,
                 &dirty_tracker,
                 &rules_snap,
@@ -530,13 +558,12 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                     let ghost_hits = access_tracker.ghost_hits.load(Ordering::Relaxed);
                     let msg = match &res {
                         Ok(st) => format!(
-                            "OK triggered={} before={} after={} evicted={} region_evicted={} nc_idle_evicted={} reclaimed={} pinned={} dirty={} residency={} tbw_frozen={} small_skip={} seq_coalesced={} tbw_written={} tbw_exceeded={} tbw_level={} waf={:.2} ghost_hits={}",
+                            "OK triggered={} before={} after={} evicted={} region_evicted={} reclaimed={} pinned={} dirty={} residency={} tbw_frozen={} small_skip={} seq_coalesced={} tbw_written={} tbw_exceeded={} tbw_level={} waf={:.2} ghost_hits={}",
                             st.triggered,
                             st.total_physical_before,
                             st.total_physical_after,
                             st.evicted_files,
                             st.region_evicted,
-                            st.nc_idle_evicted,
                             st.bytes_reclaimed,
                             st.skipped_pinned,
                             st.skipped_dirty,
@@ -556,16 +583,15 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 }
             }
             if let Ok(st) = res {
-                if st.evicted_files > 0 || st.region_evicted > 0 || st.nc_idle_evicted > 0 {
+                if st.evicted_files > 0 || st.region_evicted > 0 {
                     crate::tc_info!(
                         "EVICT",
-                        "triggered={} before={} after={} evicted={} region={} nc_idle={} reclaimed={} B",
+                        "triggered={} before={} after={} evicted={} region={} reclaimed={} B",
                         st.triggered,
                         st.total_physical_before,
                         st.total_physical_after,
                         st.evicted_files,
                         st.region_evicted,
-                        st.nc_idle_evicted,
                         st.bytes_reclaimed
                     );
                 } else if st.triggered {

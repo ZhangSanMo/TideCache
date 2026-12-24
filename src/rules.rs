@@ -7,7 +7,6 @@ use std::sync::{Arc, RwLock};
 pub enum CachePolicy {
     Normal,
     Pin,
-    NeverCache,
 }
 
 /// Thread-safe, hot-reloadable wrapper around an immutable `RuleEngine` snapshot.
@@ -49,8 +48,6 @@ impl SharedRules {
 pub struct RuleEngine {
     pin_exts: Vec<String>,
     pin_prefixes: Vec<String>,
-    never_cache_exts: Vec<String>,
-    never_cache_prefixes: Vec<String>,
 }
 
 impl RuleEngine {
@@ -62,8 +59,6 @@ impl RuleEngine {
         crate::ipc::RulesSummary {
             pin_extensions: self.pin_exts.clone(),
             pin_paths: self.pin_prefixes.clone(),
-            never_cache_extensions: self.never_cache_exts.clone(),
-            never_cache_paths: self.never_cache_prefixes.clone(),
         }
     }
 
@@ -82,10 +77,6 @@ impl RuleEngine {
     ///   "config/",
     ///   "shaders/",
     /// ]
-    ///
-    /// [never_cache]
-    /// extensions = ["mkv", "mp4"]
-    /// paths = ["videos/"]
     /// ```
     pub fn from_toml_str(input: &str) -> Result<Self> {
         let mut engine = Self::default();
@@ -136,7 +127,7 @@ impl RuleEngine {
     }
 
     /// Evaluate policy for a relative path inside Sync Root.
-    /// Precedence: Pin > NeverCache > Normal (fail-safe: never evict pinned files).
+    /// Precedence: Pin > Normal (fail-safe: never evict pinned files).
     pub fn evaluate(&self, rel_path: &str) -> CachePolicy {
         let norm = rel_path.replace('/', "\\").trim_start_matches('\\').to_lowercase();
         let ext = Path::new(&norm)
@@ -146,9 +137,6 @@ impl RuleEngine {
 
         if self.matches_list(&norm, ext, &self.pin_prefixes, &self.pin_exts) {
             return CachePolicy::Pin;
-        }
-        if self.matches_list(&norm, ext, &self.never_cache_prefixes, &self.never_cache_exts) {
-            return CachePolicy::NeverCache;
         }
         CachePolicy::Normal
     }
@@ -194,22 +182,6 @@ fn apply_rule(engine: &mut RuleEngine, section: &str, key: &str, raw_val: &str) 
         }
         ("pin", "paths") => {
             engine.pin_prefixes.extend(
-                values
-                    .into_iter()
-                    .map(|s| normalize_prefix(&s))
-                    .filter(|s| !s.is_empty()),
-            );
-        }
-        ("never_cache", "extensions") => {
-            engine.never_cache_exts.extend(
-                values
-                    .into_iter()
-                    .map(|s| s.trim_start_matches('.').to_lowercase())
-                    .filter(|s| !s.is_empty()),
-            );
-        }
-        ("never_cache", "paths") => {
-            engine.never_cache_prefixes.extend(
                 values
                     .into_iter()
                     .map(|s| normalize_prefix(&s))
@@ -430,6 +402,7 @@ paths = [
   "saves/",
 ]
 
+# Legacy [never_cache] sections are safely ignored for backwards compatibility
 [never_cache]
 extensions = ["mkv", "mp4"]
 paths = ["log", "videos/"]
@@ -439,56 +412,48 @@ paths = ["log", "videos/"]
         assert_eq!(engine.evaluate("config_backup\\a.dat"), CachePolicy::Normal);
         assert_eq!(engine.evaluate("saves\\slot1.bin"), CachePolicy::Pin);
         assert_eq!(engine.evaluate("game\\player.sav"), CachePolicy::Pin);
-        assert_eq!(engine.evaluate("log\\app.txt"), CachePolicy::NeverCache);
+        // Legacy [never_cache] entries evaluate as Normal
+        assert_eq!(engine.evaluate("log\\app.txt"), CachePolicy::Normal);
+        assert_eq!(engine.evaluate("videos\\intro.mkv"), CachePolicy::Normal);
         // Must NOT false-match prefix without segment boundary!
         assert_eq!(engine.evaluate("login.dll"), CachePolicy::Normal);
         assert_eq!(engine.evaluate("logo\\splash.png"), CachePolicy::Normal);
-        // Pin overrides NeverCache
         assert_eq!(engine.evaluate("videos\\intro.ini"), CachePolicy::Pin);
-        assert_eq!(engine.evaluate("videos\\intro.mkv"), CachePolicy::NeverCache);
     }
 
     #[test]
     fn test_shared_rules_hot_reload() {
         let shared = SharedRules::new(RuleEngine::empty());
         assert_eq!(shared.evaluate("a.sav"), CachePolicy::Normal);
-        assert_eq!(shared.evaluate("b.iso"), CachePolicy::Normal);
 
-        let updated = RuleEngine::from_toml_str(
-            "[pin]\nextensions = [\".sav\"]\n[never_cache]\nextensions = [\".iso\"]\n",
-        )
-        .unwrap();
+        let updated = RuleEngine::from_toml_str("[pin]\nextensions = [\".sav\"]\n").unwrap();
         shared.replace(updated);
 
         assert_eq!(shared.evaluate("a.sav"), CachePolicy::Pin);
-        assert_eq!(shared.evaluate("b.iso"), CachePolicy::NeverCache);
         assert_eq!(shared.summary().pin_extensions, vec!["sav"]);
-        assert_eq!(shared.summary().never_cache_extensions, vec!["iso"]);
     }
 
     #[test]
     fn test_glob_path_matching() {
         let toml = r#"
 [pin]
-paths = ["saves/slot?.bin"]
-
-[never_cache]
 paths = [
-  "games/meta/*.txt",
-  "games/**/*.pak",
+  "saves/slot?.bin",
+  "games/meta/*.ini",
+  "games/**/*.cfg",
 ]
 "#;
         let engine = RuleEngine::from_toml_str(toml).unwrap();
 
         // Single-segment wildcard `*`
-        assert_eq!(engine.evaluate("games\\meta\\readme.txt"), CachePolicy::NeverCache);
-        assert_eq!(engine.evaluate("games/meta/README.TXT"), CachePolicy::NeverCache);
-        assert_eq!(engine.evaluate("games\\meta\\config.ini"), CachePolicy::Normal);
-        assert_eq!(engine.evaluate("games\\meta\\sub\\readme.txt"), CachePolicy::Normal);
+        assert_eq!(engine.evaluate("games\\meta\\settings.ini"), CachePolicy::Pin);
+        assert_eq!(engine.evaluate("games/meta/SETTINGS.INI"), CachePolicy::Pin);
+        assert_eq!(engine.evaluate("games\\meta\\readme.txt"), CachePolicy::Normal);
+        assert_eq!(engine.evaluate("games\\meta\\sub\\settings.ini"), CachePolicy::Normal);
 
         // Cross-directory wildcard `**`
-        assert_eq!(engine.evaluate("games\\a.pak"), CachePolicy::NeverCache);
-        assert_eq!(engine.evaluate("games\\meta\\sub\\data.pak"), CachePolicy::NeverCache);
+        assert_eq!(engine.evaluate("games\\a.cfg"), CachePolicy::Pin);
+        assert_eq!(engine.evaluate("games\\meta\\sub\\data.cfg"), CachePolicy::Pin);
         assert_eq!(engine.evaluate("games\\meta\\sub\\data.dat"), CachePolicy::Normal);
 
         // Single-char wildcard `?`

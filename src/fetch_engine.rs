@@ -17,7 +17,7 @@ use windows::Win32::Storage::CloudFilters::{
 };
 
 use crate::eviction::AccessTracker;
-use crate::rules::{CachePolicy, SharedRules};
+use crate::rules::SharedRules;
 use crate::tbw::{TbwBudget, TbwLevel};
 
 pub const CLUSTER_ALIGN_SIZE: u64 = 4 * 1024; // 4 KiB NTFS cluster (zero alignment waste)
@@ -239,6 +239,7 @@ pub struct FetchEngine {
     handle_gen: AtomicU64,
     stats: Arc<FetchStats>,
     access_tracker: Arc<AccessTracker>,
+    #[allow(dead_code)]
     rules: Arc<SharedRules>,
     tbw: Arc<TbwBudget>,
     cold_health_cb: std::sync::OnceLock<Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>>,
@@ -573,11 +574,10 @@ impl FetchEngine {
             return (id, req_offset, req_len);
         }
 
-        let policy = self.rules.evaluate(rel_path);
         let tbw_level = self.tbw.level();
         let req_end = req_offset.saturating_add(req_len).min(file_size);
 
-        let max_window = if policy == CachePolicy::NeverCache || tbw_level == TbwLevel::Hard {
+        let max_window = if tbw_level == TbwLevel::Hard {
             0
         } else if tbw_level == TbwLevel::Soft {
             SOFT_MAX_READAHEAD_BYTES
@@ -1021,15 +1021,13 @@ mod tests {
 
     #[test]
     fn test_seq_map_bounded_and_zero_backward_pad() {
-        let rules = crate::rules::RuleEngine::from_toml_str("[never_cache]\nextensions=[\"mkv\"]\n").unwrap();
-        let eng = make_test_engine(rules, 0);
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
 
-        // NeverCache random 4K read -> exact 4 KiB, 0 pad, 0 read-ahead
+        // Random first 4K read -> exact 4 KiB (zero backward pad, zero read-ahead)
         let (f1, s, len) = eng.plan_and_register_flight("movie.mkv", 4096, 4096, 10 * 1024 * 1024);
         assert_eq!((s, len), (4096, 4096));
         release_flight(&eng, f1);
 
-        // Normal random first 4K read -> ALSO exact 4 KiB (zero backward pad!)
         let (f2, s2, len2) = eng.plan_and_register_flight("data.pak", 4096, 4096, 10 * 1024 * 1024);
         assert_eq!((s2, len2), (4096, 4096));
         release_flight(&eng, f2);

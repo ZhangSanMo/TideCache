@@ -95,8 +95,6 @@ enum Commands {
         #[arg(long)]
         min_residency_secs: Option<u64>,
         #[arg(long)]
-        never_cache_idle_secs: Option<u64>,
-        #[arg(long)]
         freq_cooldown_ms: Option<u64>,
         #[arg(long)]
         daily_tbw_budget_mb: Option<u64>,
@@ -254,7 +252,6 @@ fn main() -> Result<()> {
             low_watermark,
             emergency_watermark,
             min_residency_secs,
-            never_cache_idle_secs,
             freq_cooldown_ms,
             daily_tbw_budget_mb,
             tbw_state_file,
@@ -287,7 +284,6 @@ fn main() -> Result<()> {
                 low_watermark,
                 emergency_watermark,
                 min_residency_secs,
-                never_cache_idle_secs,
                 freq_cooldown_ms,
                 daily_tbw_budget_mb,
                 tbw_state_file,

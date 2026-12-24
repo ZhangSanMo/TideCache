@@ -83,7 +83,6 @@ pub struct EvictionSummary {
     pub total_physical_after: u64,
     pub evicted_files: u64,
     pub region_evicted: u64,
-    pub nc_idle_evicted: u64,
     pub bytes_reclaimed: u64,
 }
 
@@ -96,7 +95,6 @@ impl EvictionSummary {
             total_physical_after: st.total_physical_after,
             evicted_files: st.evicted_files as u64,
             region_evicted: st.region_evicted as u64,
-            nc_idle_evicted: st.nc_idle_evicted as u64,
             bytes_reclaimed: st.bytes_reclaimed,
         }
     }
