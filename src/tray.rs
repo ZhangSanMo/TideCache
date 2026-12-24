@@ -24,11 +24,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
     GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    ShowWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_DISABLED, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_ENDSESSION, WM_LBUTTONDBLCLK,
-    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_DISABLED,
+    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
+    WM_LBUTTONDBLCLK, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
 use crate::engine::{tray_color_for_snapshot, ReadyHandle, TrayHealthColor};
@@ -474,6 +474,21 @@ fn focus_existing_dashboard_ui() -> bool {
     false
 }
 
+unsafe extern "system" fn close_dashboard_wnd_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid != 0 && pid != std::process::id() && is_pid_dashboard_ui(pid) {
+        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    BOOL(1)
+}
+
+fn close_all_dashboard_ui_windows() {
+    unsafe {
+        let _ = EnumWindows(Some(close_dashboard_wnd_cb), LPARAM(0));
+    }
+}
+
 pub fn launch_dashboard_ui(discovery_path: &Path) -> bool {
     if focus_existing_dashboard_ui() {
         return true;
@@ -571,17 +586,18 @@ unsafe fn show_context_menu(hwnd: HWND) {
 }
 
 unsafe fn perform_graceful_shutdown(hwnd: HWND, is_os_endsession: bool) {
-    let (handle, lang) = TRAY_STATE.with(|cell| {
+    let (handle, lang, should_close_ui) = TRAY_STATE.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(ref mut st) = *borrow {
             if st.quitting {
-                return (None, st.lang);
+                return (None, st.lang, false);
             }
             st.quitting = true;
             st.shutdown_flag.store(true, Ordering::SeqCst);
-            return (st.engine_handle.take(), st.lang);
+            let close_ui = is_os_endsession || st.exit_reason != TrayExitReason::Restart;
+            return (st.engine_handle.take(), st.lang, close_ui);
         }
-        (None, TrayLang::Zh)
+        (None, TrayLang::Zh, is_os_endsession)
     });
 
     if let Some(h) = handle {
@@ -596,6 +612,11 @@ unsafe fn perform_graceful_shutdown(hwnd: HWND, is_os_endsession: bool) {
         if is_os_endsession {
             let _ = ShutdownBlockReasonDestroy(hwnd);
         }
+    }
+    if should_close_ui {
+        // Close UI windows only after the engine finishes flushing dirty writes,
+        // so the dashboard can display its "shutting down / flushing..." toast first.
+        close_all_dashboard_ui_windows();
     }
     let _ = KillTimer(hwnd, TIMER_REFRESH_ID);
     remove_tray_icon(hwnd);

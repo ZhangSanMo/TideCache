@@ -13,9 +13,191 @@ use iced::{
 };
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    type Handle = *mut c_void;
+    type Hwnd = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+    type Lparam = isize;
+    type WndEnumProc = unsafe extern "system" fn(Hwnd, Lparam) -> Bool;
+
+    const ERROR_ACCESS_DENIED: Dword = 5;
+    const ERROR_ALREADY_EXISTS: Dword = 183;
+    const PROCESS_QUERY_LIMITED_INFORMATION: Dword = 0x1000;
+    const STILL_ACTIVE: Dword = 259;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: Bool,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn CloseHandle(h_object: Handle) -> Bool;
+        fn GetLastError() -> Dword;
+        fn GetCurrentProcessId() -> Dword;
+        fn OpenProcess(
+            dw_desired_access: Dword,
+            b_inherit_handle: Bool,
+            dw_process_id: Dword,
+        ) -> Handle;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
+        fn QueryFullProcessImageNameW(
+            h_process: Handle,
+            dw_flags: Dword,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut Dword,
+        ) -> Bool;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(lp_enum_func: WndEnumProc, l_param: Lparam) -> Bool;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn IsIconic(hwnd: Hwnd) -> Bool;
+        fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
+        fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+        fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
+    }
+
+    fn to_wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub struct SingleInstanceGuard {
+        handle: Handle,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Acquires a per-session named mutex for `tidecache-ui.exe`.
+    /// Returns `Some(guard)` if this process is the sole instance, or `None`
+    /// after attempting to focus an existing instance window.
+    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        let name = to_wide_z("Local\\TideCacheUI_SingleInstance");
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            // If mutex creation unexpectedly fails, avoid blocking launch.
+            return Some(SingleInstanceGuard { handle });
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ALREADY_EXISTS {
+            focus_existing_ui_window();
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
+    }
+
+    pub fn is_pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                // Access denied means the process exists under another privilege level.
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            let mut exit_code: Dword = 0;
+            let ok = GetExitCodeProcess(h, &mut exit_code);
+            let _ = CloseHandle(h);
+            ok != 0 && exit_code == STILL_ACTIVE
+        }
+    }
+
+    fn is_pid_ui_exe(pid: u32) -> bool {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut buf = [0u16; 1024];
+            let mut len: Dword = buf.len() as Dword;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+            let _ = CloseHandle(h);
+            if ok == 0 || len == 0 {
+                return false;
+            }
+            let path = String::from_utf16_lossy(&buf[..len as usize]);
+            Path::new(&path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("tidecache-ui.exe"))
+                .unwrap_or(false)
+        }
+    }
+
+    unsafe extern "system" fn find_existing_ui_cb(hwnd: Hwnd, lparam: Lparam) -> Bool {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut pid: Dword = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 || pid == GetCurrentProcessId() || !is_pid_ui_exe(pid) {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.starts_with("TideCache") {
+                let slot = &mut *(lparam as *mut Option<Hwnd>);
+                *slot = Some(hwnd);
+                return 0;
+            }
+        }
+        1
+    }
+
+    fn focus_existing_ui_window() {
+        unsafe {
+            let mut found: Option<Hwnd> = None;
+            let _ = EnumWindows(
+                find_existing_ui_cb,
+                &mut found as *mut Option<Hwnd> as Lparam,
+            );
+            if let Some(hwnd) = found {
+                if IsIconic(hwnd) != 0 {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win32 {
+    pub struct SingleInstanceGuard;
+    pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+        Some(SingleInstanceGuard)
+    }
+    pub fn is_pid_alive(pid: u32) -> bool {
+        pid != 0
+    }
+}
 
 // Light theme palette
 const BG_APP: Color = Color::from_rgb(0.953, 0.965, 0.980); // #F3F6FA
@@ -360,7 +542,9 @@ fn find_discovery(explicit: Option<&Path>) -> Option<(PathBuf, InstanceDiscovery
     if let Some(p) = explicit {
         if let Ok(raw) = std::fs::read_to_string(p) {
             if let Ok(info) = serde_json::from_str::<InstanceDiscovery>(&raw) {
-                return Some((p.to_path_buf(), info));
+                if win32::is_pid_alive(info.pid) {
+                    return Some((p.to_path_buf(), info));
+                }
             }
         }
     }
@@ -375,7 +559,9 @@ fn find_discovery(explicit: Option<&Path>) -> Option<(PathBuf, InstanceDiscovery
         if p.extension().and_then(|x| x.to_str()) == Some("json") {
             if let Ok(raw) = std::fs::read_to_string(&p) {
                 if let Ok(info) = serde_json::from_str::<InstanceDiscovery>(&raw) {
-                    return Some((p, info));
+                    if win32::is_pid_alive(info.pid) {
+                        return Some((p, info));
+                    }
                 }
             }
         }
@@ -779,7 +965,8 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
 }
 
 fn http_req(disc: &InstanceDiscovery, method: &str, path: &str) -> Result<(u16, String), String> {
-    let mut s = TcpStream::connect(("127.0.0.1", disc.port))
+    let addr = SocketAddr::from(([127, 0, 0, 1], disc.port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
         .map_err(|e| format!("IPC connect failed: {}", e))?;
     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
@@ -1405,6 +1592,16 @@ impl TideUi {
             Message::QuitRequested(res) => match res {
                 Ok(()) => self.spawn_poll(),
                 Err(e) => {
+                    let daemon_gone = self
+                        .discovery
+                        .as_ref()
+                        .map(|d| !win32::is_pid_alive(d.pid))
+                        .unwrap_or(true)
+                        || e.starts_with("IPC connect failed:");
+                    if daemon_gone {
+                        // Daemon already exited or closed its IPC socket — finish exiting UI cleanly.
+                        return iced::exit();
+                    }
                     self.transition = ServiceTransition::None;
                     self.transition_ticks = 0;
                     self.toast = Some((e, true));
@@ -3077,6 +3274,9 @@ fn lvl_btn<'a>(label: &'static str, active: &'a str) -> Element<'a, Message> {
 }
 
 pub fn main() -> iced::Result {
+    let Some(_single_instance) = win32::acquire_single_instance() else {
+        return Ok(());
+    };
     let (setup_mode, _) = parse_setup_args();
     let (win_size, resizable) = if setup_mode {
         (Size::new(560.0, 505.0), false)
