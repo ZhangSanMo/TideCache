@@ -50,11 +50,94 @@ fn default_profile_str() -> String {
     "balanced".to_string()
 }
 
+/// Configurable protection profile preset (`[[profiles]]` in `config.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProfilePreset {
+    pub id: String,
+    pub label: String,
+    pub label_en: String,
+    pub daily_budget_mb: u64,
+    pub min_residency_secs: u64,
+}
+
+/// Configurable `[pin]` quick preset (`[[pin_presets]]` in `config.toml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PinPreset {
+    pub id: String,
+    pub label: String,
+    pub label_en: String,
+    pub extensions: Vec<String>,
+    pub paths: Vec<String>,
+}
+
+pub fn default_profiles() -> Vec<ProfilePreset> {
+    vec![
+        ProfilePreset {
+            id: "performance".into(),
+            label: "极速性能".into(),
+            label_en: "Performance".into(),
+            daily_budget_mb: 51200,
+            min_residency_secs: 60,
+        },
+        ProfilePreset {
+            id: "balanced".into(),
+            label: "均衡护盘".into(),
+            label_en: "Balanced".into(),
+            daily_budget_mb: 20480,
+            min_residency_secs: 120,
+        },
+        ProfilePreset {
+            id: "eco".into(),
+            label: "极致省盘".into(),
+            label_en: "Eco".into(),
+            daily_budget_mb: 10240,
+            min_residency_secs: 240,
+        },
+    ]
+}
+
+pub fn default_pin_presets() -> Vec<PinPreset> {
+    vec![
+        PinPreset {
+            id: "saves".into(),
+            label: "存档与配置".into(),
+            label_en: "Saves & Configs".into(),
+            extensions: vec![
+                ".ini".into(),
+                ".cfg".into(),
+                ".json".into(),
+                ".toml".into(),
+                ".sav".into(),
+                ".save".into(),
+            ],
+            paths: vec!["config/".into(), "saves/".into()],
+        },
+        PinPreset {
+            id: "shaders".into(),
+            label: "程序与着色器".into(),
+            label_en: "Binaries & Shaders".into(),
+            extensions: vec![
+                ".exe".into(),
+                ".dll".into(),
+                ".dxbc".into(),
+                ".pso".into(),
+            ],
+            paths: vec!["shaders/".into()],
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TideConfig {
     #[serde(default = "default_profile_str")]
     pub profile: String,
+    #[serde(default)]
+    pub profiles: Vec<ProfilePreset>,
+    #[serde(default)]
+    pub pin_presets: Vec<PinPreset>,
     pub mount: MountSection,
     pub writeback: WritebackSection,
     pub reconcile: ReconcileSection,
@@ -67,6 +150,8 @@ impl Default for TideConfig {
     fn default() -> Self {
         Self {
             profile: default_profile_str(),
+            profiles: Vec::new(),
+            pin_presets: Vec::new(),
             mount: MountSection::default(),
             writeback: WritebackSection::default(),
             reconcile: ReconcileSection::default(),
@@ -244,9 +329,37 @@ impl TideConfig {
         ProtectionProfile::parse(&self.profile)
     }
 
+    pub fn effective_profiles(&self) -> Vec<ProfilePreset> {
+        let custom: Vec<ProfilePreset> = self
+            .profiles
+            .iter()
+            .filter(|p| !p.id.trim().is_empty())
+            .cloned()
+            .collect();
+        if custom.is_empty() {
+            default_profiles()
+        } else {
+            custom
+        }
+    }
+
+    pub fn effective_pin_presets(&self) -> Vec<PinPreset> {
+        let custom: Vec<PinPreset> = self
+            .pin_presets
+            .iter()
+            .filter(|p| !p.id.trim().is_empty())
+            .cloned()
+            .collect();
+        if custom.is_empty() {
+            default_pin_presets()
+        } else {
+            custom
+        }
+    }
+
     pub fn default_template() -> &'static str {
         r#"# TideCache Configuration
-# Protection profile: "performance" | "balanced" | "eco"
+# Protection profile: "performance" | "balanced" | "eco" (or any custom [[profiles]] id)
 # Advanced tuning knobs (watermarks, workers, residency, logging) are managed automatically
 # and remain optional overrides if needed.
 profile = "balanced"
@@ -267,6 +380,29 @@ max_cache_mb = 51200
 
 [tbw]
 daily_budget_mb = 20480
+
+# Optional: customize protection profile buttons shown in the dashboard.
+# [[profiles]]
+# id = "performance"
+# label = "极速性能"
+# label_en = "Performance"
+# daily_budget_mb = 51200
+# min_residency_secs = 60
+#
+# [[profiles]]
+# id = "night_dl"
+# label = "挂机下载"
+# label_en = "Night Download"
+# daily_budget_mb = 102400
+# min_residency_secs = 30
+
+# Optional: customize quick [pin] preset buttons shown in Rules & Config.
+# [[pin_presets]]
+# id = "saves"
+# label = "存档与配置"
+# label_en = "Saves & Configs"
+# extensions = [".ini", ".cfg", ".json", ".toml", ".sav", ".save"]
+# paths = ["config/", "saves/"]
 "#
     }
 }
@@ -475,5 +611,40 @@ unknown_future_key = 123
 
         // Broken TOML syntax must return Err rather than panic
         assert!(TideConfig::from_toml_str("[mount\ncold_store = ???").is_err());
+    }
+
+    #[test]
+    fn test_custom_profiles_and_pin_presets_with_default_fallback() {
+        let defaults = TideConfig::default();
+        assert_eq!(defaults.effective_profiles().len(), 3);
+        assert_eq!(defaults.effective_pin_presets().len(), 2);
+
+        let custom_toml = r#"
+profile = "night_dl"
+
+[[profiles]]
+id = "night_dl"
+label = "挂机下载"
+label_en = "Night Download"
+daily_budget_mb = 102400
+min_residency_secs = 30
+
+[[pin_presets]]
+id = "unreal"
+label = "虚幻存档"
+label_en = "UE Saves"
+extensions = [".sav", ".ini"]
+paths = ["Saved/"]
+"#;
+        let cfg = TideConfig::from_toml_str(custom_toml).unwrap();
+        let profs = cfg.effective_profiles();
+        assert_eq!(profs.len(), 1);
+        assert_eq!(profs[0].id, "night_dl");
+        assert_eq!(profs[0].daily_budget_mb, 102400);
+        let pins = cfg.effective_pin_presets();
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins[0].id, "unreal");
+        assert_eq!(pins[0].extensions, vec![".sav", ".ini"]);
+        assert_eq!(pins[0].paths, vec!["Saved/"]);
     }
 }

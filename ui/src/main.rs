@@ -169,6 +169,96 @@ struct RulesEditor {
 }
 
 #[derive(Debug, Clone, Default)]
+struct ProfilePreset {
+    id: String,
+    label: String,
+    label_en: String,
+    daily_budget_gb: u64,
+    min_residency_secs: u64,
+}
+
+impl ProfilePreset {
+    fn display_label(&self, lang: Lang) -> &str {
+        match lang {
+            Lang::En if !self.label_en.trim().is_empty() => self.label_en.as_str(),
+            _ if !self.label.trim().is_empty() => self.label.as_str(),
+            _ => self.id.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct PinPreset {
+    id: String,
+    label: String,
+    label_en: String,
+    extensions: Vec<String>,
+    paths: Vec<String>,
+}
+
+impl PinPreset {
+    fn display_label(&self, lang: Lang) -> &str {
+        match lang {
+            Lang::En if !self.label_en.trim().is_empty() => self.label_en.as_str(),
+            _ if !self.label.trim().is_empty() => self.label.as_str(),
+            _ => self.id.as_str(),
+        }
+    }
+}
+
+fn default_profiles() -> Vec<ProfilePreset> {
+    vec![
+        ProfilePreset {
+            id: "performance".into(),
+            label: "极速性能".into(),
+            label_en: "Performance".into(),
+            daily_budget_gb: 50,
+            min_residency_secs: 60,
+        },
+        ProfilePreset {
+            id: "balanced".into(),
+            label: "均衡护盘".into(),
+            label_en: "Balanced".into(),
+            daily_budget_gb: 20,
+            min_residency_secs: 120,
+        },
+        ProfilePreset {
+            id: "eco".into(),
+            label: "极致省盘".into(),
+            label_en: "Eco".into(),
+            daily_budget_gb: 10,
+            min_residency_secs: 240,
+        },
+    ]
+}
+
+fn default_pin_presets() -> Vec<PinPreset> {
+    vec![
+        PinPreset {
+            id: "saves".into(),
+            label: "存档与配置".into(),
+            label_en: "Saves & Configs".into(),
+            extensions: vec![
+                ".ini".into(),
+                ".cfg".into(),
+                ".json".into(),
+                ".toml".into(),
+                ".sav".into(),
+                ".save".into(),
+            ],
+            paths: vec!["config/".into(), "saves/".into()],
+        },
+        PinPreset {
+            id: "shaders".into(),
+            label: "程序与着色器".into(),
+            label_en: "Binaries & Shaders".into(),
+            extensions: vec![".exe".into(), ".dll".into(), ".dxbc".into(), ".pso".into()],
+            paths: vec!["shaders/".into()],
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Default)]
 struct ConfigEditor {
     initialized: bool,
     loaded_from: String,
@@ -177,6 +267,8 @@ struct ConfigEditor {
     profile: String,
     max_cache_gb: String,
     daily_budget_gb: String,
+    profiles: Vec<ProfilePreset>,
+    pin_presets: Vec<PinPreset>,
     error: Option<String>,
 }
 
@@ -225,13 +317,13 @@ enum Message {
     // Rules editor
     PinExtChanged(String),
     PinPathsChanged(String),
-    ApplyPinPreset(&'static str),
+    ApplyPinPreset(String),
     SaveAndReloadRules,
     ReloadRulesFromDisk,
     // Config editor (streamlined)
     CfgColdStoreChanged(String),
     CfgSyncRootChanged(String),
-    CfgProfileSelected(&'static str),
+    CfgProfileSelected(String),
     CfgMaxCacheGbChanged(String),
     CfgTbwBudgetGbChanged(String),
     ToggleRuntimeDebugLog,
@@ -480,6 +572,78 @@ fn profile_defaults(profile: &str) -> (u64 /* tbw_gb */, i64 /* min_res_secs */)
     }
 }
 
+fn parse_profiles_from_toml(val: &toml::Value) -> Vec<ProfilePreset> {
+    let Some(arr) = val.get("profiles").and_then(|v| v.as_array()) else {
+        return default_profiles();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(tbl) = item.as_table() else { continue };
+        let Some(id) = tbl.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let label = tbl.get("label").and_then(|x| x.as_str()).unwrap_or(id).to_string();
+        let label_en = tbl.get("label_en").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let mb = tbl.get("daily_budget_mb").and_then(|x| x.as_integer()).unwrap_or(20480).max(0) as u64;
+        let gb = if mb == 0 { 0 } else { ((mb + 512) / 1024).max(1) };
+        let min_res = tbl.get("min_residency_secs").and_then(|x| x.as_integer()).unwrap_or(120).max(0) as u64;
+        out.push(ProfilePreset {
+            id: id.to_ascii_lowercase(),
+            label,
+            label_en,
+            daily_budget_gb: gb,
+            min_residency_secs: min_res,
+        });
+    }
+    if out.is_empty() {
+        default_profiles()
+    } else {
+        out
+    }
+}
+
+fn parse_pin_presets_from_toml(val: &toml::Value) -> Vec<PinPreset> {
+    let Some(arr) = val.get("pin_presets").and_then(|v| v.as_array()) else {
+        return default_pin_presets();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(tbl) = item.as_table() else { continue };
+        let Some(id) = tbl.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let label = tbl.get("label").and_then(|x| x.as_str()).unwrap_or(id).to_string();
+        let label_en = tbl.get("label_en").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let extensions = tbl
+            .get("extensions")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let paths = tbl
+            .get("paths")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        out.push(PinPreset {
+            id: id.to_string(),
+            label,
+            label_en,
+            extensions,
+            paths,
+        });
+    }
+    if out.is_empty() {
+        default_pin_presets()
+    } else {
+        out
+    }
+}
+
+fn find_profile<'a>(profiles: &'a [ProfilePreset], id: &str) -> Option<&'a ProfilePreset> {
+    let needle = id.trim().to_ascii_lowercase();
+    profiles.iter().find(|p| p.id.eq_ignore_ascii_case(&needle))
+}
+
 fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> ConfigEditor {
     let mut ed = ConfigEditor {
         initialized: true,
@@ -487,7 +651,8 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
         cold_store: status.map(|s| s.cold_store.clone()).unwrap_or_default(),
         sync_root: status.map(|s| s.sync_root.clone()).unwrap_or_default(),
         profile: status
-            .map(|s| normalize_profile_key(&s.profile).to_string())
+            .map(|s| s.profile.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "balanced".into()),
         max_cache_gb: status
             .map(|s| mb_to_gb_string(s.max_cache_bytes / (1024 * 1024)))
@@ -495,13 +660,20 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
         daily_budget_gb: status
             .map(|s| mb_to_gb_string(s.tbw_daily_limit_bytes / (1024 * 1024)))
             .unwrap_or_else(|| "20".into()),
+        profiles: default_profiles(),
+        pin_presets: default_pin_presets(),
         error: None,
     };
 
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(val) = raw.parse::<toml::Value>() {
+            ed.profiles = parse_profiles_from_toml(&val);
+            ed.pin_presets = parse_pin_presets_from_toml(&val);
             if let Some(v) = val.get("profile").and_then(|x| x.as_str()) {
-                ed.profile = normalize_profile_key(v).to_string();
+                let norm = v.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    ed.profile = norm;
+                }
             }
             if let Some(v) = val.get("mount").and_then(|c| c.get("cold_store")).and_then(|x| x.as_str()) {
                 ed.cold_store = v.to_string();
@@ -536,8 +708,15 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
         return Err("Daily TBW Budget (GB) must be 0 (unlimited) or between 1 and 16384".into());
     }
 
-    let profile_key = normalize_profile_key(&ed.profile);
-    let (_, profile_min_res) = profile_defaults(profile_key);
+    let profile_key = ed.profile.trim().to_ascii_lowercase();
+    let profile_key = if profile_key.is_empty() {
+        "balanced".to_string()
+    } else {
+        profile_key
+    };
+    let profile_min_res = find_profile(&ed.profiles, &profile_key)
+        .map(|p| p.min_residency_secs as i64)
+        .unwrap_or_else(|| profile_defaults(&profile_key).1);
 
     let mut root: toml::Value = if path.exists() {
         let raw = std::fs::read_to_string(path)
@@ -641,7 +820,21 @@ fn do_poll(
     };
 
     let status = match http_req(&disc, "GET", "/api/status") {
-        Ok((200, body)) => serde_json::from_str::<StatusSnapshot>(&body).ok(),
+        Ok((200, body)) => match serde_json::from_str::<StatusSnapshot>(&body) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                return PollResult {
+                    discovery: Some(disc),
+                    status: None,
+                    logs: Vec::new(),
+                    series: Vec::new(),
+                    error: Some(format!(
+                        "IPC schema mismatch (daemon/UI version out of sync?): {}",
+                        e
+                    )),
+                };
+            }
+        },
         Ok((code, body)) => {
             return PollResult {
                 discovery: None,
@@ -1300,23 +1493,38 @@ impl TideUi {
                 self.rules_ed.error = None;
                 Task::none()
             }
-            Message::ApplyPinPreset(preset) => {
-                let add_exts: &[&str] = match preset {
-                    "saves" => &[".ini", ".cfg", ".json", ".toml", ".sav", ".save"],
-                    "shaders" => &[".exe", ".dll", ".dxbc", ".pso"],
-                    _ => &[],
-                };
-                let mut existing: Vec<String> = split_strict_csv(&self.rules_ed.pin_ext)
-                    .into_iter()
-                    .map(|s| s.to_ascii_lowercase())
-                    .collect();
-                for &ext in add_exts {
-                    if !existing.iter().any(|e| e == ext) {
-                        existing.push(ext.to_string());
+            Message::ApplyPinPreset(preset_id) => {
+                if let Some(p) = self.cfg_ed.pin_presets.iter().find(|x| x.id == preset_id) {
+                    let mut existing_ext: Vec<String> = split_strict_csv(&self.rules_ed.pin_ext)
+                        .into_iter()
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect();
+                    for ext in &p.extensions {
+                        let norm = if ext.starts_with('.') {
+                            ext.to_ascii_lowercase()
+                        } else {
+                            format!(".{}", ext.to_ascii_lowercase())
+                        };
+                        if !existing_ext.iter().any(|e| e == &norm) {
+                            existing_ext.push(norm);
+                        }
                     }
+                    self.rules_ed.pin_ext = format_csv_list(&existing_ext);
+
+                    let mut existing_paths: Vec<String> = split_strict_csv(&self.rules_ed.pin_paths)
+                        .into_iter()
+                        .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    for path in &p.paths {
+                        let norm = path.replace('\\', "/").trim_matches('/').to_string();
+                        if !norm.is_empty() && !existing_paths.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
+                            existing_paths.push(norm);
+                        }
+                    }
+                    self.rules_ed.pin_paths = format_csv_list(&existing_paths);
+                    self.rules_ed.error = None;
                 }
-                self.rules_ed.pin_ext = format_csv_list(&existing);
-                self.rules_ed.error = None;
                 Task::none()
             }
             Message::SaveAndReloadRules => {
@@ -1388,11 +1596,16 @@ impl TideUi {
                 self.toast = Some((format!("Loaded rules from {}", path.display()), false));
                 Task::none()
             }
-            Message::CfgProfileSelected(prof) => {
-                let key = normalize_profile_key(prof);
-                let (tbw_gb, _) = profile_defaults(key);
-                self.cfg_ed.profile = key.to_string();
-                self.cfg_ed.daily_budget_gb = tbw_gb.to_string();
+            Message::CfgProfileSelected(prof_id) => {
+                if let Some(p) = find_profile(&self.cfg_ed.profiles, &prof_id) {
+                    self.cfg_ed.profile = p.id.clone();
+                    self.cfg_ed.daily_budget_gb = p.daily_budget_gb.to_string();
+                } else {
+                    let key = normalize_profile_key(&prof_id);
+                    let (tbw_gb, _) = profile_defaults(key);
+                    self.cfg_ed.profile = key.to_string();
+                    self.cfg_ed.daily_budget_gb = tbw_gb.to_string();
+                }
                 self.cfg_ed.error = None;
                 Task::none()
             }
@@ -2239,21 +2452,25 @@ fn view_config<'a>(
         ))
         .size(11)
         .color(TEXT_MUTED),
-        row![
-            text(lang.tr("Quick presets:", "快捷预设："))
-                .size(12)
-                .color(TEXT_SECONDARY),
-            button(text(lang.tr("+ Saves & Configs", "+ 存档与配置")).size(11))
-                .style(button::secondary)
-                .padding([4, 10])
-                .on_press(Message::ApplyPinPreset("saves")),
-            button(text(lang.tr("+ Binaries & Shaders", "+ 程序与着色器")).size(11))
-                .style(button::secondary)
-                .padding([4, 10])
-                .on_press(Message::ApplyPinPreset("shaders")),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
+        {
+            let mut preset_row = row![
+                text(lang.tr("Quick presets:", "快捷预设："))
+                    .size(12)
+                    .color(TEXT_SECONDARY),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
+            for p in &cfg_ed.pin_presets {
+                let lbl = format!("+ {}", p.display_label(lang));
+                preset_row = preset_row.push(
+                    button(text(lbl).size(11))
+                        .style(button::secondary)
+                        .padding([4, 10])
+                        .on_press(Message::ApplyPinPreset(p.id.clone())),
+                );
+            }
+            preset_row
+        },
         row![
             field_row(
                 lang.tr("[pin] extensions (comma-separated)", "[pin] 常驻扩展名（逗号分隔）"),
@@ -2336,46 +2553,52 @@ fn view_config<'a>(
         );
     }
 
-    let active_prof = normalize_profile_key(&cfg_ed.profile);
-    let profile_btn = |key: &'static str, label: &'static str| -> Element<'a, Message> {
-        let b = button(text(label).size(12)).padding([6, 12]);
-        if active_prof == key {
+    let active_prof = cfg_ed.profile.trim().to_ascii_lowercase();
+    let mut profile_row = row![
+        text(lang.tr("Protection Mode:", "护盘模式："))
+            .size(12)
+            .color(TEXT_SECONDARY),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+    for p in &cfg_ed.profiles {
+        let is_active = active_prof == p.id.to_ascii_lowercase();
+        let b = button(text(p.display_label(lang)).size(12)).padding([6, 12]);
+        let btn = if is_active {
             b.style(button::primary)
-                .on_press(Message::CfgProfileSelected(key))
-                .into()
+                .on_press(Message::CfgProfileSelected(p.id.clone()))
         } else {
             b.style(button::secondary)
-                .on_press(Message::CfgProfileSelected(key))
-                .into()
+                .on_press(Message::CfgProfileSelected(p.id.clone()))
+        };
+        profile_row = profile_row.push(btn);
+    }
+    let profile_desc = if let Some(p) = find_profile(&cfg_ed.profiles, &active_prof) {
+        match lang {
+            Lang::En => format!(
+                "{}: {} GB/day TBW budget · {}s base residency",
+                p.display_label(lang),
+                p.daily_budget_gb,
+                p.min_residency_secs
+            ),
+            Lang::Zh => format!(
+                "{}：每日 {} GB TBW 预算 · {} 秒基准驻留",
+                p.display_label(lang),
+                p.daily_budget_gb,
+                p.min_residency_secs
+            ),
         }
-    };
-    let profile_desc = match active_prof {
-        "performance" => lang.tr(
-            "Performance: 50 GB/day TBW budget · 60s base residency · faster warmup",
-            "极速性能：每日 50 GB TBW 预算 · 60 秒基准驻留 · 更快预热",
-        ),
-        "eco" => lang.tr(
-            "Eco: 10 GB/day TBW budget · 240s base residency · maximum SSD endurance",
-            "极致省盘：每日 10 GB TBW 预算 · 240 秒基准驻留 · 最大化延长 SSD 寿命",
-        ),
-        _ => lang.tr(
-            "Balanced (Recommended): 20 GB/day TBW budget · 120s base residency",
-            "均衡护盘（推荐）：每日 20 GB TBW 预算 · 120 秒基准驻留",
-        ),
+    } else {
+        lang.tr(
+            "Custom values active (customize presets via [[profiles]] in config.toml)",
+            "当前为自定义参数（可在 config.toml 中通过 [[profiles]] 配置快捷预设）",
+        )
+        .to_string()
     };
 
     let mut cfg_col = column![
         cfg_header,
-        row![
-            text(lang.tr("Protection Mode:", "护盘模式："))
-                .size(12)
-                .color(TEXT_SECONDARY),
-            profile_btn("performance", lang.tr("Performance", "极速性能")),
-            profile_btn("balanced", lang.tr("Balanced", "均衡护盘")),
-            profile_btn("eco", lang.tr("Eco", "极致省盘")),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
+        profile_row,
         text(profile_desc).size(11).color(TEXT_MUTED),
         row![
             field_row(
@@ -2676,19 +2899,26 @@ fn view_setup<'a>(
 
     let cache_hint = format_gb_hint(&cfg_ed.max_cache_gb, lang);
     let tbw_hint = format_gb_hint(&cfg_ed.daily_budget_gb, lang);
-    let active_prof = normalize_profile_key(&cfg_ed.profile);
-    let setup_prof_btn = |key: &'static str, label: &'static str| -> Element<'a, Message> {
-        let b = button(text(label).size(12)).padding([5, 11]);
-        if active_prof == key {
+    let active_prof = cfg_ed.profile.trim().to_ascii_lowercase();
+    let mut setup_prof_row = row![
+        text(lang.tr("Protection mode:", "护盘模式："))
+            .size(12)
+            .color(TEXT_SECONDARY),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+    for p in &cfg_ed.profiles {
+        let is_active = active_prof == p.id.to_ascii_lowercase();
+        let b = button(text(p.display_label(lang)).size(12)).padding([5, 11]);
+        let btn = if is_active {
             b.style(button::primary)
-                .on_press(Message::CfgProfileSelected(key))
-                .into()
+                .on_press(Message::CfgProfileSelected(p.id.clone()))
         } else {
             b.style(button::secondary)
-                .on_press(Message::CfgProfileSelected(key))
-                .into()
-        }
-    };
+                .on_press(Message::CfgProfileSelected(p.id.clone()))
+        };
+        setup_prof_row = setup_prof_row.push(btn);
+    }
 
     let mut form = column![
         row![
@@ -2717,16 +2947,7 @@ fn view_setup<'a>(
             .padding([9, 11])
             .size(13),
         Space::with_height(4),
-        row![
-            text(lang.tr("Protection mode:", "护盘模式："))
-                .size(12)
-                .color(TEXT_SECONDARY),
-            setup_prof_btn("performance", lang.tr("Performance", "极速性能")),
-            setup_prof_btn("balanced", lang.tr("Balanced", "均衡护盘")),
-            setup_prof_btn("eco", lang.tr("Eco", "极致省盘")),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
+        setup_prof_row,
         row![
             column![
                 row![
