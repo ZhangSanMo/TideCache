@@ -16,6 +16,68 @@ use crate::sync_root::{InstanceGuard, SyncConnection};
 use crate::tbw::TbwBudget;
 use crate::writeback::{DirtyTracker, WritebackService};
 
+const BUILD_REV: &str = match option_env!("TIDECACHE_BUILD_REV") {
+    Some(v) => v,
+    None => "unknown",
+};
+const MAX_SESSION_SNAPSHOTS: usize = 30;
+
+fn write_session_snapshot(
+    log_dir: &std::path::Path,
+    status: &StatusSnapshot,
+    timeseries: &[crate::metrics::TimeSeriesPoint],
+) -> Option<PathBuf> {
+    let sessions_dir = log_dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).ok()?;
+    let safe_rev: String = status
+        .build_rev
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ts = crate::logging::local_timestamp_compact();
+    let path = sessions_dir.join(format!("{}_{}.json", ts, safe_rev));
+    let payload = serde_json::json!({
+        "generated_at_ms": unix_now_ms(),
+        "status": status,
+        "timeseries": timeseries,
+    });
+    let json = serde_json::to_string_pretty(&payload).ok()?;
+    std::fs::write(&path, json).ok()?;
+    prune_session_snapshots(&sessions_dir, MAX_SESSION_SNAPSHOTS);
+    Some(path)
+}
+
+fn prune_session_snapshots(dir: &std::path::Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                return None;
+            }
+            let name = p.file_name()?.to_string_lossy().into_owned();
+            Some((name, p))
+        })
+        .collect();
+    if files.len() <= keep {
+        return;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let drop_count = files.len() - keep;
+    for (_, p) in files.into_iter().take(drop_count) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 pub struct ReadyHandle {
     pub sync_root: PathBuf,
     pub cold_store: PathBuf,
@@ -155,6 +217,11 @@ impl StatusProvider for EngineStatusProvider {
             runtime_config: Some(self.runtime_cfg.clone()),
             log_level: crate::logging::current_global_level().as_str().to_lowercase(),
             profile: self.profile.clone(),
+            build_rev: BUILD_REV.to_string(),
+            fetch_queue_coalesced: fstats.queue_coalesced.load(Ordering::Relaxed),
+            fetch_queue_wait_us: fstats.queue_wait_us.load(Ordering::Relaxed),
+            fetch_hdd_read_us: fstats.hdd_read_us.load(Ordering::Relaxed),
+            fetch_cf_execute_us: fstats.cf_execute_us.load(Ordering::Relaxed),
         }
     }
 }
@@ -207,7 +274,8 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let profile_str = cfg.protection_profile().as_str().to_string();
     crate::tc_info!(
         "MOUNT",
-        "starting sync_root={} cold_store={} profile={} workers={} level={} log_file={}",
+        "starting rev={} sync_root={} cold_store={} profile={} workers={} level={} log_file={}",
+        BUILD_REV,
         sync_root.display(),
         cold_store.display(),
         profile_str,
@@ -398,6 +466,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let disc_path = crate::ipc::discovery_path_for(&sync_root);
     crate::tc_info!("IPC", "listening on http://127.0.0.1:{}", ipc_server.discovery.port);
 
+    let log_dir_for_session = log_dir_for_ui.clone();
     if let Some(cb) = args.on_ready {
         cb(ReadyHandle {
             sync_root: sync_root.clone(),
@@ -810,7 +879,14 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         let _ = access_tracker.save_to_file(hf);
     }
     let summary = conn.context().fetch_engine.stats().summary();
+    let final_snap = status_provider.snapshot();
+    let final_ts = metrics.timeseries(360);
     conn.disconnect()?;
+    if let Some(ref ld) = log_dir_for_session {
+        if let Some(sp) = write_session_snapshot(ld, &final_snap, &final_ts) {
+            crate::tc_info!("MOUNT", "saved session snapshot to {}", sp.display());
+        }
+    }
     let line = format!(
         "Disconnected Sync Root cleanly: {} | {} | wb={} ren={} del={} | tbw_today={} B (limit={} B, level={}) | ghost_hits={} churn={}",
         sync_root.display(),
@@ -848,5 +924,46 @@ pub fn tray_color_for_snapshot(s: &StatusSnapshot) -> TrayHealthColor {
         TrayHealthColor::Amber
     } else {
         TrayHealthColor::Green
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_rev_and_prune_session_snapshots() {
+        assert!(!BUILD_REV.is_empty());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_sess_prune_{}_{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        for i in 0..5 {
+            let p = tmp.join(format!("20261223_12000{}_abc.json", i));
+            std::fs::write(&p, "{}").unwrap();
+        }
+        std::fs::write(tmp.join("notes.txt"), "keep").unwrap();
+
+        prune_session_snapshots(&tmp, 3);
+
+        let mut remaining: Vec<String> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        remaining.sort();
+        assert_eq!(
+            remaining,
+            vec![
+                "20261223_120002_abc.json",
+                "20261223_120003_abc.json",
+                "20261223_120004_abc.json",
+                "notes.txt",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

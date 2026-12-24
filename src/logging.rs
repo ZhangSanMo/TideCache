@@ -650,10 +650,80 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Format Unix epoch milliseconds as UTC `YYYY-MM-DD HH:MM:SS.mmm` with zero external crates.
+/// Howard Hinnant's days_from_civil algorithm (inverse of civil_from_days).
+#[cfg(windows)]
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+#[cfg(windows)]
+fn local_utc_offset_ms() -> i64 {
+    static OFFSET_MS: OnceLock<i64> = OnceLock::new();
+    *OFFSET_MS.get_or_init(|| {
+        use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+        let (utc, loc) = unsafe { (GetSystemTime(), GetLocalTime()) };
+        let to_secs = |st: windows::Win32::Foundation::SYSTEMTIME| -> i64 {
+            let days = days_from_civil(st.wYear as i64, st.wMonth as u32, st.wDay as u32);
+            days * 86_400 + st.wHour as i64 * 3_600 + st.wMinute as i64 * 60 + st.wSecond as i64
+        };
+        let diff_secs = to_secs(loc) - to_secs(utc);
+        // Round to nearest minute to eliminate sub-second race between the two calls.
+        let rounded_mins = if diff_secs >= 0 {
+            (diff_secs + 30) / 60
+        } else {
+            (diff_secs - 30) / 60
+        };
+        rounded_mins * 60_000
+    })
+}
+
+#[cfg(not(windows))]
+fn local_utc_offset_ms() -> i64 {
+    0
+}
+
+/// Compact local timestamp `YYYYMMDD_HHMMSS` for session snapshot filenames.
+pub fn local_timestamp_compact() -> String {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let st = unsafe { GetLocalTime() };
+        format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let s = format_timestamp_ms(unix_now_ms());
+        let date = s[..10].replace('-', "");
+        let time = s[11..19].replace(':', "");
+        format!("{}_{}", date, time)
+    }
+}
+
+/// Format Unix epoch milliseconds as local `YYYY-MM-DD HH:MM:SS.mmm` on Windows
+/// (UTC on non-Windows) with zero external crates. JSON `timestamp_ms` stays UTC epoch.
 pub fn format_timestamp_ms(ms: u64) -> String {
-    let total_secs = (ms / 1000) as i64;
-    let millis = ms % 1000;
+    let local_ms = (ms as i64).saturating_add(local_utc_offset_ms());
+    format_epoch_ms_signed(local_ms)
+}
+
+#[cfg(test)]
+fn format_timestamp_ms_utc(ms: u64) -> String {
+    format_epoch_ms_signed(ms as i64)
+}
+
+fn format_epoch_ms_signed(signed_ms: i64) -> String {
+    let total_secs = signed_ms.div_euclid(1000);
+    let millis = signed_ms.rem_euclid(1000) as u64;
     let days = total_secs.div_euclid(86_400);
     let secs_of_day = total_secs.rem_euclid(86_400);
     let hour = secs_of_day / 3600;
@@ -851,7 +921,21 @@ mod tests {
 
     #[test]
     fn test_timestamp_formatter_epoch() {
-        assert_eq!(format_timestamp_ms(0), "1970-01-01 00:00:00.000");
-        assert_eq!(format_timestamp_ms(1_700_000_000_123), "2023-11-14 22:13:20.123");
+        assert_eq!(format_timestamp_ms_utc(0), "1970-01-01 00:00:00.000");
+        assert_eq!(
+            format_timestamp_ms_utc(1_700_000_000_123),
+            "2023-11-14 22:13:20.123"
+        );
+        let expected_local =
+            format_epoch_ms_signed(1_700_000_000_123i64.saturating_add(local_utc_offset_ms()));
+        assert_eq!(format_timestamp_ms(1_700_000_000_123), expected_local);
+
+        let compact = local_timestamp_compact();
+        assert_eq!(compact.len(), 15);
+        assert_eq!(compact.as_bytes()[8], b'_');
+        assert!(compact
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| i == 8 || b.is_ascii_digit()));
     }
 }

@@ -137,6 +137,16 @@ pub struct StatusSnapshot {
     pub log_level: String,
     #[serde(default)]
     pub profile: String,
+    #[serde(default)]
+    pub build_rev: String,
+    #[serde(default)]
+    pub fetch_queue_coalesced: u64,
+    #[serde(default)]
+    pub fetch_queue_wait_us: u64,
+    #[serde(default)]
+    pub fetch_hdd_read_us: u64,
+    #[serde(default)]
+    pub fetch_cf_execute_us: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -769,6 +779,11 @@ mod tests {
                 runtime_config: None,
                 log_level: "info".into(),
                 profile: "balanced".into(),
+                build_rev: "test".into(),
+                fetch_queue_coalesced: 0,
+                fetch_queue_wait_us: 0,
+                fetch_hdd_read_us: 0,
+                fetch_cf_execute_us: 0,
             }
         }
     }

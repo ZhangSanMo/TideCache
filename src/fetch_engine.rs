@@ -61,6 +61,7 @@ pub struct FetchJob {
     pub caller_id: u16,
     pub caller_pid: Option<u32>,
     pub priority_hint: u8,
+    pub enqueued_at: Option<Instant>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -371,6 +372,9 @@ pub struct FetchStats {
     pub in_flight_deduped: AtomicU64,
     pub in_flight_canceled_bytes: AtomicU64,
     pub queue_coalesced: AtomicU64,
+    pub queue_wait_us: AtomicU64,
+    pub hdd_read_us: AtomicU64,
+    pub cf_execute_us: AtomicU64,
     pub ram_cache_hits: AtomicU64,
     pub ram_cache_hit_bytes: AtomicU64,
     pub errors: AtomicU64,
@@ -430,7 +434,7 @@ impl FetchStats {
 
     pub fn summary(&self) -> String {
         format!(
-            "requests={} aligned={} seq_coalesced={} q_coalesced={} req_bytes={} xfer_bytes={} waf={:.2}x raw_ratio={:.2}x confirmed_spec={} pad={} ra={} overlap={} dedup={} cancel_saved={} ram_hits={} ram_hit_bytes={} errors={} cancels={}",
+            "requests={} aligned={} seq_coalesced={} q_coalesced={} req_bytes={} xfer_bytes={} waf={:.2}x raw_ratio={:.2}x confirmed_spec={} pad={} ra={} overlap={} dedup={} cancel_saved={} ram_hits={} ram_hit_bytes={} q_wait_us={} hdd_read_us={} cf_exec_us={} errors={} cancels={}",
             self.total_requests.load(Ordering::Relaxed),
             self.aligned_requests.load(Ordering::Relaxed),
             self.seq_coalesced.load(Ordering::Relaxed),
@@ -447,6 +451,9 @@ impl FetchStats {
             self.in_flight_canceled_bytes.load(Ordering::Relaxed),
             self.ram_cache_hits.load(Ordering::Relaxed),
             self.ram_cache_hit_bytes.load(Ordering::Relaxed),
+            self.queue_wait_us.load(Ordering::Relaxed),
+            self.hdd_read_us.load(Ordering::Relaxed),
+            self.cf_execute_us.load(Ordering::Relaxed),
             self.errors.load(Ordering::Relaxed),
             self.cancellations.load(Ordering::Relaxed),
         )
@@ -850,6 +857,7 @@ impl FetchEngine {
         }
         guard.event_seq = guard.event_seq.saturating_add(1);
         job.submit_seq = guard.event_seq;
+        job.enqueued_at = Some(Instant::now());
         if job.priority_hint > 0 {
             guard.high_queue.push_back(job);
         } else {
@@ -1120,6 +1128,7 @@ impl FetchEngine {
                         }
                     }
                     if let Some((file, _, _, _)) = handle_cache.get_mut(&rel_path) {
+                        let t_hdd = Instant::now();
                         if file.seek(SeekFrom::Start(chunk_start)).is_ok() {
                             let mut slab = vec![0u8; slab_target];
                             let mut slab_filled = 0usize;
@@ -1136,6 +1145,9 @@ impl FetchEngine {
                             if slab_filled > 0
                                 && self.handle_gen.load(Ordering::Acquire) == cur_gen
                             {
+                                self.stats
+                                    .hdd_read_us
+                                    .fetch_add(t_hdd.elapsed().as_micros() as u64, Ordering::Relaxed);
                                 slab.truncate(slab_filled);
                                 self.ram_cache
                                     .lock()
@@ -1182,6 +1194,11 @@ impl FetchEngine {
                 self.stats
                     .queue_coalesced
                     .fetch_add(merged_count as u64, Ordering::Relaxed);
+            }
+            if let Some(enq) = job.enqueued_at {
+                self.stats
+                    .queue_wait_us
+                    .fetch_add(enq.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
 
             self.stats.total_requests.fetch_add(1, Ordering::Relaxed);
@@ -1626,6 +1643,12 @@ impl FetchEngine {
                     break;
                 }
 
+                static TRACE_TIMING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let trace_timing = *TRACE_TIMING
+                    .get_or_init(|| std::env::var_os("TIDECACHE_TRACE_TIMING").is_some());
+                let t_src_start = Instant::now();
+                let src_kind: &'static str;
+
                 // Fast path: check shared RAM read-ahead cache (zero HDD seek, zero copy)
                 let cached_slab = self
                     .ram_cache
@@ -1641,8 +1664,10 @@ impl FetchEngine {
                         self.stats
                             .ram_cache_hit_bytes
                             .fetch_add(n as u64, Ordering::Relaxed);
+                        src_kind = "ram";
                         (Some(arc_slab), ptr, n)
                     } else if use_ram_prefetch {
+                        src_kind = "hdd_slab";
                         // Sequential / large cold read: fetch one 512 KiB HDD-optimal slab into RAM,
                         // then commit only the requested SSD slice via CfExecute.
                         let slab_target =
@@ -1682,6 +1707,7 @@ impl FetchEngine {
                         let ptr = unsafe { arc_slab.as_ptr().add(in_chunk_off) };
                         (Some(arc_slab), ptr, n)
                     } else {
+                        src_kind = "hdd_raw";
                         // Pure random small read (streak == 0, < 64 KiB): read exact range directly
                         // into per-worker transfer_buf without polluting the RAM cache.
                         file.seek(SeekFrom::Start(current_offset))?;
@@ -1702,6 +1728,12 @@ impl FetchEngine {
                         }
                         (None, transfer_buf.as_ptr(), filled)
                     };
+                let src_us = t_src_start.elapsed().as_micros();
+                if src_kind != "ram" {
+                    self.stats
+                        .hdd_read_us
+                        .fetch_add(src_us as u64, Ordering::Relaxed);
+                }
 
                 // Pipeline sequential cold streams: prefetch next 512 KiB slab from HDD into RAM
                 // asynchronously *before* CfExecute blocks on the SSD write.
@@ -1714,6 +1746,7 @@ impl FetchEngine {
                     );
                 }
 
+                let t_cf_start = Instant::now();
                 unsafe {
                     let op_info = CF_OPERATION_INFO {
                         StructSize: size_of::<CF_OPERATION_INFO>() as u32,
@@ -1739,6 +1772,16 @@ impl FetchEngine {
                     };
 
                     CfExecute(&op_info, &mut op_params)?;
+                }
+                let cf_us = t_cf_start.elapsed().as_micros();
+                self.stats
+                    .cf_execute_us
+                    .fetch_add(cf_us as u64, Ordering::Relaxed);
+                if trace_timing {
+                    eprintln!(
+                        "[TRACE_TIME] off={} len={} src={} src_us={} cf_us={}",
+                        current_offset, filled, src_kind, src_us, cf_us
+                    );
                 }
                 drop(slab_hold);
 
@@ -2130,6 +2173,7 @@ mod tests {
             caller_id: CALLER_ID_KERNEL_NULL,
             caller_pid: None,
             priority_hint: prio,
+            enqueued_at: None,
         };
 
         let mut q = VecDeque::new();
@@ -2256,6 +2300,7 @@ mod tests {
             caller_id: CALLER_ID_KERNEL_NULL,
             caller_pid: None,
             priority_hint: prio,
+            enqueued_at: None,
         };
         let mut st = SharedState {
             high_queue: VecDeque::new(),

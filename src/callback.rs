@@ -167,6 +167,7 @@ pub unsafe extern "system" fn fetch_data_callback(
             caller_id,
             caller_pid,
             priority_hint: info.PriorityHint,
+            enqueued_at: None,
         };
 
         if !ctx.fetch_engine.submit(job) {
