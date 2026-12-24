@@ -4,7 +4,7 @@
 
 - **零自定义内核驱动、零 UAC 提权**：直接依托原生 `cldflt.sys` 与 NTFS 稀疏占位符，规避驱动签名与反作弊拦截。
 - **字节区间级局部水合（Partial Hydration）**：大体积资源包（如 10–50 GB `.pak`）仅将实际读取的热区间水合到 SSD，其余区间保持稀疏空洞。
-- **HDD 为唯一真相源 & 保护 SSD TBW**：内置 S3-FIFO（含 Ghost 队列与 `16 MiB` 局部脱水）、HDD 侧热度持久化、`NeverCache` 空闲主动回收、自适应 `4K/16K/64K` 对齐、等比预读上限、分级 TBW 熔断（70% 软限 / 100% 硬限）、`NOT_CONTENT_INDEXED` 防索引以及脏文件双保险回写。
+- **HDD 为唯一真相源 & 保护 SSD TBW**：内置 S3-FIFO（含 Ghost 队列与 `16 MiB` 局部脱水）、HDD 侧热度持久化、自适应 `4K/16K/64K` 对齐、等比预读上限、分级 TBW 熔断（70% 软限 / 100% 硬限）、`NOT_CONTENT_INDEXED` 防索引以及脏文件双保险回写。
 
 ## 环境要求
 
@@ -34,7 +34,6 @@ cargo build --release
   --low-watermark 70 `
   --emergency-watermark 95 `
   --min-residency-secs 120 `
-  --never-cache-idle-secs 30 `
   --daily-tbw-budget-mb 20480 `
   --tbw-state-file F:\Games\.tidecache_tbw.state `
   --heat-state-file F:\Games\.tidecache_heat.state `
@@ -69,5 +68,5 @@ cargo build --release
 - [跨模块架构与不变量](docs/architecture.md)
 - [分阶段路线图与验收门控](docs/roadmap.md)
 - [Cloud Files API 与工具链实战陷阱](docs/cfapi-gotchas.md)
-- [Pin / Never-Cache 规则配置模板](rules.example.toml)
+- [Pin 规则配置模板](rules.example.toml)
 - [Agent 协作指南](AGENTS.md)
