@@ -493,8 +493,9 @@ impl AccessTracker {
         loaded
     }
 
-    /// Persist heat metadata & ghost queue atomically (recommended path: on HDD cold_store
-    /// so state persistence causes zero SSD writes).
+    /// Persist heat metadata & ghost queue atomically (defaults to
+    /// `%LOCALAPPDATA%\TideCache\state\heat_<guid>.state` when file logging is enabled;
+    /// if overridden to HDD, place it outside `cold_store` so reconcile ignores it).
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
         let out = self.serialize_state();
         if let Some(parent) = path.parent() {
@@ -608,7 +609,7 @@ pub fn run_eviction_cycle_cancellable(
         return Ok(stats);
     }
 
-    let mut hydrated: Vec<(PathBuf, String, u64, u64)> = Vec::new();
+    let mut hydrated: Vec<(PathBuf, String, u64, u64, Option<std::time::SystemTime>)> = Vec::new();
     collect_physical_files(
         sync_root,
         sync_root,
@@ -620,7 +621,7 @@ pub fn run_eviction_cycle_cancellable(
         return Ok(stats);
     }
 
-    let total_before: u64 = hydrated.iter().map(|(_, _, phys, _)| *phys).sum();
+    let total_before: u64 = hydrated.iter().map(|(_, _, phys, _, _)| *phys).sum();
     stats.total_physical_before = total_before;
     stats.total_physical_after = total_before;
 
@@ -658,7 +659,7 @@ pub fn run_eviction_cycle_cancellable(
     let mut large_fallback_candidates: Vec<(PathBuf, String, u64)> = Vec::new();
     let mut candidates: Vec<Candidate> = Vec::new();
 
-    for (path, rel, phys, logical_size) in hydrated {
+    for (path, rel, phys, logical_size, fs_time) in hydrated {
         live_phys_by_path.insert(path.clone(), phys);
 
         // Skip MFT-resident tiny files (< 4 KiB): dehydrating them reclaims 0 clusters
@@ -728,7 +729,7 @@ pub fn run_eviction_cycle_cancellable(
                 QueueTier::Small,
                 0,
                 now.checked_sub(Duration::from_secs(86_400)).unwrap_or(now),
-                now.checked_sub(Duration::from_secs(86_400)).unwrap_or(now),
+                untracked_sort_last_access(now, fs_time),
             ),
         };
 
@@ -754,12 +755,7 @@ pub fn run_eviction_cycle_cancellable(
         });
     }
 
-    candidates.sort_by(|a, b| {
-        a.priority_bucket
-            .cmp(&b.priority_bucket)
-            .then_with(|| a.freq.cmp(&b.freq))
-            .then_with(|| a.last_access.cmp(&b.last_access))
-    });
+    sort_eviction_candidates(&mut candidates);
 
     let mut current_physical = total_before;
     for cand in candidates {
@@ -943,12 +939,38 @@ pub fn run_eviction_cycle_cancellable(
     Ok(stats)
 }
 
+fn sort_eviction_candidates(candidates: &mut [Candidate]) {
+    candidates.sort_by(|a, b| {
+        a.priority_bucket
+            .cmp(&b.priority_bucket)
+            .then_with(|| a.freq.cmp(&b.freq))
+            .then_with(|| a.last_access.cmp(&b.last_access))
+    });
+}
+
+/// Map an untracked file's OS timestamp (`accessed` with `modified` fallback) into a
+/// monotonic-comparable `Instant` for oldest-first tie-breaking without relying on
+/// arbitrary `read_dir` order. Always caps age to at least `86_400s` (24h) when missing
+/// or unparseable, and never prevents eviction if NTFS last-access tracking is stale.
+fn untracked_sort_last_access(now: Instant, fs_time: Option<std::time::SystemTime>) -> Instant {
+    let fallback = now.checked_sub(Duration::from_secs(86_400)).unwrap_or(now);
+    let Some(ft) = fs_time else {
+        return fallback;
+    };
+    let sys_now = std::time::SystemTime::now();
+    let age = sys_now
+        .duration_since(ft)
+        .unwrap_or(Duration::ZERO)
+        .min(Duration::from_secs(365 * 86_400));
+    now.checked_sub(age).unwrap_or(now)
+}
+
 /// Fault-tolerant recursive physical size collector: skips symlinks/junctions and any
 /// single locked/inaccessible file so one busy handle never blocks global eviction.
 fn collect_physical_files(
     sync_root: &Path,
     cur: &Path,
-    out: &mut Vec<(PathBuf, String, u64, u64)>,
+    out: &mut Vec<(PathBuf, String, u64, u64, Option<std::time::SystemTime>)>,
     scanned: &mut usize,
     stop_flag: Option<&AtomicBool>,
 ) {
@@ -980,7 +1002,8 @@ fn collect_physical_files(
             if phys > 0 {
                 if let Ok(rel_path) = path.strip_prefix(sync_root) {
                     let rel = rel_path.to_string_lossy().replace('/', "\\");
-                    out.push((path, rel, phys, meta.len()));
+                    let fs_time = meta.accessed().or_else(|_| meta.modified()).ok();
+                    out.push((path, rel, phys, meta.len(), fs_time));
                 }
             }
         }
@@ -1182,6 +1205,45 @@ mod tests {
                 (0, 16 * 1024 * 1024),
                 (32 * 1024 * 1024, 16 * 1024 * 1024),
                 (64 * 1024 * 1024, 16 * 1024 * 1024),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_untracked_oldest_first_tie_breaking() {
+        let now = Instant::now();
+        let sys_now = std::time::SystemTime::now();
+        let t_ancient = sys_now.checked_sub(Duration::from_secs(7 * 86_400)).unwrap();
+        let t_recent = sys_now.checked_sub(Duration::from_secs(10)).unwrap();
+
+        let make_cand = |rel: &str, bucket: u8, freq: u32, last_access: Instant| Candidate {
+            path: PathBuf::from(rel),
+            rel: rel.to_string(),
+            offset: 0,
+            length: -1,
+            region_idx: None,
+            priority_bucket: bucket,
+            freq,
+            last_access,
+        };
+
+        let mut cands = vec![
+            make_cand("main_hot.pak", 2, 3, untracked_sort_last_access(now, Some(t_ancient))),
+            make_cand("untracked_recent.bin", 1, 0, untracked_sort_last_access(now, Some(t_recent))),
+            make_cand("tracked_scan.bin", 1, 1, untracked_sort_last_access(now, Some(t_ancient))),
+            make_cand("untracked_missing_ts.bin", 1, 0, untracked_sort_last_access(now, None)),
+            make_cand("untracked_ancient.bin", 1, 0, untracked_sort_last_access(now, Some(t_ancient))),
+        ];
+        sort_eviction_candidates(&mut cands);
+        let order: Vec<&str> = cands.iter().map(|c| c.rel.as_str()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "untracked_ancient.bin",
+                "untracked_missing_ts.bin",
+                "untracked_recent.bin",
+                "tracked_scan.bin",
+                "main_hot.pak",
             ]
         );
     }

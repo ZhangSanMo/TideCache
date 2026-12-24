@@ -289,7 +289,9 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
 
     let dirty_tracker = DirtyTracker::new();
     let access_tracker = Arc::new(AccessTracker::new(cfg.cache.freq_cooldown_ms));
-    if let Some(ref hf) = cfg.cache.heat_state_file {
+    let effective_heat_state_file =
+        resolve_heat_state_file(cfg.cache.heat_state_file.as_ref(), &sync_root, args.enable_file_logging);
+    if let Some(ref hf) = effective_heat_state_file {
         let loaded = access_tracker.load_from_file(hf);
         if loaded > 0 {
             crate::tc_info!("HEAT", "restored {} tracked entries from {}", loaded, hf.display());
@@ -754,7 +756,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 let fe_bg = Arc::clone(&fetch_engine_ref);
                 let m = Arc::clone(&metrics);
                 let cbf = cache_baseline_file.clone();
-                let hf = cfg.cache.heat_state_file.clone();
+                let hf = effective_heat_state_file.clone();
                 let persist_interval = cfg.cache.state_persist_interval_secs;
                 let hp_lock = Arc::clone(&last_heat_persist);
                 let stop_f = Arc::clone(&maintenance_stop);
@@ -788,7 +790,13 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                             let persist_due = evict_trig_path.is_some()
                                 || (persist_interval > 0
                                     && hp_guard.elapsed() >= Duration::from_secs(persist_interval));
-                            if (st.evicted_files > 0 || st.region_evicted > 0) && persist_due {
+                            if should_persist_heat_state(
+                                st.evicted_files,
+                                st.region_evicted,
+                                st.active_boosts,
+                                cur_session_hydrated,
+                                persist_due,
+                            ) {
                                 if let Some(ref hf_path) = hf {
                                     let _ = at.save_to_file(hf_path);
                                     *hp_guard = Instant::now();
@@ -875,7 +883,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         wb.stop();
     }
     tbw.persist();
-    if let Some(ref hf) = cfg.cache.heat_state_file {
+    if let Some(ref hf) = effective_heat_state_file {
         let _ = access_tracker.save_to_file(hf);
     }
     let summary = conn.context().fetch_engine.stats().summary();
@@ -927,9 +935,75 @@ pub fn tray_color_for_snapshot(s: &StatusSnapshot) -> TrayHealthColor {
     }
 }
 
+fn resolve_heat_state_file(
+    configured: Option<&PathBuf>,
+    sync_root: &std::path::Path,
+    enable_file_logging: bool,
+) -> Option<PathBuf> {
+    if let Some(p) = configured {
+        return Some(p.clone());
+    }
+    if !enable_file_logging {
+        return None;
+    }
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("TideCache")
+        .join("state");
+    let guid = crate::ipc::guid_short_for_sync_root(sync_root);
+    Some(base.join(format!("heat_{}.state", guid)))
+}
+
+fn should_persist_heat_state(
+    evicted_files: usize,
+    region_evicted: usize,
+    active_boosts: usize,
+    session_hydrated_bytes: u64,
+    persist_due: bool,
+) -> bool {
+    persist_due
+        && (evicted_files > 0
+            || region_evicted > 0
+            || active_boosts > 0
+            || session_hydrated_bytes > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_resolve_heat_state_file_and_persist_trigger() {
+        let sync_root = std::path::Path::new(r"E:\TideCacheTestRoot");
+        let explicit = PathBuf::from(r"F:\.tidecache\custom_heat.state");
+
+        // Explicit override always wins even when file logging is disabled.
+        assert_eq!(
+            resolve_heat_state_file(Some(&explicit), sync_root, false),
+            Some(explicit.clone())
+        );
+        // Unset + file logging disabled -> None (keeps unit/integration tests isolated).
+        assert_eq!(resolve_heat_state_file(None, sync_root, false), None);
+        // Unset + file logging enabled -> %LOCALAPPDATA%\TideCache\state\heat_<guid>.state.
+        let resolved = resolve_heat_state_file(None, sync_root, true).unwrap();
+        let guid = crate::ipc::guid_short_for_sync_root(sync_root);
+        assert_eq!(
+            resolved.file_name().unwrap().to_string_lossy(),
+            format!("heat_{}.state", guid)
+        );
+        let parent_str = resolved.parent().unwrap().to_string_lossy().to_lowercase();
+        assert!(parent_str.ends_with(r"tidecache\state"));
+
+        // Persist gating: never write when idle or before interval is due.
+        assert!(!should_persist_heat_state(0, 0, 0, 0, true));
+        assert!(!should_persist_heat_state(1, 0, 0, 1024, false));
+        // Write when due and any meaningful heat state activity occurred.
+        assert!(should_persist_heat_state(0, 0, 0, 4096, true));
+        assert!(should_persist_heat_state(0, 0, 1, 0, true));
+        assert!(should_persist_heat_state(1, 0, 0, 0, true));
+        assert!(should_persist_heat_state(0, 1, 0, 0, true));
+    }
 
     #[test]
     fn test_build_rev_and_prune_session_snapshots() {
