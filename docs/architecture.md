@@ -6,7 +6,7 @@ Non-obvious design contracts shared across modules. Consult before changing I/O,
 
 - **FFI isolation & ordered cancellation**: Every `cldflt.sys` callback wraps its body in `catch_unwind` and dispatches work onto the bounded worker pool (`FetchEngine`). `submit()` and `cancel_range()` share a monotonic `event_seq`; mid-transfer abort only skips **speculative tail chunks** beyond `required_end` for cancels newer than `job.submit_seq`, ensuring reused `TransferKey` values never stall fresh `FETCH_DATA` requests.
 - **Per-worker pooling**: Each HDD worker owns a reusable `512 KiB` transfer buffer and a bounded open-handle cache (`<= 16` handles, `2 s` TTL + EOF check) to avoid per-request allocation and `CreateFileW` churn while staying fresh across file updates.
-- **Adaptive alignment & proportional TBW-bounded read-ahead**: Random first reads align to `--random-align-kb` (default `16 KiB`), sequential streaks (`streak >= 2`) align to `64 KiB` with proportional read-ahead (`<= 2× req_len`, capped at `256 KiB` in Normal / `64 KiB` in Soft TBW); Hard TBW mode (`tbw.rs`) drops alignment to `4 KiB` (NTFS cluster) with zero read-ahead. Active `in_flight` ranges trim overlapping speculative tails, and the `512 KiB` transfer loop aborts mid-transfer on `CANCEL_FETCH_DATA`.
+- **Decoupled RAM read-ahead & TBW-bounded SSD hydration**: Random first reads always align to `4 KiB` (NTFS cluster, zero backward pad); `<= 4 KiB` callbacks stay at exact `4 KiB` on SSD (loop gain `1.0x`, preventing Cache Manager ping-pong); larger sequential callbacks (`> 4 KiB`, `streak >= 1` unless `OptionalLength == 0 && streak == 1`) use proportional SSD speculation (`<= 2× req_len`, capped at `128 KiB` Normal / `64 KiB` Soft / `0` Hard TBW). Independently, sequential/large cold reads (`streak >= 1 || total_len >= 64 KiB`) populate a shared lazy-allocated LRU `RamReadCache` (`512 KiB` HDD slabs with async next-slab prefetching, `handle_gen`-invalidated on any writeback/reconcile/rename) so HDD seeks are amortized in RAM without inflating SSD TBW. Active `in_flight` ranges trim overlapping speculative tails, and the `512 KiB` transfer loop aborts mid-transfer on `CANCEL_FETCH_DATA`.
 - **Graceful drain**: `mount` calls `FetchEngine::shutdown()` before `WritebackService::stop()` and `CfDisconnectSyncRoot` so no in-flight IRP is orphaned in `cldflt.sys`.
 
 ## Write-back & dual-guard dirty protection (`writeback.rs`, `placeholder.rs`, `callback.rs`)
@@ -17,8 +17,8 @@ Non-obvious design contracts shared across modules. Consult before changing I/O,
 
 ## Live reconcile (`reconcile.rs`, `main.rs`)
 
-- **In-process execution**: Live HDD → SSD reconciliation runs inside the connected `mount` process (`--reconcile-interval-secs` / `--reconcile-trigger`) so it owns the `CfConnectSyncRoot` session and shares `DirtyTracker`.
-- **Conflict preservation**: If an SSD file is dirty or `NotInSync`, reconcile never overwrites or deletes it even when the HDD copy changed or disappeared.
+- **In-process execution & passive HDD watch**: Live HDD → SSD reconciliation runs inside the connected `mount` process (`--reconcile-interval-secs` / `--reconcile-trigger` / `ColdStoreWatcher`) so it owns the `CfConnectSyncRoot` session and shares `DirtyTracker`. With `reconcile.watch_cold_store = true` (default), passive `ReadDirectoryChangesW` on `cold_store` debounces external changes (`500 ms`), skips self-writes in O(1) via `(len, mtime)`, and falls back to full reconcile on overflow.
+- **Lock classification & conflict preservation**: `ReconcileStats` splits per-file lock violations (`locked_skipped`, os error 32/33 / `0x80070020`) from true traversal/IO errors (`errors_skipped`); only `errors_skipped > 0` disables `reconcile_deletions` or marks `cold_store_health = degraded`. Dirty or `NotInSync` SSD files are never overwritten or deleted.
 
 ## Watermark eviction & S3-FIFO (`eviction.rs`, `rules.rs`, `tbw.rs`)
 
@@ -58,5 +58,5 @@ Diagnostic bundles (`diag-bundle.json`) and logs should expose zero-extra-disk-I
   - Separate `wb_deferred_locked` (skipped pre-copy due to `ERROR_SHARING_VIOLATION` / `os error 32` while an app holds the file open) from real `wb_errors` (HDD I/O, permission, or unexpected CFAPI failures).
   - Track `wb_bytes_written` and `wb_copy_aborted_toctou` (`ModifiedDuringFlush` count) so wasted HDD copies/fsyncs are immediately visible.
   - Never attribute local SSD sharing violations (`0x80070020` / `os error 32`) on `sync_path` to `cold_store_health = degraded`.
-- **Active runtime config snapshot**: Include effective runtime parameters (`random_align_kb`, `workers`, `debounce_ms`, `min_residency_secs`, `reconcile_interval_secs`) in `StatusSnapshot` / `diag-bundle.json` so every bundle is self-describing.
+- **Active runtime config snapshot**: Include effective runtime parameters (`workers`, `debounce_ms`, `min_residency_secs`, `reconcile_interval_secs`) in `StatusSnapshot` / `diag-bundle.json` so every bundle is self-describing. (`random_align_kb` is kept only as a deprecated/ignored field in `config.toml` and CLI for backward compatibility; slow-start always begins at `4 KiB`.)
 

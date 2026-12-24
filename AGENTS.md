@@ -20,6 +20,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 - **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, CLI (`tidecache-cli.exe`), tray daemon (`tidecache-tray.exe`), or isolated `iced` UI (`tidecache-ui.exe`).
 - **Process attribution** — read [`docs/process-attribution.md`](docs/process-attribution.md) when changing `CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO` callback extraction, `ProcessTracker` / `top_fetch_processes`, or evaluating cold-scan defense boundaries.
 - **Zero-TBW cold passthrough (deferred)** — read [`docs/proposal-zero-tbw-cold-passthrough.md`](docs/proposal-zero-tbw-cold-passthrough.md) when evaluating or prototyping symlink/ETW cold-by-default tiering or directory-level `[passthrough]` Junction bypass.
+- **Phase 10 core engine optimization (implemented, pending field `diag-bundle`)** — read [`docs/proposal-phase10-core-optimization.md`](docs/proposal-phase10-core-optimization.md) for 10A–10D core mechanism upgrades (async writeback watcher, reconcile lock grading & event-driven HDD `ColdStoreWatcher`, S3-FIFO active-hit boost & orphan-range fallback, priority/coalescing `FetchEngine` + decoupled async `RamReadCache`, non-blocking maintenance workers, and 7×24 polish).
 
 ## Build & verify
 
