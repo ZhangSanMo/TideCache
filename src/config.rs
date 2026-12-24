@@ -408,7 +408,8 @@ rules_file = "%APPDATA%\\TideCache\\rules.toml"
 enabled = true
 
 [reconcile]
-interval_secs = 60
+# 0 = event-driven via ColdStoreWatcher (lets idle HDD spin down)
+interval_secs = 0
 
 [cache]
 max_cache_mb = 51200

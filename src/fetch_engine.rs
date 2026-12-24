@@ -570,6 +570,18 @@ impl RamReadCache {
         self.total_bytes = 0;
     }
 
+    fn remove_path(&mut self, rel_path: &str) -> bool {
+        let before = self.chunks.len();
+        self.chunks.retain(|(p, _), c| {
+            let keep = !same_rel_path(p, rel_path);
+            if !keep {
+                self.total_bytes = self.total_bytes.saturating_sub(c.data.len() as u64);
+            }
+            keep
+        });
+        self.chunks.len() != before
+    }
+
     fn contains(&self, rel_path: &str, chunk_idx: u64, cur_gen: u64) -> bool {
         if self.max_bytes == 0 {
             return false;
@@ -607,6 +619,26 @@ impl PrefetchQueue {
     }
 }
 
+fn norm_rel_key(rel_path: &str) -> String {
+    rel_path.replace('/', "\\").to_lowercase()
+}
+
+fn same_rel_path(a: &str, b: &str) -> bool {
+    let mut ia = a
+        .bytes()
+        .map(|c| if c == b'/' { b'\\' } else { c.to_ascii_lowercase() });
+    let mut ib = b
+        .bytes()
+        .map(|c| if c == b'/' { b'\\' } else { c.to_ascii_lowercase() });
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(x), Some(y)) if x == y => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 struct SharedState {
     /// Higher-priority interactive jobs (`priority_hint > 0`).
     high_queue: VecDeque<FetchJob>,
@@ -618,11 +650,11 @@ struct SharedState {
     seq_map: HashMap<String, SeqTracker>,
     /// Bounded per-path hydration stats for Top-N WAF/TBW attribution in diag-bundle.
     path_stats: HashMap<String, PathFetchAccum>,
-    /// Files currently being executed by a worker thread.
-    /// Guaranteeing at most 1 in-flight worker per `rel_path` prevents concurrent/out-of-order
-    /// `CfExecute` calls on the same file from hitting cldflt.sys's ~15.625 ms timer stall
-    /// while preserving full cross-file parallelism.
-    active_files: HashSet<String>,
+    /// Recent per-path invalidations `(path_inv_seq, normalized_rel_path)` so workers drop
+    /// only the affected file's cached HDD handle without nuking unrelated hot files.
+    path_invalidations: VecDeque<(u64, String)>,
+    /// Refcount of open cached HDD handles per normalized `rel_path` across workers + prefetcher.
+    open_handles: HashMap<String, usize>,
     /// Active worker transfer ranges: (worker_slot_id, rel_path, start, end)
     in_flight: Vec<(u64, String, u64, u64)>,
     next_flight_id: u64,
@@ -643,9 +675,16 @@ pub struct FetchEngine {
     /// telemetry never contend with the SharedState job queue mutex.
     process_tracker: Mutex<ProcessTracker>,
     has_active_cancels: AtomicBool,
-    /// Generation counter bumped whenever cold_store files are updated/renamed/deleted
-    /// so per-worker HDD handle caches and the shared RAM read cache immediately drop stale data.
+    /// Generation counter bumped on global invalidation (directory rename/delete or full
+    /// reconcile) so per-worker HDD handle caches and the shared RAM read cache drop stale data.
     handle_gen: AtomicU64,
+    /// Monotonic counter bumped on targeted single-file invalidation (`invalidate_path`)
+    /// so workers evict only that file's handle without clearing unrelated hot RAM slabs.
+    path_inv_seq: AtomicU64,
+    /// Per-file mutex serializing ONLY `CfExecute` calls on the same `rel_path`.
+    /// Prevents concurrent/out-of-order `CfExecute` on the same file from hitting cldflt.sys's
+    /// ~15.625 ms timer stall while allowing full concurrent HDD reads (NCQ) and RAM lookups.
+    cf_exec_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Shared lazy-allocated LRU RAM read-ahead cache (`512 KiB` HDD-optimal slabs).
     /// Independent mutex so RAM lookups never contend with the job queue mutex.
     ram_cache: Mutex<RamReadCache>,
@@ -684,7 +723,8 @@ impl FetchEngine {
                 shutting_down: false,
                 seq_map: HashMap::new(),
                 path_stats: HashMap::new(),
-                active_files: HashSet::new(),
+                path_invalidations: VecDeque::new(),
+                open_handles: HashMap::new(),
                 in_flight: Vec::new(),
                 next_flight_id: 1,
                 event_seq: 1,
@@ -702,6 +742,8 @@ impl FetchEngine {
             process_tracker: Mutex::new(ProcessTracker::new()),
             has_active_cancels: AtomicBool::new(false),
             handle_gen: AtomicU64::new(1),
+            path_inv_seq: AtomicU64::new(0),
+            cf_exec_locks: Mutex::new(HashMap::new()),
             ram_cache: Mutex::new(RamReadCache::new(ram_cache_bytes)),
             prefetch_state,
             prefetch_handle: Mutex::new(None),
@@ -837,17 +879,151 @@ impl FetchEngine {
             .record(caller_id, pid, req_bytes, xfer_bytes, confirmed_spec_bytes);
     }
 
-    /// Invalidate all per-worker cached HDD file handles and shared RAM read-ahead chunks
-    /// (e.g., before/after reconcile or writeback renames/deletes/replaces a file or directory
-    /// on HDD) so workers immediately release open OS handles and never serve stale data.
-    pub fn invalidate_handles(&self) {
+    fn cf_exec_lock_for(&self, rel_path: &str) -> Arc<Mutex<()>> {
+        let key = norm_rel_key(rel_path);
+        let mut map = self.cf_exec_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 && !map.contains_key(&key) {
+            map.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    fn track_handle_open(&self, rel_path: &str) {
+        let key = norm_rel_key(rel_path);
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard.open_handles.entry(key).or_insert(0) += 1;
+    }
+
+    fn track_handle_close(&self, rel_path: &str) {
+        let key = norm_rel_key(rel_path);
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = guard.open_handles.get_mut(&key) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                guard.open_handles.remove(&key);
+            }
+        }
+    }
+
+    fn track_handles_clear(&self, handle_cache: &mut HashMap<String, (File, u64, Instant, u64)>) {
+        if handle_cache.is_empty() {
+            return;
+        }
+        let keys: Vec<String> = handle_cache.drain().map(|(k, _)| norm_rel_key(&k)).collect();
+        let (lock, _) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        for key in keys {
+            if let Some(cnt) = guard.open_handles.get_mut(&key) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    guard.open_handles.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn sync_worker_handle_cache(
+        &self,
+        handle_cache: &mut HashMap<String, (File, u64, Instant, u64)>,
+        seen_gen: &mut u64,
+        seen_path_inv: &mut u64,
+        guard: &mut SharedState,
+    ) {
+        let cur_gen = self.handle_gen.load(Ordering::Acquire);
+        if cur_gen != *seen_gen {
+            for (k, _) in handle_cache.drain() {
+                let key = norm_rel_key(&k);
+                if let Some(cnt) = guard.open_handles.get_mut(&key) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        guard.open_handles.remove(&key);
+                    }
+                }
+            }
+            *seen_gen = cur_gen;
+            *seen_path_inv = self.path_inv_seq.load(Ordering::Acquire);
+            return;
+        }
+        let cur_path_inv = self.path_inv_seq.load(Ordering::Acquire);
+        if cur_path_inv != *seen_path_inv {
+            if !handle_cache.is_empty() {
+                // If the ring buffer wrapped past seen_path_inv, clear conservatively.
+                let oldest = guard
+                    .path_invalidations
+                    .front()
+                    .map(|(s, _)| *s)
+                    .unwrap_or(cur_path_inv);
+                if *seen_path_inv + 1 < oldest {
+                    for (k, _) in handle_cache.drain() {
+                        let key = norm_rel_key(&k);
+                        if let Some(cnt) = guard.open_handles.get_mut(&key) {
+                            *cnt = cnt.saturating_sub(1);
+                            if *cnt == 0 {
+                                guard.open_handles.remove(&key);
+                            }
+                        }
+                    }
+                } else {
+                    let mut to_remove = Vec::new();
+                    for (seq, inv_norm) in &guard.path_invalidations {
+                        if *seq > *seen_path_inv {
+                            for k in handle_cache.keys() {
+                                if same_rel_path(k, inv_norm) {
+                                    to_remove.push(k.clone());
+                                }
+                            }
+                        }
+                    }
+                    for k in to_remove {
+                        if handle_cache.remove(&k).is_some() {
+                            let key = norm_rel_key(&k);
+                            if let Some(cnt) = guard.open_handles.get_mut(&key) {
+                                *cnt = cnt.saturating_sub(1);
+                                if *cnt == 0 {
+                                    guard.open_handles.remove(&key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            *seen_path_inv = cur_path_inv;
+        }
+    }
+
+    fn was_path_invalidated_since(&self, rel_path: &str, since_seq: u64) -> bool {
+        let cur = self.path_inv_seq.load(Ordering::Acquire);
+        if cur == since_seq {
+            return false;
+        }
+        let (lock, _) = &*self.state;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let oldest = guard
+            .path_invalidations
+            .front()
+            .map(|(s, _)| *s)
+            .unwrap_or(cur);
+        if since_seq + 1 < oldest {
+            return true;
+        }
+        guard
+            .path_invalidations
+            .iter()
+            .any(|(seq, inv_norm)| *seq > since_seq && same_rel_path(rel_path, inv_norm))
+    }
+
+    /// Global invalidation of all per-worker cached HDD handles and shared RAM read-ahead chunks
+    /// (used for directory renames/deletes or full cold-store reconcile).
+    /// Returns `true` if any worker/prefetcher held an open HDD handle or active flight.
+    pub fn invalidate_all(&self) -> bool {
         self.handle_gen.fetch_add(1, Ordering::Release);
         self.ram_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        // Invalidate handles clears prefetch active_key and wakes any waiters safely
-        {
+        let prefetch_active = {
             let mut pq = self
                 .prefetch_state
                 .0
@@ -855,11 +1031,75 @@ impl FetchEngine {
                 .unwrap_or_else(|e| e.into_inner());
             pq.jobs.clear();
             pq.in_flight.clear();
-            pq.active_key = None;
-        }
+            pq.active_key.take().is_some()
+        };
         self.prefetch_state.1.notify_all();
-        let (_, cv) = &*self.state;
+        let (lock, cv) = &*self.state;
+        let had_handles = {
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            !guard.open_handles.is_empty() || !guard.in_flight.is_empty() || prefetch_active
+        };
         cv.notify_all();
+        had_handles
+    }
+
+    /// Backwards-compatible wrapper for callers that only need global invalidation.
+    pub fn invalidate_handles(&self) {
+        let _ = self.invalidate_all();
+    }
+
+    /// Targeted single-file invalidation: drops only `rel_path` from `RamReadCache`,
+    /// `PrefetchQueue`, and per-worker HDD handle caches—preserving all unrelated hot
+    /// `.wad`/`.pak` slabs and handles during frequent background log/save writebacks.
+    /// Returns `true` if any worker/prefetcher currently holds an open OS handle or active
+    /// transfer for `rel_path` (so callers only sleep when a handle actually needs release).
+    pub fn invalidate_path(&self, rel_path: &str) -> bool {
+        let norm = norm_rel_key(rel_path);
+        self.ram_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_path(&norm);
+        let prefetch_matched = {
+            let mut pq = self
+                .prefetch_state
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pq.jobs.retain(|(p, _, _, _)| !same_rel_path(p, &norm));
+            pq.in_flight.retain(|(p, _)| !same_rel_path(p, &norm));
+            let active_hit = pq
+                .active_key
+                .as_ref()
+                .map(|(p, _)| same_rel_path(p, &norm))
+                .unwrap_or(false);
+            if active_hit {
+                pq.active_key = None;
+            }
+            active_hit
+        };
+        if prefetch_matched {
+            self.prefetch_state.1.notify_all();
+        }
+        let seq = self.path_inv_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let (lock, cv) = &*self.state;
+        let had_open_handle = {
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.path_invalidations.len() >= 256 {
+                guard.path_invalidations.pop_front();
+            }
+            guard.path_invalidations.push_back((seq, norm.clone()));
+            guard.open_handles.get(&norm).copied().unwrap_or(0) > 0
+                || guard
+                    .in_flight
+                    .iter()
+                    .any(|(_, p, _, _)| same_rel_path(p, &norm))
+                || prefetch_matched
+        };
+        if had_open_handle {
+            self.prefetch_state.1.notify_all();
+            cv.notify_all();
+        }
+        had_open_handle
     }
 
     pub fn submit(&self, mut job: FetchJob) -> bool {
@@ -928,36 +1168,30 @@ impl FetchEngine {
         merged
     }
 
-    /// Pop the first job from `queue` whose `rel_path` is not currently active on another worker.
-    fn pop_eligible_from(
-        queue: &mut VecDeque<FetchJob>,
-        active_files: &mut HashSet<String>,
-    ) -> Option<(FetchJob, usize)> {
-        let idx = queue
-            .iter()
-            .position(|j| !active_files.contains(&j.rel_path))?;
-        let mut job = queue.remove(idx)?;
-        active_files.insert(job.rel_path.clone());
+    /// Pop the front job from `queue` and coalesce any adjacent queued jobs for the same file.
+    /// Multiple workers may concurrently fetch different offsets of the same file from HDD
+    /// (preserving HDD NCQ), while `cf_exec_locks` serializes only the `CfExecute` syscall.
+    fn pop_eligible_from(queue: &mut VecDeque<FetchJob>) -> Option<(FetchJob, usize)> {
+        let mut job = queue.pop_front()?;
         let merged = Self::coalesce_queued_jobs(&mut job, queue);
         Some((job, merged))
     }
 
-    /// Pop the next eligible job respecting `priority_hint` with a 4:1 anti-starvation ratio,
-    /// per-file exclusive serialization (`active_files`), and adjacent same-file coalescing.
+    /// Pop the next eligible job respecting `priority_hint` with a 4:1 anti-starvation ratio
+    /// and adjacent same-file coalescing.
     fn pop_next_job(guard: &mut SharedState) -> Option<(FetchJob, usize)> {
         let take_low_for_fairness = !guard.low_queue.is_empty() && guard.high_streak >= 4;
         if !guard.high_queue.is_empty() && !take_low_for_fairness {
-            if let Some(pair) = Self::pop_eligible_from(&mut guard.high_queue, &mut guard.active_files)
-            {
+            if let Some(pair) = Self::pop_eligible_from(&mut guard.high_queue) {
                 guard.high_streak = guard.high_streak.saturating_add(1);
                 return Some(pair);
             }
         }
-        if let Some(pair) = Self::pop_eligible_from(&mut guard.low_queue, &mut guard.active_files) {
+        if let Some(pair) = Self::pop_eligible_from(&mut guard.low_queue) {
             guard.high_streak = 0;
             return Some(pair);
         }
-        if let Some(pair) = Self::pop_eligible_from(&mut guard.high_queue, &mut guard.active_files) {
+        if let Some(pair) = Self::pop_eligible_from(&mut guard.high_queue) {
             guard.high_streak = guard.high_streak.saturating_add(1);
             return Some(pair);
         }
@@ -1096,30 +1330,48 @@ impl FetchEngine {
         let (plock, pcv) = &*self.prefetch_state;
         let mut handle_cache: HashMap<String, (File, u64, Instant, u64)> = HashMap::new();
         let mut seen_gen = self.handle_gen.load(Ordering::Acquire);
+        let mut seen_path_inv = self.path_inv_seq.load(Ordering::Acquire);
 
         loop {
+            let cur_gen_check = self.handle_gen.load(Ordering::Acquire);
+            let cur_pinv_check = self.path_inv_seq.load(Ordering::Acquire);
+            if cur_gen_check != seen_gen || cur_pinv_check != seen_path_inv {
+                let (slock, _) = &*self.state;
+                let mut sguard = slock.lock().unwrap_or_else(|e| e.into_inner());
+                self.sync_worker_handle_cache(
+                    &mut handle_cache,
+                    &mut seen_gen,
+                    &mut seen_path_inv,
+                    &mut sguard,
+                );
+            }
             let job = {
                 let mut pq = plock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    let cur_gen = self.handle_gen.load(Ordering::Acquire);
-                    if cur_gen != seen_gen {
-                        handle_cache.clear();
-                        seen_gen = cur_gen;
+                    if self.handle_gen.load(Ordering::Acquire) != seen_gen
+                        || self.path_inv_seq.load(Ordering::Acquire) != seen_path_inv
+                    {
+                        break None;
                     }
                     if let Some(item) = pq.jobs.pop_front() {
                         pq.active_key = Some((item.0.clone(), item.1));
-                        break item;
+                        break Some(item);
                     }
                     if pq.shutting_down {
+                        drop(pq);
+                        self.track_handles_clear(&mut handle_cache);
                         return;
                     }
                     pq = pcv.wait(pq).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            let (rel_path, chunk_idx, file_size, expected_gen) = job;
+            let Some((rel_path, chunk_idx, file_size, expected_gen)) = job else {
+                continue;
+            };
             let key = (rel_path.clone(), chunk_idx);
 
             let cur_gen = self.handle_gen.load(Ordering::Acquire);
+            let cur_path_inv = self.path_inv_seq.load(Ordering::Acquire);
             if cur_gen == expected_gen
                 && !self
                     .ram_cache
@@ -1140,19 +1392,25 @@ impl FetchEngine {
                         None => true,
                     };
                     if needs_open {
+                        if handle_cache.remove(&rel_path).is_some() {
+                            self.track_handle_close(&rel_path);
+                        }
                         if handle_cache.len() >= 8 {
                             if let Some(oldest_key) = handle_cache
                                 .iter()
                                 .min_by_key(|(_, (_, _, opened_at, _))| *opened_at)
                                 .map(|(k, _)| k.clone())
                             {
-                                handle_cache.remove(&oldest_key);
+                                if handle_cache.remove(&oldest_key).is_some() {
+                                    self.track_handle_close(&oldest_key);
+                                }
                             }
                         }
                         let source_path = self.cold_store.join(&rel_path);
                         if let Ok(f) = File::open(&source_path) {
                             let sz = f.metadata().map(|m| m.len()).unwrap_or(file_size);
                             handle_cache.insert(rel_path.clone(), (f, sz, now, cur_gen));
+                            self.track_handle_open(&rel_path);
                         }
                     }
                     if let Some((file, _, _, _)) = handle_cache.get_mut(&rel_path) {
@@ -1172,6 +1430,7 @@ impl FetchEngine {
                             }
                             if slab_filled > 0
                                 && self.handle_gen.load(Ordering::Acquire) == cur_gen
+                                && !self.was_path_invalidated_since(&rel_path, cur_path_inv)
                             {
                                 self.stats
                                     .hdd_read_us
@@ -1203,20 +1462,24 @@ impl FetchEngine {
         let mut transfer_buf = vec![0u8; TRANSFER_CHUNK_SIZE];
         let mut handle_cache: HashMap<String, (File, u64, Instant, u64)> = HashMap::new();
         let mut seen_gen = self.handle_gen.load(Ordering::Acquire);
+        let mut seen_path_inv = self.path_inv_seq.load(Ordering::Acquire);
 
         loop {
             let (job, merged_count) = {
                 let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    let cur_gen = self.handle_gen.load(Ordering::Acquire);
-                    if cur_gen != seen_gen {
-                        handle_cache.clear();
-                        seen_gen = cur_gen;
-                    }
+                    self.sync_worker_handle_cache(
+                        &mut handle_cache,
+                        &mut seen_gen,
+                        &mut seen_path_inv,
+                        &mut guard,
+                    );
                     if let Some(pair) = Self::pop_next_job(&mut guard) {
                         break pair;
                     }
                     if guard.shutting_down {
+                        drop(guard);
+                        self.track_handles_clear(&mut handle_cache);
                         return;
                     }
                     guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -1227,22 +1490,6 @@ impl FetchEngine {
                     .queue_coalesced
                     .fetch_add(merged_count as u64, Ordering::Relaxed);
             }
-            struct ActiveFileGuard<'a> {
-                state: &'a (Mutex<SharedState>, Condvar),
-                rel_path: String,
-            }
-            impl Drop for ActiveFileGuard<'_> {
-                fn drop(&mut self) {
-                    let (lock, cv) = self.state;
-                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.active_files.remove(&self.rel_path);
-                    cv.notify_all();
-                }
-            }
-            let _active_guard = ActiveFileGuard {
-                state: &*self.state,
-                rel_path: job.rel_path.clone(),
-            };
             if let Some(enq) = job.enqueued_at {
                 self.stats
                     .queue_wait_us
@@ -1299,6 +1546,8 @@ impl FetchEngine {
                         job.required_offset,
                         job.required_len
                     );
+                    let cf_lock = self.cf_exec_lock_for(&job.rel_path);
+                    let _cf_guard = cf_lock.lock().unwrap_or_else(|e| e.into_inner());
                     unsafe {
                         let _ = send_transfer_error_raw(
                             job.connection_key,
@@ -1619,6 +1868,7 @@ impl FetchEngine {
         let now = Instant::now();
         let req_end = job.required_offset.saturating_add(job.required_len);
         let cur_gen = self.handle_gen.load(Ordering::Acquire);
+        let cur_path_inv = self.path_inv_seq.load(Ordering::Acquire);
 
         let needs_open = match handle_cache.get(&job.rel_path) {
             Some((_, sz, opened_at, cached_gen)) => {
@@ -1629,6 +1879,9 @@ impl FetchEngine {
             None => true,
         };
         if needs_open {
+            if handle_cache.remove(&job.rel_path).is_some() {
+                self.track_handle_close(&job.rel_path);
+            }
             if handle_cache.len() >= 16 {
                 // Evict only the single oldest cached handle instead of clearing all hot handles.
                 if let Some(oldest_key) = handle_cache
@@ -1636,13 +1889,16 @@ impl FetchEngine {
                     .min_by_key(|(_, (_, _, opened_at, _))| *opened_at)
                     .map(|(k, _)| k.clone())
                 {
-                    handle_cache.remove(&oldest_key);
+                    if handle_cache.remove(&oldest_key).is_some() {
+                        self.track_handle_close(&oldest_key);
+                    }
                 }
             }
             let f = File::open(&source_path)
                 .with_context(|| format!("failed to open cold source {}", source_path.display()))?;
             let sz = f.metadata()?.len();
             handle_cache.insert(job.rel_path.clone(), (f, sz, now, cur_gen));
+            self.track_handle_open(&job.rel_path);
         }
         let (file, file_size, _, _) = handle_cache.get_mut(&job.rel_path).unwrap();
         let file_size = *file_size;
@@ -1650,7 +1906,9 @@ impl FetchEngine {
         // Guard against externally truncated cold file: transferring fewer bytes than
         // required_len would leave cldflt.sys waiting indefinitely for the remainder.
         if job.required_len > 0 && req_end > file_size {
-            handle_cache.remove(&job.rel_path);
+            if handle_cache.remove(&job.rel_path).is_some() {
+                self.track_handle_close(&job.rel_path);
+            }
             bail!(
                 "cold source {} truncated (file_size={} < required_end={})",
                 source_path.display(),
@@ -1673,7 +1931,8 @@ impl FetchEngine {
         self.access_tracker
             .record_fetch_range(&job.rel_path, start, total_len, file_size);
 
-        let use_ram_prefetch = streak >= 1 || total_len >= 64 * 1024;
+        let use_ram_prefetch = streak >= 1 || total_len >= 256 * 1024;
+        let cf_file_lock = self.cf_exec_lock_for(&job.rel_path);
         let mut job_transferred = 0u64;
         let res = (|| -> Result<()> {
             crate::tc_debug!(
@@ -1772,7 +2031,9 @@ impl FetchEngine {
                         slab.truncate(slab_filled);
                         let arc_slab = Arc::new(slab);
                         // Only populate RAM cache if no invalidation occurred during the HDD read
-                        if self.handle_gen.load(Ordering::Acquire) == cur_gen {
+                        if self.handle_gen.load(Ordering::Acquire) == cur_gen
+                            && !self.was_path_invalidated_since(&job.rel_path, cur_path_inv)
+                        {
                             self.ram_cache
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -1831,34 +2092,37 @@ impl FetchEngine {
                     }
                 }
 
-                let t_cf_start = Instant::now();
-                unsafe {
-                    let op_info = CF_OPERATION_INFO {
-                        StructSize: size_of::<CF_OPERATION_INFO>() as u32,
-                        Type: CF_OPERATION_TYPE_TRANSFER_DATA,
-                        ConnectionKey: job.connection_key,
-                        TransferKey: job.transfer_key,
-                        CorrelationVector: std::ptr::null(),
-                        SyncStatus: std::ptr::null(),
-                        RequestKey: job.request_key,
-                    };
+                let cf_us = {
+                    let _cf_guard = cf_file_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let t_cf_start = Instant::now();
+                    unsafe {
+                        let op_info = CF_OPERATION_INFO {
+                            StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+                            Type: CF_OPERATION_TYPE_TRANSFER_DATA,
+                            ConnectionKey: job.connection_key,
+                            TransferKey: job.transfer_key,
+                            CorrelationVector: std::ptr::null(),
+                            SyncStatus: std::ptr::null(),
+                            RequestKey: job.request_key,
+                        };
 
-                    let mut op_params = CF_OPERATION_PARAMETERS {
-                        ParamSize: TRANSFER_DATA_PARAM_SIZE,
-                        Anonymous: CF_OPERATION_PARAMETERS_0 {
-                            TransferData: CF_OPERATION_PARAMETERS_0_6 {
-                                Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
-                                CompletionStatus: NTSTATUS(STATUS_SUCCESS),
-                                Buffer: data_ptr as *const _,
-                                Offset: current_offset as i64,
-                                Length: filled as i64,
+                        let mut op_params = CF_OPERATION_PARAMETERS {
+                            ParamSize: TRANSFER_DATA_PARAM_SIZE,
+                            Anonymous: CF_OPERATION_PARAMETERS_0 {
+                                TransferData: CF_OPERATION_PARAMETERS_0_6 {
+                                    Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+                                    CompletionStatus: NTSTATUS(STATUS_SUCCESS),
+                                    Buffer: data_ptr as *const _,
+                                    Offset: current_offset as i64,
+                                    Length: filled as i64,
+                                },
                             },
-                        },
-                    };
+                        };
 
-                    CfExecute(&op_info, &mut op_params)?;
-                }
-                let cf_us = t_cf_start.elapsed().as_micros();
+                        CfExecute(&op_info, &mut op_params)?;
+                    }
+                    t_cf_start.elapsed().as_micros()
+                };
                 self.stats
                     .cf_execute_us
                     .fetch_add(cf_us as u64, Ordering::Relaxed);
@@ -2394,7 +2658,8 @@ mod tests {
             shutting_down: false,
             seq_map: HashMap::new(),
             path_stats: HashMap::new(),
-            active_files: HashSet::new(),
+            path_invalidations: VecDeque::new(),
+            open_handles: HashMap::new(),
             in_flight: Vec::new(),
             next_flight_id: 1,
             event_seq: 1,
@@ -2469,7 +2734,38 @@ mod tests {
     }
 
     #[test]
-    fn test_per_file_serialization_preserves_cross_file_parallelism() {
+    fn test_same_file_jobs_pop_concurrently_and_per_path_invalidation_preserves_hot_ram() {
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 16);
+        let cur_gen = eng.handle_gen.load(Ordering::Acquire);
+        {
+            let mut rc = eng.ram_cache.lock().unwrap();
+            rc.insert(
+                "Assets\\Ahri.wad.client".into(),
+                0,
+                Arc::new(vec![0xAAu8; RAM_CHUNK_SIZE as usize]),
+                cur_gen,
+            );
+            rc.insert(
+                "Logs\\Riot Client.log".into(),
+                0,
+                Arc::new(vec![0xBBu8; 4096]),
+                cur_gen,
+            );
+        }
+
+        // Targeted single-file invalidation drops only the log and preserves hot .wad slabs
+        assert!(!eng.invalidate_path("logs/riot client.log"));
+        {
+            let mut rc = eng.ram_cache.lock().unwrap();
+            assert!(rc.get("Logs\\Riot Client.log", 0, cur_gen).is_none());
+            assert_eq!(rc.get("Assets\\Ahri.wad.client", 0, cur_gen).unwrap()[0], 0xAA);
+        }
+        // Per-file CfExecute lock returns the exact same Arc for case-variant paths
+        let l1 = eng.cf_exec_lock_for("Assets\\Ahri.wad.client");
+        let l2 = eng.cf_exec_lock_for("assets/AHRI.WAD.CLIENT");
+        assert!(Arc::ptr_eq(&l1, &l2));
+
+        // Disjoint offsets on the same file pop concurrently so HDD NCQ stays active
         let mk = |name: &str, off: u64, prio: u8| FetchJob {
             rel_path: name.to_string(),
             connection_key: CF_CONNECTION_KEY(1),
@@ -2491,35 +2787,23 @@ mod tests {
             shutting_down: false,
             seq_map: HashMap::new(),
             path_stats: HashMap::new(),
-            active_files: HashSet::new(),
+            path_invalidations: VecDeque::new(),
+            open_handles: HashMap::new(),
             in_flight: Vec::new(),
             next_flight_id: 1,
             event_seq: 1,
             canceled_ranges: Vec::new(),
         };
-        // Two jobs for file A (at disjoint offsets > 256 KiB so they don't coalesce), one for file B
         st.high_queue.push_back(mk("a.pak", 0, 5));
         st.high_queue.push_back(mk("a.pak", 1024 * 1024, 5));
         st.high_queue.push_back(mk("b.pak", 0, 5));
 
-        // Worker 1 picks up a.pak
-        let (j1, _) = FetchEngine::pop_next_job(&mut st).expect("worker 1 should get a.pak");
-        assert_eq!(j1.rel_path, "a.pak");
-        assert!(st.active_files.contains("a.pak"));
-
-        // Worker 2 skips the second a.pak job and picks up b.pak (cross-file parallelism)
-        let (j2, _) = FetchEngine::pop_next_job(&mut st).expect("worker 2 should skip a.pak and get b.pak");
-        assert_eq!(j2.rel_path, "b.pak");
-        assert!(st.active_files.contains("b.pak"));
-
-        // Worker 3 gets None while a.pak is still active (strict per-file serialization)
-        assert!(FetchEngine::pop_next_job(&mut st).is_none());
-
-        // Once worker 1 finishes a.pak, the second a.pak job becomes eligible immediately
-        st.active_files.remove(&j1.rel_path);
-        let (j3, _) = FetchEngine::pop_next_job(&mut st).expect("second a.pak job should run after release");
-        assert_eq!(j3.rel_path, "a.pak");
-        assert_eq!(j3.required_offset, 1024 * 1024);
+        let (j1, _) = FetchEngine::pop_next_job(&mut st).unwrap();
+        let (j2, _) = FetchEngine::pop_next_job(&mut st).unwrap();
+        let (j3, _) = FetchEngine::pop_next_job(&mut st).unwrap();
+        assert_eq!((j1.rel_path.as_str(), j1.required_offset), ("a.pak", 0));
+        assert_eq!((j2.rel_path.as_str(), j2.required_offset), ("a.pak", 1024 * 1024));
+        assert_eq!(j3.rel_path.as_str(), "b.pak");
     }
 
     #[test]

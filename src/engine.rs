@@ -385,7 +385,11 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
 
     let mut wb_service = if cfg.writeback.enabled {
         let fe_inv = Arc::clone(&fetch_engine_ref);
-        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || fe_inv.invalidate_handles());
+        let on_change: Arc<dyn Fn(Option<&str>) -> bool + Send + Sync> =
+            Arc::new(move |rel| match rel {
+                Some(p) => fe_inv.invalidate_path(p),
+                None => fe_inv.invalidate_all(),
+            });
         Some(WritebackService::start(
             sync_root.clone(),
             cold_store.clone(),
@@ -393,6 +397,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             cfg.writeback.debounce_ms,
             args.verbose,
             Some(on_change),
+            Some(Arc::clone(&access_tracker)),
         )?)
     } else {
         None
@@ -400,7 +405,11 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
 
     let mut cold_watcher = if cfg.reconcile.watch_cold_store {
         let fe_inv = Arc::clone(&fetch_engine_ref);
-        let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || fe_inv.invalidate_handles());
+        let on_change: Arc<dyn Fn(Option<&str>) -> bool + Send + Sync> =
+            Arc::new(move |rel| match rel {
+                Some(p) => fe_inv.invalidate_path(p),
+                None => fe_inv.invalidate_all(),
+            });
         let m_ov = Arc::clone(&metrics);
         let on_overflow: Arc<dyn Fn() + Send + Sync> =
             Arc::new(move || m_ov.pending_reconcile.store(true, Ordering::SeqCst));
@@ -410,6 +419,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             dirty_tracker.clone(),
             Some(on_change),
             Some(on_overflow),
+            Some(Arc::clone(&access_tracker)),
         ) {
             Ok(w) => {
                 crate::tc_info!(
@@ -705,9 +715,22 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             && hydrated_delta >= burst_threshold
             && last_evict.elapsed() >= Duration::from_secs(2);
         let rules_snap = rules.snapshot();
-        let should_run_periodic = burst_due
-            || (evict_int_due
-                && (hydrated_delta > 0 || last_full_scan.elapsed() >= Duration::from_secs(300)));
+        // High-watermark pre-gate: avoid scanning 100k+ files via GetCompressedFileSizeW every
+        // 10s when estimated SSD occupancy is far below `high_watermark` (< 90% of high_bytes).
+        // Still runs an immediate scan if no baseline exists, volume free space is critically low,
+        // or the low-frequency calibration timer (600s active / 900s idle) elapses.
+        let estimated_phys = metrics.estimated_physical_bytes(cur_session_hydrated);
+        let pre_gate_bytes = evict_cfg.high_bytes().saturating_mul(90) / 100;
+        let has_baseline = metrics.last_scan_ts_ms() > 0;
+        let near_watermark = !has_baseline
+            || estimated_phys >= pre_gate_bytes
+            || crate::eviction::is_volume_critically_low(&sync_root);
+        let calibration_due = !has_baseline
+            || (hydrated_delta > 0 && last_full_scan.elapsed() >= Duration::from_secs(600))
+            || last_full_scan.elapsed() >= Duration::from_secs(900);
+        let should_run_periodic = (near_watermark
+            && (burst_due || (evict_int_due && hydrated_delta > 0)))
+            || (evict_int_due && calibration_due);
 
         if ipc_evict || evict_trig_fired || should_run_periodic {
             if metrics

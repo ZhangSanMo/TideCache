@@ -324,12 +324,24 @@ impl AccessTracker {
         }
     }
 
+    /// Remove a deleted file (or directory prefix) from heat tracking without adding to Ghost.
+    pub fn remove(&self, rel_path: &str) {
+        let key = Self::normalize(rel_path);
+        if key.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.entries.remove(&key);
+    }
+
     pub fn record_region_evicted(&self, rel_path: &str, region_idx: u64, add_to_ghost: bool) {
         let key = Self::normalize(rel_path);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let remove_entry = if let Some(entry) = inner.entries.get_mut(&key) {
             entry.regions.remove(&region_idx);
-            entry.regions.is_empty()
+            // Keep file-level `Main` tier history even when its last tracked region is evicted
+            // so remaining/re-accessed regions preserve file-level warmth.
+            entry.regions.is_empty() && entry.tier == QueueTier::Small
         } else {
             false
         };

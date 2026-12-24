@@ -310,6 +310,7 @@ impl RawEventQueue {
 
 pub struct WritebackService {
     stop_flag: Arc<AtomicBool>,
+    watcher_done: Arc<AtomicBool>,
     raw_events: Arc<(Mutex<RawEventQueue>, Condvar)>,
     dir_handle_raw: isize,
     watcher_thread: Option<JoinHandle<()>>,
@@ -324,7 +325,8 @@ impl WritebackService {
         tracker: Arc<DirtyTracker>,
         debounce_ms: u64,
         verbose: bool,
-        on_cold_change: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_cold_change: Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
+        access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
     ) -> Result<Self> {
         let root_wide = to_wide_path(&sync_root);
         let handle = unsafe {
@@ -346,10 +348,12 @@ impl WritebackService {
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let watcher_done = Arc::new(AtomicBool::new(false));
         let raw_events = Arc::new((Mutex::new(RawEventQueue::new()), Condvar::new()));
         let raw_handle = handle.0 as isize;
 
         let watcher_stop = Arc::clone(&stop_flag);
+        let watcher_done_flag = Arc::clone(&watcher_done);
         let watcher_tracker = Arc::clone(&tracker);
         let watcher_events = Arc::clone(&raw_events);
         let watcher_thread = thread::Builder::new()
@@ -362,6 +366,7 @@ impl WritebackService {
                     watcher_stop,
                     verbose,
                 );
+                watcher_done_flag.store(true, Ordering::Release);
             })?;
 
         let flusher_stop = Arc::clone(&stop_flag);
@@ -381,6 +386,7 @@ impl WritebackService {
                     debounce,
                     verbose,
                     on_cold_change,
+                    access_tracker,
                 );
             })?;
 
@@ -410,6 +416,7 @@ impl WritebackService {
 
         Ok(Self {
             stop_flag,
+            watcher_done,
             raw_events,
             dir_handle_raw: raw_handle,
             watcher_thread: Some(watcher_thread),
@@ -421,9 +428,19 @@ impl WritebackService {
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.raw_events.1.notify_all();
-        unsafe {
+        if self.dir_handle_raw != 0 {
             let h = HANDLE(self.dir_handle_raw as *mut _);
-            let _ = CancelIoEx(h, None);
+            // Retry CancelIoEx briefly until watcher_loop exits so a narrow race between
+            // checking `stop_flag` and entering `ReadDirectoryChangesW` can never hang shutdown.
+            for _ in 0..40 {
+                unsafe {
+                    let _ = CancelIoEx(h, None);
+                }
+                if self.watcher_done.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
         }
         if let Some(t) = self.recovery_thread.take() {
             let _ = t.join();
@@ -678,6 +695,7 @@ fn drain_and_classify_raw_events(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_pending_ops(
     sync_root: &Path,
     cold_store: &Path,
@@ -685,22 +703,27 @@ fn process_pending_ops(
     debounce: Duration,
     ignore_backoff: bool,
     verbose: bool,
-    on_cold_change: &Option<Arc<dyn Fn() + Send + Sync>>,
+    on_cold_change: &Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
+    access_tracker: &Option<Arc<crate::eviction::AccessTracker>>,
     copy_buf: &mut [u8],
 ) {
-    let mut cold_changed = false;
-
     // 1. Renames first (so placeholder FileIdentity updates before any dirty flush or delete)
     for (old_rel, new_rel) in tracker.take_ready_renames(debounce) {
         // Release any cached HDD handles BEFORE renaming so Windows does not fail with
         // ERROR_ACCESS_DENIED (os error 5) when renaming a directory containing a hot file.
+        // Use per-path invalidation for regular files and only sleep when a handle was open.
         if let Some(cb) = on_cold_change {
-            cb();
-            thread::sleep(Duration::from_millis(25));
+            let is_dir = cold_store.join(&old_rel).is_dir() || sync_root.join(&new_rel).is_dir();
+            let target = if is_dir { None } else { Some(old_rel.as_str()) };
+            if cb(target) {
+                thread::sleep(Duration::from_millis(25));
+            }
         }
         if handle_rename(sync_root, cold_store, &old_rel, &new_rel, tracker, verbose) {
             tracker.renames_propagated.fetch_add(1, Ordering::Relaxed);
-            cold_changed = true;
+            if let Some(at) = access_tracker {
+                at.remove(&old_rel);
+            }
         }
     }
 
@@ -713,7 +736,9 @@ fn process_pending_ops(
                 .unwrap_or(u64::MAX)
         });
     }
-    let inv_ref = on_cold_change.as_deref().map(|cb| cb as &dyn Fn());
+    let inv_ref = on_cold_change
+        .as_deref()
+        .map(|cb| cb as &dyn Fn(Option<&str>) -> bool);
     for (norm_key, orig_rel, ts) in ready {
         match flush_one_file_with_buf(
             sync_root,
@@ -732,7 +757,9 @@ fn process_pending_ops(
                         .fetch_add(bytes_written, Ordering::Relaxed);
                 }
                 tracker.report_cold_health(None);
-                cold_changed = true;
+                if let Some(cb) = on_cold_change {
+                    let _ = cb(Some(&orig_rel));
+                }
             }
             Ok(FlushOutcome::DeferredLocked) => {
                 tracker
@@ -765,7 +792,9 @@ fn process_pending_ops(
                     "{} modified mid-flush; retrying next cycle",
                     orig_rel
                 );
-                cold_changed = true;
+                if let Some(cb) = on_cold_change {
+                    let _ = cb(Some(&orig_rel));
+                }
             }
             Err(err) => {
                 tracker.writeback_errors.fetch_add(1, Ordering::Relaxed);
@@ -795,11 +824,14 @@ fn process_pending_ops(
         }
         let cold_path = cold_store.join(&orig_rel);
         if cold_path.exists() {
+            let is_dir = cold_path.is_dir();
             if let Some(cb) = on_cold_change {
-                cb();
-                thread::sleep(Duration::from_millis(25));
+                let target = if is_dir { None } else { Some(orig_rel.as_str()) };
+                if cb(target) {
+                    thread::sleep(Duration::from_millis(25));
+                }
             }
-            let res = if cold_path.is_dir() {
+            let res = if is_dir {
                 fs::remove_dir_all(&cold_path)
             } else {
                 fs::remove_file(&cold_path)
@@ -808,7 +840,9 @@ fn process_pending_ops(
                 Ok(()) => {
                     tracker.deletes_propagated.fetch_add(1, Ordering::Relaxed);
                     tracker.report_cold_health(None);
-                    cold_changed = true;
+                    if let Some(at) = access_tracker {
+                        at.remove(&orig_rel);
+                    }
                     crate::tc_debug!("WRITEBACK", "propagated delete -> HDD: {}", orig_rel);
                 }
                 Err(err) => {
@@ -826,12 +860,8 @@ fn process_pending_ops(
                     );
                 }
             }
-        }
-    }
-
-    if cold_changed {
-        if let Some(cb) = on_cold_change {
-            cb();
+        } else if let Some(at) = access_tracker {
+            at.remove(&orig_rel);
         }
     }
 }
@@ -1025,6 +1055,7 @@ fn handle_rename(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flusher_loop(
     sync_root: PathBuf,
     cold_store: PathBuf,
@@ -1033,7 +1064,8 @@ fn flusher_loop(
     stop_flag: Arc<AtomicBool>,
     debounce: Duration,
     verbose: bool,
-    on_cold_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_cold_change: Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
+    access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
 ) {
     let mut copy_buf = vec![0u8; 256 * 1024];
     while !stop_flag.load(Ordering::SeqCst) {
@@ -1059,6 +1091,7 @@ fn flusher_loop(
             false,
             verbose,
             &on_cold_change,
+            &access_tracker,
             &mut copy_buf,
         );
     }
@@ -1074,6 +1107,7 @@ fn flusher_loop(
         true,
         verbose,
         &on_cold_change,
+        &access_tracker,
         &mut copy_buf,
     );
 }
@@ -1117,7 +1151,7 @@ pub fn flush_one_file_with_invalidate(
     cold_store: &Path,
     rel_path: &str,
     verbose: bool,
-    on_cold_change: Option<&dyn Fn()>,
+    on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
 ) -> Result<FlushOutcome> {
     let mut buf = vec![0u8; 256 * 1024];
     flush_one_file_with_buf(
@@ -1135,7 +1169,7 @@ fn flush_one_file_with_buf(
     cold_store: &Path,
     rel_path: &str,
     _verbose: bool,
-    on_cold_change: Option<&dyn Fn()>,
+    on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
     buf: &mut [u8],
 ) -> Result<FlushOutcome> {
     let sync_path = sync_root.join(rel_path);
@@ -1231,7 +1265,7 @@ fn flush_one_file_with_buf(
         if retryable {
             if let Some(cb) = on_cold_change {
                 for wait_ms in [25u64, 75, 150] {
-                    cb();
+                    let _ = cb(Some(rel_path));
                     thread::sleep(Duration::from_millis(wait_ms));
                     replace_res = atomic_replace_file(&tmp_path, &cold_path);
                     if replace_res.is_ok() {
@@ -1262,11 +1296,7 @@ fn flush_one_file_with_buf(
     // convert it to an InSync placeholder (preserving original filename casing in FileIdentity).
     match get_placeholder_identity(&sync_path) {
         Ok(Some(cur_id)) => {
-            if DirtyTracker::normalize(&cur_id) != DirtyTracker::normalize(rel_path) {
-                // Cross-directory move emitted REMOVED + ADDED instead of RENAME:
-                // refresh FileIdentity to match the new path while marking InSync.
-                update_placeholder_identity(&sync_path, rel_path, false)?;
-            } else if let Err(err) = set_in_sync_with_usn(&sync_path, true, pre_usn) {
+            if let Err(err) = set_in_sync_with_usn(&sync_path, true, pre_usn) {
                 // If kernel rejected due to USN conflict (0x8007018C), treat as ModifiedDuringFlush
                 let is_conflict = err
                     .downcast_ref::<windows::core::Error>()
@@ -1279,6 +1309,11 @@ fn flush_one_file_with_buf(
                     return Ok(FlushOutcome::DeferredLocked);
                 }
                 return Err(err);
+            }
+            if DirtyTracker::normalize(&cur_id) != DirtyTracker::normalize(rel_path) {
+                // Cross-directory move emitted REMOVED + ADDED instead of RENAME:
+                // after USN optimistic lock verified zero concurrent writes, refresh FileIdentity.
+                update_placeholder_identity(&sync_path, rel_path, false)?;
             }
         }
         Ok(None) => {

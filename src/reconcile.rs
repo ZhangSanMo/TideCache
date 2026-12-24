@@ -387,9 +387,10 @@ pub fn reconcile_single_path(
     sync_root: &Path,
     rel_raw: &str,
     dirty: Option<&DirtyTracker>,
-    on_cold_change: Option<&dyn Fn()>,
+    on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
 ) -> ReconcileStats {
     let mut stats = ReconcileStats::default();
+    let mut is_dir_change = false;
     let rel_str = rel_raw.trim_matches(['\\', '/']).replace('/', "\\");
     if rel_str.is_empty() || rel_str.ends_with(".tidecache.tmp") {
         return stats;
@@ -403,6 +404,7 @@ pub fn reconcile_single_path(
             return stats;
         }
         if sym_meta.is_dir() {
+            is_dir_change = true;
             if !ensure_parent_dir_placeholders(cold_store, sync_root, &rel_str, &mut stats) {
                 return stats;
             }
@@ -472,6 +474,7 @@ pub fn reconcile_single_path(
                     }
                 }
             } else if sync_meta.is_dir() {
+                is_dir_change = true;
                 let _ = fs::remove_dir(&sync_target);
             }
         }
@@ -479,7 +482,12 @@ pub fn reconcile_single_path(
 
     if stats.files_updated > 0 || stats.files_deleted > 0 {
         if let Some(cb) = on_cold_change {
-            cb();
+            let target = if is_dir_change {
+                None
+            } else {
+                Some(rel_str.as_str())
+            };
+            let _ = cb(target);
         }
     }
     stats
@@ -526,6 +534,7 @@ impl ColdWatchQueue {
 /// waking an idle spun-down HDD.
 pub struct ColdStoreWatcher {
     stop_flag: Arc<AtomicBool>,
+    watcher_done: Arc<AtomicBool>,
     queue: Arc<(Mutex<ColdWatchQueue>, Condvar)>,
     dir_handle_raw: isize,
     watcher_thread: Option<JoinHandle<()>>,
@@ -537,8 +546,9 @@ impl ColdStoreWatcher {
         cold_store: PathBuf,
         sync_root: PathBuf,
         dirty: Arc<DirtyTracker>,
-        on_cold_change: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_cold_change: Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
         on_overflow: Option<Arc<dyn Fn() + Send + Sync>>,
+        access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
     ) -> Result<Self> {
         let cold_wide = to_wide_path(&cold_store);
         let handle = unsafe {
@@ -560,14 +570,19 @@ impl ColdStoreWatcher {
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let watcher_done = Arc::new(AtomicBool::new(false));
         let queue = Arc::new((Mutex::new(ColdWatchQueue::new()), Condvar::new()));
         let raw_handle = handle.0 as isize;
 
         let w_stop = Arc::clone(&stop_flag);
+        let w_done = Arc::clone(&watcher_done);
         let w_queue = Arc::clone(&queue);
         let watcher_thread = thread::Builder::new()
             .name("tidecache-cold-watcher".to_string())
-            .spawn(move || cold_watcher_loop(raw_handle, w_queue, w_stop))?;
+            .spawn(move || {
+                cold_watcher_loop(raw_handle, w_queue, w_stop);
+                w_done.store(true, Ordering::Release);
+            })?;
 
         let s_stop = Arc::clone(&stop_flag);
         let s_queue = Arc::clone(&queue);
@@ -582,11 +597,13 @@ impl ColdStoreWatcher {
                     s_stop,
                     on_cold_change,
                     on_overflow,
+                    access_tracker,
                 )
             })?;
 
         Ok(Self {
             stop_flag,
+            watcher_done,
             queue,
             dir_handle_raw: raw_handle,
             watcher_thread: Some(watcher_thread),
@@ -598,8 +615,15 @@ impl ColdStoreWatcher {
         self.stop_flag.store(true, Ordering::SeqCst);
         self.queue.1.notify_all();
         if self.dir_handle_raw != 0 {
-            unsafe {
-                let _ = CancelIoEx(HANDLE(self.dir_handle_raw as *mut _), None);
+            let h = HANDLE(self.dir_handle_raw as *mut _);
+            for _ in 0..40 {
+                unsafe {
+                    let _ = CancelIoEx(h, None);
+                }
+                if self.watcher_done.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
             }
         }
         if let Some(t) = self.watcher_thread.take() {
@@ -689,17 +713,21 @@ fn cold_watcher_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cold_sync_loop(
     cold_store: PathBuf,
     sync_root: PathBuf,
     dirty: Arc<DirtyTracker>,
     queue: Arc<(Mutex<ColdWatchQueue>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
-    on_cold_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_cold_change: Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
     on_overflow: Option<Arc<dyn Fn() + Send + Sync>>,
+    access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
 ) {
     let debounce = Duration::from_millis(500);
-    let inv_ref = on_cold_change.as_deref().map(|cb| cb as &dyn Fn());
+    let inv_ref = on_cold_change
+        .as_deref()
+        .map(|cb| cb as &dyn Fn(Option<&str>) -> bool);
 
     while !stop_flag.load(Ordering::SeqCst) {
         let (ready, overflowed) = {
@@ -749,6 +777,11 @@ fn cold_sync_loop(
                     break;
                 }
                 let st = reconcile_single_path(&cold_store, &sync_root, &rel, Some(&dirty), inv_ref);
+                if st.files_deleted > 0 {
+                    if let Some(ref at) = access_tracker {
+                        at.remove(&rel);
+                    }
+                }
                 agg.dirs_added += st.dirs_added;
                 agg.files_added += st.files_added;
                 agg.files_updated += st.files_updated;
