@@ -24,7 +24,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
     INVALID_FILE_SIZE, OPEN_EXISTING,
 };
-use windows::Win32::System::Ioctl::FSCTL_READ_FILE_USN_DATA;
+use windows::Win32::System::Ioctl::{
+    FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_READ_FILE_USN_DATA,
+};
 use windows::Win32::System::IO::DeviceIoControl;
 
 use crate::sync_root::{to_wide, to_wide_path};
@@ -621,3 +623,76 @@ pub fn get_compressed_file_size(path: &Path) -> Result<u64> {
     }
     Ok(((high as u64) << 32) | (low as u64))
 }
+
+/// Query NTFS physically allocated (hydrated) byte ranges `(offset, length)` of a sparse/placeholder
+/// file via `FSCTL_QUERY_ALLOCATED_RANGES` without triggering hydration (`FILE_FLAG_OPEN_NO_RECALL`).
+pub fn query_allocated_ranges(path: &Path, file_size: u64) -> Result<Vec<(u64, u64)>> {
+    if file_size == 0 {
+        return Ok(Vec::new());
+    }
+    let path_wide = to_wide_path(path);
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0 | windows::Win32::Storage::FileSystem::FILE_READ_DATA.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+        .with_context(|| format!("CreateFileW failed for allocated ranges {}", path.display()))?;
+
+        let mut results: Vec<(u64, u64)> = Vec::new();
+        let mut cursor: i64 = 0;
+        let total = file_size as i64;
+        let mut out_buf = [FILE_ALLOCATED_RANGE_BUFFER::default(); 64];
+        const MAX_RANGES: usize = 2048;
+
+        while cursor < total && results.len() < MAX_RANGES {
+            let query = FILE_ALLOCATED_RANGE_BUFFER {
+                FileOffset: cursor,
+                Length: total - cursor,
+            };
+            let mut bytes_ret: u32 = 0;
+            let call_res = DeviceIoControl(
+                handle,
+                FSCTL_QUERY_ALLOCATED_RANGES,
+                Some(&query as *const _ as *const _),
+                size_of::<FILE_ALLOCATED_RANGE_BUFFER>() as u32,
+                Some(out_buf.as_mut_ptr() as *mut _),
+                (out_buf.len() * size_of::<FILE_ALLOCATED_RANGE_BUFFER>()) as u32,
+                Some(&mut bytes_ret),
+                None,
+            );
+            let more_data = match call_res {
+                Ok(()) => false,
+                Err(e) if (e.code().0 as u32) == 0x8007_00EA => true, // ERROR_MORE_DATA (234)
+                Err(e) => {
+                    let _ = CloseHandle(handle);
+                    return Err(e).with_context(|| {
+                        format!("FSCTL_QUERY_ALLOCATED_RANGES failed for {}", path.display())
+                    });
+                }
+            };
+            let count = (bytes_ret as usize) / size_of::<FILE_ALLOCATED_RANGE_BUFFER>();
+            if count == 0 {
+                break;
+            }
+            for item in &out_buf[..count] {
+                if item.Length > 0 && item.FileOffset >= 0 {
+                    let off = item.FileOffset as u64;
+                    let len = item.Length as u64;
+                    results.push((off, len));
+                    cursor = item.FileOffset.saturating_add(item.Length);
+                }
+            }
+            if !more_data {
+                break;
+            }
+        }
+        let _ = CloseHandle(handle);
+        Ok(results)
+    }
+}
+

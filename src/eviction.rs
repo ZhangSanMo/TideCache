@@ -2,12 +2,13 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::placeholder::{
-    get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder,
+    get_compressed_file_size, is_placeholder_in_sync, query_allocated_ranges,
+    safe_dehydrate_placeholder,
 };
 use crate::rules::{CachePolicy, RuleEngine};
 use crate::tbw::TbwLevel;
@@ -341,6 +342,41 @@ impl AccessTracker {
         }
     }
 
+    /// Record an active-handle signal (e.g. `ERROR_SHARING_VIOLATION` during eviction):
+    /// a file or region currently open by an application is proven hot, even without a
+    /// CFAPI cache miss. Refreshes `last_access` and promotes `Small -> Main`.
+    pub fn record_active_hit(&self, rel_path: &str, region_idx: Option<u64>) {
+        let key = Self::normalize(rel_path);
+        if key.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = inner.entries.entry(key).or_insert_with(|| AccessEntry {
+            rel_orig: rel_path.replace('/', "\\"),
+            tier: QueueTier::Main,
+            freq: 2,
+            first_hydrated: now,
+            last_access: now,
+            file_size: 0,
+            regions: HashMap::new(),
+        });
+        entry.last_access = now;
+        entry.freq = entry.freq.saturating_add(1).min(3);
+        if entry.tier == QueueTier::Small && entry.freq >= 2 {
+            entry.tier = QueueTier::Main;
+        }
+        if let Some(ridx) = region_idx {
+            if let Some(re) = entry.regions.get_mut(&ridx) {
+                re.last_access = now;
+                re.freq = re.freq.saturating_add(1).min(3);
+                if re.tier == QueueTier::Small && re.freq >= 2 {
+                    re.tier = QueueTier::Main;
+                }
+            }
+        }
+    }
+
     pub fn snapshot(&self) -> HashMap<String, AccessEntry> {
         self.inner
             .lock()
@@ -497,6 +533,22 @@ pub struct EvictionStats {
     pub skipped_residency: usize,
     pub skipped_tbw_frozen: usize,
     pub skipped_small_resident: usize,
+    pub active_boosts: usize,
+}
+
+fn is_sharing_violation_anyhow(err: &anyhow::Error) -> bool {
+    if let Some(ioe) = err.downcast_ref::<std::io::Error>() {
+        if matches!(ioe.raw_os_error(), Some(32) | Some(33)) {
+            return true;
+        }
+    }
+    if let Some(we) = err.downcast_ref::<windows::core::Error>() {
+        let code = we.code().0 as u32;
+        if code == 0x8007_0020 || code == 0x8007_0021 {
+            return true;
+        }
+    }
+    false
 }
 
 struct Candidate {
@@ -519,7 +571,30 @@ pub fn run_eviction_cycle(
     dirty: &DirtyTracker,
     rules: &RuleEngine,
     tbw_level: TbwLevel,
+    verbose: bool,
+) -> Result<EvictionStats> {
+    run_eviction_cycle_cancellable(
+        sync_root,
+        config,
+        tracker,
+        dirty,
+        rules,
+        tbw_level,
+        verbose,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_eviction_cycle_cancellable(
+    sync_root: &Path,
+    config: &EvictionConfig,
+    tracker: &AccessTracker,
+    dirty: &DirtyTracker,
+    rules: &RuleEngine,
+    tbw_level: TbwLevel,
     _verbose: bool,
+    stop_flag: Option<&AtomicBool>,
 ) -> Result<EvictionStats> {
     let mut stats = EvictionStats::default();
     if !sync_root.exists() {
@@ -534,7 +609,16 @@ pub fn run_eviction_cycle(
     }
 
     let mut hydrated: Vec<(PathBuf, String, u64, u64)> = Vec::new();
-    collect_physical_files(sync_root, sync_root, &mut hydrated, &mut stats.scanned_files);
+    collect_physical_files(
+        sync_root,
+        sync_root,
+        &mut hydrated,
+        &mut stats.scanned_files,
+        stop_flag,
+    );
+    if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Ok(stats);
+    }
 
     let total_before: u64 = hydrated.iter().map(|(_, _, phys, _)| *phys).sum();
     stats.total_physical_before = total_before;
@@ -571,6 +655,7 @@ pub fn run_eviction_cycle(
 
     let access_map = tracker.snapshot();
     let mut live_phys_by_path: HashMap<PathBuf, u64> = HashMap::new();
+    let mut large_fallback_candidates: Vec<(PathBuf, String, u64)> = Vec::new();
     let mut candidates: Vec<Candidate> = Vec::new();
 
     for (path, rel, phys, logical_size) in hydrated {
@@ -602,6 +687,7 @@ pub fn run_eviction_cycle(
         if logical_size >= REGION_MIN_FILE_BYTES {
             if let Some(entry) = tracked {
                 if !entry.regions.is_empty() {
+                    large_fallback_candidates.push((path.clone(), rel.clone(), logical_size));
                     for (&ridx, re) in &entry.regions {
                         if !disk_low_emergency && now.duration_since(re.first_hydrated) < min_residency {
                             stats.skipped_residency += 1;
@@ -677,6 +763,9 @@ pub fn run_eviction_cycle(
 
     let mut current_physical = total_before;
     for cand in candidates {
+        if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            break;
+        }
         if current_physical <= low_bytes {
             break;
         }
@@ -725,7 +814,127 @@ pub fn run_eviction_cycle(
                 }
             }
             Err(err) => {
-                crate::tc_debug!("EVICT", "skip {}: {err:#}", cand.rel);
+                if is_sharing_violation_anyhow(&err) {
+                    // Actively held open by an app -> proven hot signal!
+                    tracker.record_active_hit(&cand.rel, cand.region_idx);
+                    stats.active_boosts += 1;
+                    crate::tc_debug!("EVICT", "active boost (in-use) {}: {err:#}", cand.rel);
+                } else {
+                    crate::tc_debug!("EVICT", "skip {}: {err:#}", cand.rel);
+                }
+            }
+        }
+    }
+
+    // Untracked-region fallback: if we are still above low_bytes after tracked eviction,
+    // reclaim orphaned hydrated extents (> 4 MiB on SSD) on large files:
+    // - If `entry.regions` is now empty, dehydrate the whole file.
+    // - If `entry.regions` still holds hot/protected regions, query NTFS allocated extents
+    //   via `FSCTL_QUERY_ALLOCATED_RANGES` and dehydrate ONLY the untracked orphan ranges
+    //   so hot regions stay untouched while pre-existing orphaned extents are reclaimed.
+    const FALLBACK_MIN_ORPHAN_BYTES: u64 = 4 * 1024 * 1024;
+    if current_physical > low_bytes && !large_fallback_candidates.is_empty() {
+        let post_map = tracker.snapshot();
+        for (path, rel, logical_size) in large_fallback_candidates {
+            if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                break;
+            }
+            if current_physical <= low_bytes {
+                break;
+            }
+            let before_file_phys = *live_phys_by_path.get(&path).unwrap_or(&0);
+            if before_file_phys <= FALLBACK_MIN_ORPHAN_BYTES {
+                continue;
+            }
+            if dirty.is_dirty(&rel) || !is_placeholder_in_sync(&path).unwrap_or(false) {
+                continue;
+            }
+            let norm = AccessTracker::normalize(&rel);
+            let tracked_regions: HashSet<u64> = post_map
+                .get(&norm)
+                .map(|e| e.regions.keys().copied().collect())
+                .unwrap_or_default();
+
+            if tracked_regions.is_empty() {
+                match safe_dehydrate_placeholder(&path, 0, -1, Some(&rel), Some(dirty)) {
+                    Ok(()) => {
+                        let after = get_compressed_file_size(&path).unwrap_or(0);
+                        let freed = before_file_phys.saturating_sub(after);
+                        live_phys_by_path.insert(path, after);
+                        current_physical = current_physical.saturating_sub(freed);
+                        stats.bytes_reclaimed += freed;
+                        stats.evicted_files += 1;
+                        tracker.record_evicted(&rel, true);
+                        crate::tc_debug!(
+                            "EVICT",
+                            "FALLBACK dehydrated orphaned extents {} (freed={} B)",
+                            rel,
+                            freed
+                        );
+                    }
+                    Err(err) => {
+                        if is_sharing_violation_anyhow(&err) {
+                            tracker.record_active_hit(&rel, None);
+                            stats.active_boosts += 1;
+                        } else {
+                            crate::tc_debug!("EVICT", "fallback skip {}: {err:#}", rel);
+                        }
+                    }
+                }
+            } else if let Ok(allocated) = query_allocated_ranges(&path, logical_size) {
+                let orphans =
+                    compute_untracked_orphan_ranges(&allocated, &tracked_regions, REGION_SIZE);
+                let orphan_total: u64 = orphans.iter().map(|(_, l)| *l).sum();
+                if orphan_total <= FALLBACK_MIN_ORPHAN_BYTES {
+                    continue;
+                }
+                let mut cur_file_phys = before_file_phys;
+                for (off, len) in orphans {
+                    if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
+                        || current_physical <= low_bytes
+                    {
+                        break;
+                    }
+                    match safe_dehydrate_placeholder(
+                        &path,
+                        off as i64,
+                        len as i64,
+                        Some(&rel),
+                        Some(dirty),
+                    ) {
+                        Ok(()) => {
+                            let after = get_compressed_file_size(&path).unwrap_or(cur_file_phys);
+                            let freed = cur_file_phys.saturating_sub(after);
+                            cur_file_phys = after;
+                            live_phys_by_path.insert(path.clone(), after);
+                            current_physical = current_physical.saturating_sub(freed);
+                            stats.bytes_reclaimed += freed;
+                            stats.region_evicted += 1;
+                            crate::tc_debug!(
+                                "EVICT",
+                                "FALLBACK dehydrated orphan range {} [{},+{}) (freed={} B)",
+                                rel,
+                                off,
+                                len,
+                                freed
+                            );
+                        }
+                        Err(err) => {
+                            if is_sharing_violation_anyhow(&err) {
+                                tracker.record_active_hit(&rel, None);
+                                stats.active_boosts += 1;
+                                break;
+                            }
+                            crate::tc_debug!(
+                                "EVICT",
+                                "fallback orphan range skip {} [{},+{}): {err:#}",
+                                rel,
+                                off,
+                                len
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -741,11 +950,18 @@ fn collect_physical_files(
     cur: &Path,
     out: &mut Vec<(PathBuf, String, u64, u64)>,
     scanned: &mut usize,
+    stop_flag: Option<&AtomicBool>,
 ) {
+    if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+        return;
+    }
     let Ok(rd) = fs::read_dir(cur) else {
         return;
     };
     for entry in rd.flatten() {
+        if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            return;
+        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -754,7 +970,7 @@ fn collect_physical_files(
         }
         let path = entry.path();
         if ft.is_dir() {
-            collect_physical_files(sync_root, &path, out, scanned);
+            collect_physical_files(sync_root, &path, out, scanned, stop_flag);
         } else if ft.is_file() {
             let Ok(meta) = entry.metadata() else {
                 continue;
@@ -769,6 +985,44 @@ fn collect_physical_files(
             }
         }
     }
+}
+
+/// Subtract tracked `region_size` windows from physically allocated `(offset, len)` ranges,
+/// returning only the untracked orphan sub-ranges safe to dehydrate without touching hot regions.
+fn compute_untracked_orphan_ranges(
+    allocated: &[(u64, u64)],
+    tracked_regions: &HashSet<u64>,
+    region_size: u64,
+) -> Vec<(u64, u64)> {
+    if region_size == 0 || allocated.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &(alloc_off, alloc_len) in allocated {
+        if alloc_len == 0 {
+            continue;
+        }
+        let alloc_end = alloc_off.saturating_add(alloc_len);
+        let mut cursor = alloc_off;
+        while cursor < alloc_end {
+            let ridx = cursor / region_size;
+            let region_end = ridx.saturating_add(1).saturating_mul(region_size);
+            let seg_end = alloc_end.min(region_end);
+            if !tracked_regions.contains(&ridx) && seg_end > cursor {
+                // Coalesce adjacent untracked segments
+                if let Some((prev_off, prev_len)) = out.last_mut() {
+                    if prev_off.saturating_add(*prev_len) == cursor {
+                        *prev_len = prev_len.saturating_add(seg_end - cursor);
+                        cursor = seg_end;
+                        continue;
+                    }
+                }
+                out.push((cursor, seg_end - cursor));
+            }
+            cursor = seg_end;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -892,5 +1146,43 @@ mod tests {
         // Real existing temp dir should return valid positive volume size
         let space = query_volume_space(&std::env::temp_dir());
         assert!(space.map(|(_, total)| total > 0).unwrap_or(false));
+    }
+
+    #[test]
+    fn test_active_hit_promotes_small_to_main() {
+        let tracker = AccessTracker::new(60_000);
+        tracker.record_fetch_range("LoL\\Game.wad", 0, 4096, 128 * 1024 * 1024);
+        {
+            let snap = tracker.snapshot();
+            let e = snap.get("lol\\game.wad").unwrap();
+            assert_eq!(e.tier, QueueTier::Small);
+            assert_eq!(e.freq, 1);
+            assert_eq!(e.regions.get(&0).unwrap().tier, QueueTier::Small);
+        }
+
+        // Sharing violation during eviction proves the file/region is actively open
+        tracker.record_active_hit("LoL\\Game.wad", Some(0));
+        let snap2 = tracker.snapshot();
+        let e2 = snap2.get("lol\\game.wad").unwrap();
+        assert_eq!(e2.tier, QueueTier::Main);
+        assert_eq!(e2.freq, 2);
+        assert_eq!(e2.regions.get(&0).unwrap().tier, QueueTier::Main);
+    }
+
+    #[test]
+    fn test_compute_untracked_orphan_ranges() {
+        let mut tracked = HashSet::new();
+        tracked.insert(1); // [16 MiB, 32 MiB) is hot & tracked
+        // Allocated spans [0, 48 MiB) continuously + [64 MiB, 80 MiB)
+        let allocated = vec![(0, 48 * 1024 * 1024), (64 * 1024 * 1024, 16 * 1024 * 1024)];
+        let orphans = compute_untracked_orphan_ranges(&allocated, &tracked, REGION_SIZE);
+        assert_eq!(
+            orphans,
+            vec![
+                (0, 16 * 1024 * 1024),
+                (32 * 1024 * 1024, 16 * 1024 * 1024),
+                (64 * 1024 * 1024, 16 * 1024 * 1024),
+            ]
+        );
     }
 }
