@@ -224,10 +224,32 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         Some(ref p) => RuleEngine::from_toml_file(p)?,
         None => RuleEngine::empty(),
     }));
+    let effective_tbw_state_file = cfg.tbw.state_file.clone().or_else(|| {
+        if args.enable_file_logging {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("TideCache")
+                .join("state");
+            let guid = crate::ipc::guid_short_for_sync_root(&sync_root);
+            Some(base.join(format!("tbw_{}.state", guid)))
+        } else {
+            None
+        }
+    });
     let tbw = Arc::new(TbwBudget::new(
         cfg.tbw.daily_budget_mb.saturating_mul(1024 * 1024),
-        cfg.tbw.state_file.clone(),
+        effective_tbw_state_file.clone(),
     ));
+    if tbw.today_written() > 0 {
+        crate::tc_info!(
+            "TBW",
+            "restored today's cumulative writes: {:.2} MiB (limit={:.2} MiB, level={})",
+            tbw.today_written() as f64 / (1024.0 * 1024.0),
+            tbw.daily_limit() as f64 / (1024.0 * 1024.0),
+            tbw.level().as_str(),
+        );
+    }
     let evict_cfg = EvictionConfig {
         max_cache_bytes: cfg.cache.max_cache_mb.saturating_mul(1024 * 1024),
         high_watermark_pct: cfg.cache.high_watermark,
@@ -239,6 +261,27 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let metrics = Arc::new(RuntimeMetrics::new());
     metrics.set_has_rules_file(cfg.mount.rules_file.is_some());
     metrics.set_can_restart(args.can_restart);
+    let cache_baseline_file = if args.enable_file_logging {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("TideCache")
+            .join("state");
+        let guid = crate::ipc::guid_short_for_sync_root(&sync_root);
+        let p = base.join(format!("cache_{}.state", guid));
+        if let Some((saved_bytes, saved_ts)) = crate::metrics::load_cache_baseline(&p) {
+            metrics.restore_scan_baseline(saved_bytes, saved_ts);
+            crate::tc_info!(
+                "CACHE",
+                "restored last scan baseline: {:.2} MiB (ts_ms={})",
+                saved_bytes as f64 / (1024.0 * 1024.0),
+                saved_ts
+            );
+        }
+        Some(p)
+    } else {
+        None
+    };
     let cold_health_cb: Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync> = {
         let m = Arc::clone(&metrics);
         Arc::new(move |err| match err {
@@ -329,6 +372,8 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let mut last_evict = Instant::now();
     let mut last_full_scan = Instant::now();
     let mut last_heat_persist = Instant::now();
+    let mut last_tbw_persist = Instant::now();
+    let mut last_tbw_persisted_bytes = tbw.today_written();
     let mut last_ts_sample = Instant::now();
     let mut last_evict_hydrated_bytes = 0u64;
     let mut last_churn_count = 0u64;
@@ -343,6 +388,16 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         if let Some(ref sf) = args.stop_file {
             if sf.exists() {
                 break;
+            }
+        }
+        if effective_tbw_state_file.is_some()
+            && last_tbw_persist.elapsed() >= Duration::from_secs(60)
+        {
+            last_tbw_persist = Instant::now();
+            let cur = tbw.today_written();
+            if cur != last_tbw_persisted_bytes {
+                tbw.persist();
+                last_tbw_persisted_bytes = cur;
             }
         }
         if last_ts_sample.elapsed() >= Duration::from_secs(10) {
@@ -534,6 +589,13 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             metrics.evict_running.store(false, Ordering::SeqCst);
             if let Ok(ref st) = res {
                 metrics.record_scan_baseline(st.total_physical_after, cur_session_hydrated);
+                if let Some(ref cbf) = cache_baseline_file {
+                    crate::metrics::save_cache_baseline(
+                        cbf,
+                        st.total_physical_after,
+                        metrics.last_scan_ts_ms(),
+                    );
+                }
                 metrics.set_last_evict(EvictionSummary::from_stats(st));
                 let persist_due = evict_trig_fired
                     || (cfg.cache.state_persist_interval_secs > 0
