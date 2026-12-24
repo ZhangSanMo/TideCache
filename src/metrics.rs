@@ -232,6 +232,16 @@ impl RuntimeMetrics {
             .store(unix_now_ms(), Ordering::Relaxed);
     }
 
+    /// Restore a previously persisted scan baseline on startup (zero I/O scan cost).
+    /// `hydrated_at_last_scan` resets to 0 for the new session so subsequent hydrations
+    /// add cleanly on top of the restored baseline until the next natural scan.
+    pub fn restore_scan_baseline(&self, physical_bytes: u64, ts_ms: u64) {
+        self.last_scanned_physical_bytes
+            .store(physical_bytes, Ordering::Relaxed);
+        self.hydrated_at_last_scan.store(0, Ordering::Relaxed);
+        self.last_scan_ts_ms.store(ts_ms, Ordering::Relaxed);
+    }
+
     /// Zero-I/O estimate: `last_scanned + hydrated_since_scan`.
     pub fn estimated_physical_bytes(&self, current_session_hydrated: u64) -> u64 {
         let base = self.last_scanned_physical_bytes.load(Ordering::Relaxed);
@@ -402,6 +412,35 @@ impl RuntimeMetrics {
     }
 }
 
+/// Atomically persist the last scanned SSD physical footprint baseline (~30 bytes).
+pub fn save_cache_baseline(path: &std::path::Path, physical_bytes: u64, ts_ms: u64) {
+    let content = format!("bytes={}\nts_ms={}\n", physical_bytes, ts_ms);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, &content).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        let _ = std::fs::write(path, content);
+    }
+}
+
+/// Load a previously persisted SSD physical footprint baseline (if present and valid).
+pub fn load_cache_baseline(path: &std::path::Path) -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut bytes = None;
+    let mut ts_ms = None;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("bytes=") {
+            bytes = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("ts_ms=") {
+            ts_ms = v.trim().parse::<u64>().ok();
+        }
+    }
+    Some((bytes?, ts_ms?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -464,5 +503,28 @@ mod tests {
         assert_eq!(pts.len(), TIMESERIES_CAPACITY);
         assert_eq!(pts.last().unwrap().hydrated_delta_bytes, 200);
         assert!((pts.last().unwrap().interval_waf - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_cache_baseline_persist_and_restore_zero_io() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_cache_baseline_test_{}.state",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        save_cache_baseline(&tmp, 12_345_678, 1_700_000_000_000);
+        let (bytes, ts_ms) = load_cache_baseline(&tmp).expect("baseline should load");
+        assert_eq!(bytes, 12_345_678);
+        assert_eq!(ts_ms, 1_700_000_000_000);
+
+        let m = RuntimeMetrics::new();
+        m.restore_scan_baseline(bytes, ts_ms);
+        assert_eq!(m.last_scan_ts_ms(), 1_700_000_000_000);
+        assert_eq!(m.estimated_physical_bytes(0), 12_345_678);
+        // New session hydration adds cleanly on top of restored baseline
+        assert_eq!(m.estimated_physical_bytes(2048), 12_345_678 + 2048);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
