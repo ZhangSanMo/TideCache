@@ -1,22 +1,22 @@
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+    CreateFileW, MoveFileExW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
     FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
     FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::CancelIoEx;
 
@@ -46,6 +46,7 @@ pub struct DirtyTracker {
     pub dehydrates_blocked: AtomicU64,
     pub deletes_propagated: AtomicU64,
     pub renames_propagated: AtomicU64,
+    pub watcher_overflows: AtomicU64,
     cold_health_cb: std::sync::OnceLock<Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>>,
 }
 
@@ -63,6 +64,7 @@ impl DirtyTracker {
             dehydrates_blocked: AtomicU64::new(0),
             deletes_propagated: AtomicU64::new(0),
             renames_propagated: AtomicU64::new(0),
+            watcher_overflows: AtomicU64::new(0),
             cold_health_cb: std::sync::OnceLock::new(),
         })
     }
@@ -264,8 +266,51 @@ impl DirtyTracker {
     }
 }
 
+#[derive(Debug, Clone)]
+enum RawFsEvent {
+    Changed(String),
+    Removed(String),
+    Renamed(String, String),
+}
+
+/// Hard cap on queued raw watcher events so extreme patch storms never grow memory unboundedly.
+const MAX_RAW_EVENTS: usize = 65_536;
+
+struct RawEventQueue {
+    events: VecDeque<RawFsEvent>,
+    overflow_rescan: bool,
+}
+
+impl RawEventQueue {
+    fn new() -> Self {
+        Self {
+            events: VecDeque::new(),
+            overflow_rescan: false,
+        }
+    }
+
+    fn push_batch(&mut self, batch: Vec<RawFsEvent>, tracker: &DirtyTracker) {
+        if batch.is_empty() {
+            return;
+        }
+        if self.events.len().saturating_add(batch.len()) > MAX_RAW_EVENTS {
+            self.events.clear();
+            self.overflow_rescan = true;
+            tracker.watcher_overflows.fetch_add(1, Ordering::Relaxed);
+            crate::tc_warn!(
+                "WATCHER",
+                "raw event queue exceeded {} entries; scheduling async dirty rescan",
+                MAX_RAW_EVENTS
+            );
+            return;
+        }
+        self.events.extend(batch);
+    }
+}
+
 pub struct WritebackService {
     stop_flag: Arc<AtomicBool>,
+    raw_events: Arc<(Mutex<RawEventQueue>, Condvar)>,
     dir_handle_raw: isize,
     watcher_thread: Option<JoinHandle<()>>,
     flusher_thread: Option<JoinHandle<()>>,
@@ -301,18 +346,19 @@ impl WritebackService {
         };
 
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let raw_events = Arc::new((Mutex::new(RawEventQueue::new()), Condvar::new()));
         let raw_handle = handle.0 as isize;
 
         let watcher_stop = Arc::clone(&stop_flag);
         let watcher_tracker = Arc::clone(&tracker);
-        let watcher_sync_root = sync_root.clone();
+        let watcher_events = Arc::clone(&raw_events);
         let watcher_thread = thread::Builder::new()
             .name("tidecache-watcher".to_string())
             .spawn(move || {
                 watcher_loop(
                     raw_handle,
-                    watcher_sync_root,
                     watcher_tracker,
+                    watcher_events,
                     watcher_stop,
                     verbose,
                 );
@@ -321,6 +367,7 @@ impl WritebackService {
         let flusher_stop = Arc::clone(&stop_flag);
         let flusher_tracker = Arc::clone(&tracker);
         let flusher_sync_root = sync_root.clone();
+        let flusher_events = Arc::clone(&raw_events);
         let debounce = Duration::from_millis(debounce_ms);
         let flusher_thread = thread::Builder::new()
             .name("tidecache-writeback".to_string())
@@ -329,6 +376,7 @@ impl WritebackService {
                     flusher_sync_root,
                     cold_store,
                     flusher_tracker,
+                    flusher_events,
                     flusher_stop,
                     debounce,
                     verbose,
@@ -362,6 +410,7 @@ impl WritebackService {
 
         Ok(Self {
             stop_flag,
+            raw_events,
             dir_handle_raw: raw_handle,
             watcher_thread: Some(watcher_thread),
             flusher_thread: Some(flusher_thread),
@@ -371,6 +420,7 @@ impl WritebackService {
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.raw_events.1.notify_all();
         unsafe {
             let h = HANDLE(self.dir_handle_raw as *mut _);
             let _ = CancelIoEx(h, None);
@@ -457,12 +507,14 @@ fn scan_dirty_recursive(
 
 fn watcher_loop(
     raw_handle: isize,
-    sync_root: PathBuf,
     tracker: Arc<DirtyTracker>,
+    raw_events: Arc<(Mutex<RawEventQueue>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
     _verbose: bool,
 ) {
-    let mut buf = vec![0u8; 64 * 1024];
+    // Larger 256 KiB kernel buffer + zero inline CFAPI/metadata syscalls eliminates
+    // ERROR_NOTIFY_ENUM_DIR overflows during hydration bursts and game patches.
+    let mut buf = vec![0u8; 256 * 1024];
     let handle = HANDLE(raw_handle as *mut _);
 
     while !stop_flag.load(Ordering::SeqCst) {
@@ -489,17 +541,24 @@ fn watcher_loop(
                 break;
             }
             // Buffer overflow (ERROR_NOTIFY_ENUM_DIR) or transient read error:
-            // recover by scanning Sync Root for any NOT_IN_SYNC files so zero edits are lost.
-            let recovered = scan_dirty_placeholders(&sync_root, &tracker);
+            // delegate async dirty rescan to flusher_loop so watcher_loop immediately
+            // re-posts ReadDirectoryChangesW without stalling.
+            tracker.watcher_overflows.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut q = raw_events.0.lock().unwrap_or_else(|e| e.into_inner());
+                q.overflow_rescan = true;
+            }
+            raw_events.1.notify_one();
             crate::tc_warn!(
                 "WATCHER",
-                "buffer overflow/reset recovery queued {} dirty file(s)",
-                recovered
+                "buffer overflow/reset detected ({:?}); scheduled async dirty rescan",
+                ok.err()
             );
             thread::sleep(Duration::from_millis(50));
             continue;
         }
 
+        let mut batch: Vec<RawFsEvent> = Vec::new();
         let mut offset = 0usize;
         let mut pending_old_name: Option<String> = None;
 
@@ -516,34 +575,15 @@ fn watcher_loop(
                 }
                 FILE_ACTION_RENAMED_NEW_NAME => {
                     if let Some(old_name) = pending_old_name.take() {
-                        tracker.mark_renamed(&old_name, &rel_name);
-                        crate::tc_debug!("RENAME", "{} -> {}", old_name, rel_name);
+                        batch.push(RawFsEvent::Renamed(old_name, rel_name.clone()));
                     }
-                    let full_path = sync_root.join(&rel_name);
-                    if let Ok(meta) = fs::metadata(&full_path) {
-                        if meta.is_file() && !is_placeholder_in_sync(&full_path).unwrap_or(false) {
-                            tracker.mark_dirty(&rel_name);
-                            crate::tc_debug!("DIRTY", "marked dirty (rename): {}", rel_name);
-                        }
-                    }
+                    batch.push(RawFsEvent::Changed(rel_name));
                 }
                 FILE_ACTION_REMOVED => {
-                    tracker.mark_deleted(&rel_name);
-                    crate::tc_debug!("DELETE", "queued delete: {}", rel_name);
+                    batch.push(RawFsEvent::Removed(rel_name));
                 }
                 FILE_ACTION_ADDED | FILE_ACTION_MODIFIED => {
-                    let full_path = sync_root.join(&rel_name);
-                    // Only mark regular files whose kernel InSync state is NOT_IN_SYNC
-                    // (avoids marking hydration writes triggered by cldflt itself!)
-                    if let Ok(meta) = fs::metadata(&full_path) {
-                        if meta.is_file() {
-                            let in_sync = is_placeholder_in_sync(&full_path).unwrap_or(false);
-                            if !in_sync {
-                                tracker.mark_dirty(&rel_name);
-                                crate::tc_debug!("DIRTY", "marked dirty: {}", rel_name);
-                            }
-                        }
-                    }
+                    batch.push(RawFsEvent::Changed(rel_name));
                 }
                 _ => {}
             }
@@ -553,7 +593,89 @@ fn watcher_loop(
             }
             offset += info.NextEntryOffset as usize;
         }
+
+        if !batch.is_empty() {
+            {
+                let mut q = raw_events.0.lock().unwrap_or_else(|e| e.into_inner());
+                q.push_batch(batch, &tracker);
+            }
+            raw_events.1.notify_one();
+        }
     }
+}
+
+/// Deduplicate repeated `Changed` events within a batch before calling the potentially
+/// expensive `is_dirty_file` probe (`fs::metadata` + `is_placeholder_in_sync`).
+fn classify_raw_events<F>(events: Vec<RawFsEvent>, tracker: &DirtyTracker, mut is_dirty_file: F)
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut checked_changed: HashSet<String> = HashSet::new();
+    for ev in events {
+        match ev {
+            RawFsEvent::Renamed(old_name, new_name) => {
+                let new_key = DirtyTracker::normalize(&new_name);
+                checked_changed.remove(&new_key);
+                tracker.mark_renamed(&old_name, &new_name);
+                crate::tc_debug!("RENAME", "{} -> {}", old_name, new_name);
+            }
+            RawFsEvent::Removed(rel_name) => {
+                let key = DirtyTracker::normalize(&rel_name);
+                checked_changed.remove(&key);
+                tracker.mark_deleted(&rel_name);
+                crate::tc_debug!("DELETE", "queued delete: {}", rel_name);
+            }
+            RawFsEvent::Changed(rel_name) => {
+                let key = DirtyTracker::normalize(&rel_name);
+                if key.is_empty() || key.ends_with(".tidecache.tmp") {
+                    continue;
+                }
+                if !checked_changed.insert(key) {
+                    continue;
+                }
+                if is_dirty_file(&rel_name) {
+                    tracker.mark_dirty(&rel_name);
+                    crate::tc_debug!("DIRTY", "marked dirty: {}", rel_name);
+                }
+            }
+        }
+    }
+}
+
+fn drain_and_classify_raw_events(
+    sync_root: &Path,
+    tracker: &DirtyTracker,
+    raw_events: &(Mutex<RawEventQueue>, Condvar),
+    stop_flag: &AtomicBool,
+) {
+    let (drained, need_rescan): (Vec<RawFsEvent>, bool) = {
+        let mut q = raw_events.0.lock().unwrap_or_else(|e| e.into_inner());
+        let rescan = q.overflow_rescan;
+        q.overflow_rescan = false;
+        (q.events.drain(..).collect(), rescan)
+    };
+    if need_rescan {
+        let recovered = scan_dirty_placeholders_cancellable(sync_root, tracker, stop_flag);
+        crate::tc_warn!(
+            "WATCHER",
+            "async overflow recovery scanned sync_root and queued {} dirty file(s)",
+            recovered
+        );
+    }
+    if drained.is_empty() {
+        return;
+    }
+    classify_raw_events(drained, tracker, |rel_name| {
+        let full_path = sync_root.join(rel_name);
+        // Only mark regular files whose kernel InSync state is NOT_IN_SYNC
+        // (avoids marking hydration writes triggered by cldflt itself!)
+        if let Ok(meta) = fs::metadata(&full_path) {
+            if meta.is_file() {
+                return !is_placeholder_in_sync(&full_path).unwrap_or(false);
+            }
+        }
+        false
+    });
 }
 
 fn process_pending_ops(
@@ -564,6 +686,7 @@ fn process_pending_ops(
     ignore_backoff: bool,
     verbose: bool,
     on_cold_change: &Option<Arc<dyn Fn() + Send + Sync>>,
+    copy_buf: &mut [u8],
 ) {
     let mut cold_changed = false;
 
@@ -581,10 +704,25 @@ fn process_pending_ops(
         }
     }
 
-    // 2. Dirty file write-backs
-    let ready = tracker.take_ready(debounce, ignore_backoff);
+    // 2. Dirty file write-backs (small files first so saves/configs flush ahead of huge logs)
+    let mut ready = tracker.take_ready(debounce, ignore_backoff);
+    if ready.len() > 1 {
+        ready.sort_by_key(|(_, orig_rel, _)| {
+            fs::metadata(sync_root.join(orig_rel))
+                .map(|m| m.len())
+                .unwrap_or(u64::MAX)
+        });
+    }
+    let inv_ref = on_cold_change.as_deref().map(|cb| cb as &dyn Fn());
     for (norm_key, orig_rel, ts) in ready {
-        match flush_one_file(sync_root, cold_store, &orig_rel, verbose) {
+        match flush_one_file_with_buf(
+            sync_root,
+            cold_store,
+            &orig_rel,
+            verbose,
+            inv_ref,
+            copy_buf,
+        ) {
             Ok(FlushOutcome::Flushed(bytes_written)) => {
                 tracker.clear_if_unchanged(&norm_key, ts);
                 tracker.writebacks_completed.fetch_add(1, Ordering::Relaxed);
@@ -742,6 +880,42 @@ fn cascade_dir_identities(
     updated
 }
 
+/// Atomically replace `dst` with `src` on the same volume via `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`
+/// without an intermediate `remove_file` window that risks data loss if the rename fails.
+pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<()> {
+    let src_w = to_wide_path(src);
+    let dst_w = to_wide_path(dst);
+    unsafe {
+        MoveFileExW(
+            PCWSTR(src_w.as_ptr()),
+            PCWSTR(dst_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+        .with_context(|| {
+            format!(
+                "atomic MoveFileExW failed {} -> {}",
+                src.display(),
+                dst.display()
+            )
+        })
+    }
+}
+
+fn is_retryable_replace_err(err: &anyhow::Error) -> bool {
+    if let Some(ioe) = err.downcast_ref::<std::io::Error>() {
+        if matches!(ioe.raw_os_error(), Some(5) | Some(32) | Some(33)) {
+            return true;
+        }
+    }
+    if let Some(we) = err.downcast_ref::<windows::core::Error>() {
+        let code = we.code().0 as u32;
+        if code == 0x8007_0005 || code == 0x8007_0020 || code == 0x8007_0021 {
+            return true;
+        }
+    }
+    false
+}
+
 fn handle_rename(
     sync_root: &Path,
     cold_store: &Path,
@@ -803,11 +977,10 @@ fn handle_rename(
                     if let Some(parent) = new_cold.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    let _ = fs::remove_file(&new_cold);
-                    if let Err(e) = fs::rename(&old_cold, &new_cold) {
+                    if let Err(e) = atomic_replace_file(&old_cold, &new_cold) {
                         crate::tc_warn!(
                             "RENAME",
-                            "HDD rename {} -> {} failed: {}",
+                            "HDD rename {} -> {} failed: {:#}",
                             old_rel,
                             new_rel,
                             e
@@ -856,16 +1029,28 @@ fn flusher_loop(
     sync_root: PathBuf,
     cold_store: PathBuf,
     tracker: Arc<DirtyTracker>,
+    raw_events: Arc<(Mutex<RawEventQueue>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
     debounce: Duration,
     verbose: bool,
     on_cold_change: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
+    let mut copy_buf = vec![0u8; 256 * 1024];
     while !stop_flag.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(200));
+        {
+            let guard = raw_events.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.events.is_empty() && !guard.overflow_rescan && !stop_flag.load(Ordering::SeqCst)
+            {
+                let _ = raw_events
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+        }
         if stop_flag.load(Ordering::SeqCst) {
             break;
         }
+        drain_and_classify_raw_events(&sync_root, &tracker, &raw_events, &stop_flag);
         process_pending_ops(
             &sync_root,
             &cold_store,
@@ -874,11 +1059,13 @@ fn flusher_loop(
             false,
             verbose,
             &on_cold_change,
+            &mut copy_buf,
         );
     }
 
-    // Graceful shutdown final drain: flush all remaining dirty/renamed/deleted items
-    // immediately (ignoring debounce/backoff) so no user edits are lost on exit!
+    // Graceful shutdown final drain: classify any remaining raw events and flush all
+    // dirty/renamed/deleted items immediately (ignoring debounce/backoff)!
+    drain_and_classify_raw_events(&sync_root, &tracker, &raw_events, &AtomicBool::new(false));
     process_pending_ops(
         &sync_root,
         &cold_store,
@@ -887,6 +1074,7 @@ fn flusher_loop(
         true,
         verbose,
         &on_cold_change,
+        &mut copy_buf,
     );
 }
 
@@ -919,7 +1107,36 @@ pub fn flush_one_file(
     sync_root: &Path,
     cold_store: &Path,
     rel_path: &str,
+    verbose: bool,
+) -> Result<FlushOutcome> {
+    flush_one_file_with_invalidate(sync_root, cold_store, rel_path, verbose, None)
+}
+
+pub fn flush_one_file_with_invalidate(
+    sync_root: &Path,
+    cold_store: &Path,
+    rel_path: &str,
+    verbose: bool,
+    on_cold_change: Option<&dyn Fn()>,
+) -> Result<FlushOutcome> {
+    let mut buf = vec![0u8; 256 * 1024];
+    flush_one_file_with_buf(
+        sync_root,
+        cold_store,
+        rel_path,
+        verbose,
+        on_cold_change,
+        &mut buf,
+    )
+}
+
+fn flush_one_file_with_buf(
+    sync_root: &Path,
+    cold_store: &Path,
+    rel_path: &str,
     _verbose: bool,
+    on_cold_change: Option<&dyn Fn()>,
+    buf: &mut [u8],
 ) -> Result<FlushOutcome> {
     let sync_path = sync_root.join(rel_path);
     if !sync_path.exists() {
@@ -987,9 +1204,8 @@ pub fn flush_one_file(
     {
         let mut dst = File::create(&tmp_path)
             .with_context(|| format!("failed to create tmp file {}", tmp_path.display()))?;
-        let mut buf = vec![0u8; 256 * 1024];
         loop {
-            let n = src.read(&mut buf)?;
+            let n = src.read(buf)?;
             if n == 0 {
                 break;
             }
@@ -1005,14 +1221,35 @@ pub fn flush_one_file(
     }
     drop(src);
 
-    // Atomic replace on NTFS
-    fs::rename(&tmp_path, &cold_path).with_context(|| {
-        format!(
-            "atomic rename failed {} -> {}",
-            tmp_path.display(),
-            cold_path.display()
-        )
-    })?;
+    // Atomic replace on NTFS via MoveFileExW(MOVEFILE_REPLACE_EXISTING).
+    // If a cached HDD read handle blocked the overwrite (os error 5/32/33),
+    // invalidate worker handle caches and retry with bounded backoff so busy
+    // workers finish their active HDD read and release the old handle cleanly.
+    let mut replace_res = atomic_replace_file(&tmp_path, &cold_path);
+    if let Err(ref first_err) = replace_res {
+        let retryable = is_retryable_replace_err(first_err);
+        if retryable {
+            if let Some(cb) = on_cold_change {
+                for wait_ms in [25u64, 75, 150] {
+                    cb();
+                    thread::sleep(Duration::from_millis(wait_ms));
+                    replace_res = atomic_replace_file(&tmp_path, &cold_path);
+                    if replace_res.is_ok() {
+                        break;
+                    }
+                    if let Err(ref next_err) = replace_res {
+                        if !is_retryable_replace_err(next_err) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Err(err) = replace_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
 
     // TOCTOU check: verify file wasn't modified while we were streaming it to HDD
     if let Ok(post_meta) = fs::metadata(&sync_path) {
@@ -1146,5 +1383,51 @@ mod tests {
         assert_eq!(tracker.pending_len(), 0);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_classify_raw_events_dedups_burst_changed() {
+        let tracker = DirtyTracker::new();
+        let mut events = Vec::new();
+        for _ in 0..1000 {
+            events.push(RawFsEvent::Changed("game\\hero.wad".to_string()));
+        }
+        let mut probe_count = 0usize;
+        classify_raw_events(events, &tracker, |_| {
+            probe_count += 1;
+            true
+        });
+        assert_eq!(probe_count, 1, "1000 duplicate Changed events must probe only once");
+        assert!(tracker.is_dirty("game\\hero.wad"));
+    }
+
+    #[test]
+    fn test_atomic_replace_preserves_target_on_missing_source() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_atomic_replace_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let dst = base.join("target.sav");
+        let missing = base.join("missing.tmp");
+        fs::write(&dst, b"important-save-data").unwrap();
+
+        let err = atomic_replace_file(&missing, &dst);
+        assert!(err.is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"important-save-data");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_raw_event_queue_bounds_and_overflow_flag() {
+        let tracker = DirtyTracker::new();
+        let mut q = RawEventQueue::new();
+        let big_batch = vec![RawFsEvent::Changed("a.bin".to_string()); MAX_RAW_EVENTS + 1];
+        q.push_batch(big_batch, &tracker);
+        assert!(q.events.is_empty());
+        assert!(q.overflow_rescan);
+        assert_eq!(tracker.watcher_overflows.load(Ordering::Relaxed), 1);
     }
 }
