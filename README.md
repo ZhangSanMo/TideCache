@@ -18,11 +18,11 @@
 cargo build --release
 
 # 2. 注册并初始化 SSD Sync Root 占位符（假设 F:\Games 为机械盘冷源，E:\TideCacheRoot 为 SSD 缓存挂载点）
-.\target\release\tidecache.exe register --sync-root E:\TideCacheRoot
-.\target\release\tidecache.exe sync-placeholders --cold-store F:\Games --sync-root E:\TideCacheRoot
+.\target\release\tidecache-cli.exe register --sync-root E:\TideCacheRoot
+.\target\release\tidecache-cli.exe sync-placeholders --cold-store F:\Games --sync-root E:\TideCacheRoot
 
 # 3. 启动守护挂载（开启写回、在线增量同步、50 GiB 水位淘汰、每日 20 GiB TBW 预算与规则引擎）
-.\target\release\tidecache.exe mount `
+.\target\release\tidecache-cli.exe mount `
   --cold-store F:\Games `
   --sync-root E:\TideCacheRoot `
   --workers 4 `
@@ -54,13 +54,13 @@ cargo build --release
 
 ```powershell
 # Phase 0 / Phase 1 / Phase 2 / Phase 4 自动化门禁验收（严格限定在 .sandbox 目录内）
-.\target\release\tidecache.exe poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024
-.\target\release\tidecache.exe phase1-test --sandbox-dir E:\TideCache\.sandbox_poc
-.\target\release\tidecache.exe phase2-test --sandbox-dir E:\TideCache\.sandbox_poc
-.\target\release\tidecache.exe phase4-test --sandbox-dir E:\TideCache\.sandbox_poc
+.\target\release\tidecache-cli.exe poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024
+.\target\release\tidecache-cli.exe phase1-test --sandbox-dir E:\TideCache\.sandbox_poc
+.\target\release\tidecache-cli.exe phase2-test --sandbox-dir E:\TideCache\.sandbox_poc
+.\target\release\tidecache-cli.exe phase4-test --sandbox-dir E:\TideCache\.sandbox_poc
 
 # Phase 3 真实磁盘基准测试（自动清理临时沙盒）
-.\target\release\tidecache.exe bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256
+.\target\release\tidecache-cli.exe bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256
 ```
 
 ## 项目文档

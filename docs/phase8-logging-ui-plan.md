@@ -22,11 +22,11 @@
 
 | Binary | Subsystem | Role | Key Constraint |
 |---|---|---|---|
-| `tidecache.exe` | Console | CLI, tests, benchmarks, `status` / `stop` / `trigger` / `autostart` | Zero GUI deps; keeps existing automated tests unchanged |
+| `tidecache-cli.exe` | Console | CLI, tests, benchmarks, `status` / `stop` / `trigger` / `autostart` | Zero GUI deps; keeps existing automated tests unchanged |
 | `tidecache-tray.exe` | Windows (`#![windows_subsystem = "windows"]`) | **In-process** mount engine + local HTTP/JSON IPC + Win32 `Shell_NotifyIconW` tray | Single provider process (no parent/child kill race); handles `WM_QUERYENDSESSION` + `ShutdownBlockReasonCreate` + `TaskbarCreated` |
 | `tidecache-ui.exe` | Windows (`iced`, isolated crate `ui/`) | On-demand native stats & log dashboard talking only to `127.0.0.1` IPC | Closing window exits process (0 idle RAM/GPU); GPU/`wgpu` panic never affects `CfConnectSyncRoot` |
 
-Core modules move into `src/lib.rs` so `tidecache.exe` and `tidecache-tray.exe` share the exact same engine code.
+Core modules move into `src/lib.rs` so `tidecache-cli.exe` and `tidecache-tray.exe` share the exact same engine code.
 
 ## 3. Existing Metrics Already Available
 

@@ -4,7 +4,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 
 ## Hard invariants
 
-- **Interactive desktop session**: Run `tidecache` and all integration tests as a standard-user desktop process (never as a Session 0 service or elevated UAC process).
+- **Interactive desktop session**: Run `tidecache-cli`, `tidecache-tray`, and all integration tests as a standard-user desktop process (never as a Session 0 service or elevated UAC process).
 - **HDD single source of truth**: Preserve cold data on HDD. Flush dirty SSD edits atomically to HDD and confirm `InSync` before any dehydration.
 - **TBW discipline**: Reuse existing `.sandbox*` fixtures instead of regenerating large test files; bound read-ahead proportionally (`<= 2× req_len`, max `256 KiB`) and prefer `4 KiB` / `16 KiB` alignment over `64 KiB` on random reads.
 - **Sandbox boundary**: Confine unattended tests and benchmarks to `.sandbox*` / `.tidecache_bench_sandbox` directories and clean up temporary mounts and registrations on exit.
@@ -17,22 +17,24 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 - **CFAPI & Win32 gotchas** — read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) before changing Cloud Files calls, `CANCEL_FETCH_DATA` ordering, placeholder attributes (`NOT_CONTENT_INDEXED`), sparse-unit WAF accounting, `FILE_FLAG_NO_BUFFERING` I/O, or `Cargo.toml` dependencies under `x86_64-pc-windows-gnu`.
 - **Cross-module invariants** — read [`docs/architecture.md`](docs/architecture.md) before changing hydration, write-back timestamps, live reconcile, region/Ghost S3-FIFO eviction, Pin rules, tiered TBW throttling, IPC/discovery, `cold_store_health`, or `reload-rules` semantics.
 - **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase or checking verified acceptance metrics and known test timing caveats.
-- **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, tray daemon (`tidecache-tray.exe`), or isolated `iced` UI (`tidecache-ui.exe`).
+- **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, CLI (`tidecache-cli.exe`), tray daemon (`tidecache-tray.exe`), or isolated `iced` UI (`tidecache-ui.exe`).
 - **Process attribution** — read [`docs/process-attribution.md`](docs/process-attribution.md) when changing `CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO` callback extraction, `ProcessTracker` / `top_fetch_processes`, or evaluating cold-scan defense boundaries.
 - **Zero-TBW cold passthrough (deferred)** — read [`docs/proposal-zero-tbw-cold-passthrough.md`](docs/proposal-zero-tbw-cold-passthrough.md) when evaluating or prototyping symlink/ETW cold-by-default tiering or directory-level `[passthrough]` Junction bypass.
 
 ## Build & verify
 
 - Toolchain: `stable-x86_64-pc-windows-gnu` (`%USERPROFILE%\.cargo\bin` on `PATH`).
-- Build: `cargo build --release` (zero warnings expected).
+- Build:
+  - Engine + tray: `cargo build --release` -> `target/release/tidecache-cli.exe`, `target/release/tidecache-tray.exe` (`autobins = false`; library crate remains `tidecache`).
+  - UI: `cargo build --release --manifest-path ui/Cargo.toml` -> `ui/target/release/tidecache-ui.exe` (`ui/build.rs` embeds `ui/assets/tidecache.ico` as a raw AMD64 COFF `.rsrc` object without `windres.exe`/`rc.exe`; sync to `target/release/tidecache-ui.exe` when packaging).
 - Unit tests (0 B disk wear): `cargo test` and `cargo test --manifest-path ui/Cargo.toml`.
 - Verify (from an interactive desktop session, or via `schtasks /IT` when invoked from Session 0):
-  - `tidecache poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024`
-  - `tidecache phase1-test --sandbox-dir E:\TideCache\.sandbox_poc`
-  - `tidecache phase2-test --sandbox-dir E:\TideCache\.sandbox_poc`
-  - `tidecache phase4-test --sandbox-dir E:\TideCache\.sandbox_poc`
-  - `tidecache phase5-test --sandbox-dir E:\TideCache\.sandbox_poc`
-  - `tidecache phase6-test --sandbox-dir E:\TideCache\.sandbox_poc`
-  - `tidecache phase7-test --sandbox-dir E:\TideCache\.sandbox_poc`
-  - `tidecache phase8-test --sandbox-dir E:\TideCache\.sandbox_p8`
-  - `tidecache bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256`
+  - `tidecache-cli poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024`
+  - `tidecache-cli phase1-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache-cli phase2-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache-cli phase4-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache-cli phase5-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache-cli phase6-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache-cli phase7-test --sandbox-dir E:\TideCache\.sandbox_poc`
+  - `tidecache-cli phase8-test --sandbox-dir E:\TideCache\.sandbox_p8`
+  - `tidecache-cli bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256`

@@ -2,7 +2,16 @@
 name = "tidecache"
 version = "0.1.0"
 edition = "2021"
+autobins = false
 description = "TideCache: Windows Cloud Files API SSD tiering cache for HDD"
+
+[[bin]]
+name = "tidecache-cli"
+path = "src/main.rs"
+
+[[bin]]
+name = "tidecache-tray"
+path = "src/bin/tidecache-tray.rs"
 
 [dependencies]
 anyhow = "1.0"

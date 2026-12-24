@@ -23,7 +23,7 @@ use tidecache::reconcile::reconcile_cold_to_sync;
 use tidecache::sync_root::{install_ctrl_handler, register_sync_root, unregister_sync_root};
 
 #[derive(Parser)]
-#[command(name = "tidecache", version, about = "TideCache Windows Cloud Files SSD Tiering Engine")]
+#[command(name = "tidecache-cli", version, about = "TideCache Windows Cloud Files SSD Tiering Engine")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -416,7 +416,7 @@ fn main() -> Result<()> {
                         .to_path_buf();
                     let tray_exe = exe_dir.join("tidecache-tray.exe");
                     if !tray_exe.exists() {
-                        bail!("tidecache-tray.exe not found next to tidecache.exe ({})", tray_exe.display());
+                        bail!("tidecache-tray.exe not found next to tidecache-cli.exe ({})", tray_exe.display());
                     }
                     let cfg_path = config.unwrap_or_else(TideConfig::default_config_path);
                     let tr = format!("\"{}\" --config \"{}\"", tray_exe.display(), cfg_path.display());

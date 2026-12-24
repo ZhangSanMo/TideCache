@@ -91,7 +91,7 @@ Design & handoff spec: [`docs/phase8-logging-ui-plan.md`](phase8-logging-ui-plan
   3. HTTP IPC `reconcile`, `evict`, and `GET /api/timeseries?window=10m` execute end-to-end against real `sync_root`/`cold_store` state.
   4. Graceful IPC `shutdown` and automatic stale-PID discovery file cleanup.
 - **Binaries**:
-  - `tidecache.exe`: CLI + `init-config` / `status` / `stop` / `trigger` / `autostart` / `phase8-test`.
+  - `tidecache-cli.exe`: CLI + `init-config` / `status` / `stop` / `trigger` / `autostart` / `phase8-test`.
   - `tidecache-tray.exe`: in-process mount engine + `127.0.0.1` HTTP/JSON IPC + Win32 `Shell_NotifyIconW` tray (`WM_QUERYENDSESSION`/`WM_ENDSESSION` + `ShutdownBlockReasonCreate` + `TaskbarCreated`).
   - `tidecache-ui.exe`: isolated `ui/` crate (`iced 0.13.1` + `tiny-skia` + `canvas` + `tokio`, `softbuffer 0.4.6`). Note: interactive UI/tray checks remain pending after rebuilding `release` binaries.
 
