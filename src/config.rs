@@ -367,7 +367,7 @@ profile = "balanced"
 [mount]
 cold_store = "F:\\Games"
 sync_root = "E:\\TideCacheRoot"
-# rules_file = "E:\\TideCache\\rules.toml"
+rules_file = "%APPDATA%\\TideCache\\rules.toml"
 
 [writeback]
 enabled = true
@@ -381,28 +381,44 @@ max_cache_mb = 51200
 [tbw]
 daily_budget_mb = 20480
 
-# Optional: customize protection profile buttons shown in the dashboard.
-# [[profiles]]
-# id = "performance"
-# label = "极速性能"
-# label_en = "Performance"
-# daily_budget_mb = 51200
-# min_residency_secs = 60
-#
-# [[profiles]]
-# id = "night_dl"
-# label = "挂机下载"
-# label_en = "Night Download"
-# daily_budget_mb = 102400
-# min_residency_secs = 30
+# Protection profile presets shown in the dashboard.
+# Edit existing entries or append new [[profiles]] blocks directly.
+[[profiles]]
+id = "performance"
+label = "极速性能"
+label_en = "Performance"
+daily_budget_mb = 51200
+min_residency_secs = 60
 
-# Optional: customize quick [pin] preset buttons shown in Rules & Config.
-# [[pin_presets]]
-# id = "saves"
-# label = "存档与配置"
-# label_en = "Saves & Configs"
-# extensions = [".ini", ".cfg", ".json", ".toml", ".sav", ".save"]
-# paths = ["config/", "saves/"]
+[[profiles]]
+id = "balanced"
+label = "均衡护盘"
+label_en = "Balanced"
+daily_budget_mb = 20480
+min_residency_secs = 120
+
+[[profiles]]
+id = "eco"
+label = "极致省盘"
+label_en = "Eco"
+daily_budget_mb = 10240
+min_residency_secs = 240
+
+# Quick [pin] preset buttons shown in Rules & Config.
+# Edit existing entries or append new [[pin_presets]] blocks directly.
+[[pin_presets]]
+id = "saves"
+label = "存档与配置"
+label_en = "Saves & Configs"
+extensions = [".ini", ".cfg", ".json", ".toml", ".sav", ".save"]
+paths = ["config/", "saves/"]
+
+[[pin_presets]]
+id = "shaders"
+label = "程序与着色器"
+label_en = "Binaries & Shaders"
+extensions = [".exe", ".dll", ".dxbc", ".pso"]
+paths = ["shaders/"]
 "#
     }
 }
@@ -558,6 +574,9 @@ mod tests {
         assert_eq!(cfg.cache.max_cache_mb, 51200);
         assert!(cfg.writeback.enabled);
         assert_eq!(cfg.logging.max_files, 3);
+        assert_eq!(cfg.profiles.len(), 3);
+        assert_eq!(cfg.pin_presets.len(), 2);
+        assert!(cfg.mount.rules_file.is_some());
 
         let ov = MountCliOverrides {
             workers: Some(8),
