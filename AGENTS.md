@@ -18,6 +18,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 - **Cross-module invariants** — read [`docs/architecture.md`](docs/architecture.md) before changing hydration, write-back timestamps, live reconcile, region/Ghost S3-FIFO eviction, Pin rules, tiered TBW throttling, IPC/discovery, `cold_store_health`, or `reload-rules` semantics.
 - **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase or checking verified acceptance metrics and known test timing caveats.
 - **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, tray daemon (`tidecache-tray.exe`), or isolated `iced` UI (`tidecache-ui.exe`).
+- **Process attribution** — read [`docs/process-attribution.md`](docs/process-attribution.md) when changing `CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO` callback extraction, `ProcessTracker` / `top_fetch_processes`, or evaluating cold-scan defense boundaries.
 - **Zero-TBW cold passthrough (deferred)** — read [`docs/proposal-zero-tbw-cold-passthrough.md`](docs/proposal-zero-tbw-cold-passthrough.md) when evaluating or prototyping symlink/ETW cold-by-default tiering or directory-level `[passthrough]` Junction bypass.
 
 ## Build & verify

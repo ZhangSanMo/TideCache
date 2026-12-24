@@ -178,6 +178,17 @@ fn run_gates(sandbox: &Path) -> Result<()> {
         assert!(sync_dir.join("cold_added.txt").exists());
         assert_eq!(s_rec.cold_store_health, "healthy");
 
+        // Trigger real CFAPI hydration and verify CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO attribution
+        let hydrated_bytes = fs::read(sync_dir.join("movie.mkv"))?;
+        assert_eq!(hydrated_bytes.len(), 4096);
+        let s_proc = wait_for_status(&disc, Duration::from_secs(5), |s| {
+            s.top_fetch_processes.iter().any(|p| p.xfer_bytes >= 4096)
+        })?;
+        println!(
+            "[P8 Gate 3] Live process attribution: {:?}",
+            s_proc.top_fetch_processes
+        );
+
         let (c_ev, _) = send_ipc_request(&disc, "POST", "/api/actions/evict")?;
         assert_eq!(c_ev, 202);
         let _s_ev = wait_for_status(&disc, Duration::from_secs(8), |s| s.last_evict.is_some())?;

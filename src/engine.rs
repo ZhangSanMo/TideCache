@@ -144,6 +144,7 @@ impl StatusProvider for EngineStatusProvider {
             fetch_optional_hint_bytes: fstats.optional_hint_bytes.load(Ordering::Relaxed),
             fetch_size_buckets: fstats.size_buckets(),
             top_fetch_paths: self.fetch_engine.top_fetch_paths(10),
+            top_fetch_processes: self.fetch_engine.top_fetch_processes(10),
             runtime_config: Some(self.runtime_cfg.clone()),
             log_level: crate::logging::current_global_level().as_str().to_lowercase(),
             profile: self.profile.clone(),

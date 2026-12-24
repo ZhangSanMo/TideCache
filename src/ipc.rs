@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::fetch_engine::{FetchSizeBucketDto, TopFetchPathDto};
+use crate::fetch_engine::{FetchSizeBucketDto, TopFetchPathDto, TopFetchProcessDto};
 use crate::logging::{unix_now_ms, LogLevel, Logger};
 use crate::metrics::{EvictionSummary, ReconcileSummary, RuntimeMetrics, TimeSeriesPoint};
 use crate::sync_root::provider_guid_for_path;
@@ -118,6 +118,8 @@ pub struct StatusSnapshot {
     pub fetch_size_buckets: Vec<FetchSizeBucketDto>,
     #[serde(default)]
     pub top_fetch_paths: Vec<TopFetchPathDto>,
+    #[serde(default)]
+    pub top_fetch_processes: Vec<TopFetchProcessDto>,
     #[serde(default)]
     pub runtime_config: Option<RuntimeConfigSummary>,
     #[serde(default)]
@@ -748,6 +750,7 @@ mod tests {
                 fetch_optional_hint_bytes: 0,
                 fetch_size_buckets: vec![],
                 top_fetch_paths: vec![],
+                top_fetch_processes: vec![],
                 runtime_config: None,
                 log_level: "info".into(),
                 profile: "balanced".into(),

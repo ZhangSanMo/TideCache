@@ -12,6 +12,7 @@ Verified findings on Windows 10 Pro (Build 19045) with Rust `x86_64-pc-windows-g
 - `CF_OPERATION_PARAMETERS.ParamSize` is validated strictly by `cldapi.dll` per operation variant, not against `size_of::<CF_OPERATION_PARAMETERS>()`.
 - Always compute exact variant size via `offset_of!(CF_OPERATION_PARAMETERS, Anonymous) + size_of::<VariantStruct>()` (e.g., `TRANSFER_DATA_PARAM_SIZE`, `ACK_DEHYDRATE_PARAM_SIZE`). Passing the full union size fails `CfExecute` and stalls the calling read thread.
 - Register `CF_CALLBACK_TYPE_CANCEL_FETCH_DATA` alongside `CF_CALLBACK_TYPE_FETCH_DATA`.
+- With `CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO`, `CF_CALLBACK_INFO.ProcessInfo` is valid only for the duration of the callback (copy/intern before queuing), can be `null` for kernel/cache-manager reads, and supplies `ImagePath` as an NT device path (e.g., `\Device\HarddiskVolume4\...`, not a DOS drive letter).
 
 ## Dehydration (`CfDehydratePlaceholder`)
 

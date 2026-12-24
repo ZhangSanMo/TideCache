@@ -2,6 +2,7 @@ use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::Arc;
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::NTSTATUS;
 use windows::Win32::Storage::CloudFilters::{
     CfExecute, CF_CALLBACK_INFO, CF_CALLBACK_PARAMETERS, CF_OPERATION_ACK_DEHYDRATE_FLAG_NONE,
@@ -10,7 +11,10 @@ use windows::Win32::Storage::CloudFilters::{
 };
 
 use crate::eviction::AccessTracker;
-use crate::fetch_engine::{send_transfer_error_raw, FetchEngine, FetchJob};
+use crate::fetch_engine::{
+    is_generic_host_image, send_transfer_error_raw, FetchEngine, FetchJob, CALLER_ID_KERNEL_NULL,
+    CALLER_ID_SYSTEM,
+};
 use crate::rules::{CachePolicy, SharedRules};
 use crate::tbw::TbwBudget;
 use crate::writeback::DirtyTracker;
@@ -56,6 +60,23 @@ impl CallbackContext {
             verbose,
         }
     }
+}
+
+const MAX_PCWSTR_UNITS: usize = 1024;
+
+unsafe fn pwstr_to_string(ptr: PCWSTR) -> Option<String> {
+    if ptr.0.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < MAX_PCWSTR_UNITS && *ptr.0.add(len) != 0 {
+        len += 1;
+    }
+    if len == 0 {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(ptr.0, len);
+    Some(String::from_utf16_lossy(slice))
 }
 
 pub unsafe extern "system" fn fetch_data_callback(
@@ -107,6 +128,32 @@ pub unsafe extern "system" fn fetch_data_callback(
             }
         };
 
+        let (caller_id, caller_pid) = if info.ProcessInfo.is_null() {
+            (CALLER_ID_KERNEL_NULL, None)
+        } else {
+            let pinfo = &*info.ProcessInfo;
+            let pid = if pinfo.ProcessId != 0 {
+                Some(pinfo.ProcessId)
+            } else {
+                None
+            };
+            if pid == Some(4) {
+                (CALLER_ID_SYSTEM, pid)
+            } else {
+                let image_path = pwstr_to_string(pinfo.ImagePath);
+                let cmd_line = match image_path.as_deref() {
+                    Some(img) if is_generic_host_image(img) => pwstr_to_string(pinfo.CommandLine),
+                    _ => None,
+                };
+                let cid = ctx.fetch_engine.intern_process(
+                    pid,
+                    image_path.as_deref(),
+                    cmd_line.as_deref(),
+                );
+                (cid, pid)
+            }
+        };
+
         let job = FetchJob {
             rel_path,
             connection_key: info.ConnectionKey,
@@ -116,6 +163,9 @@ pub unsafe extern "system" fn fetch_data_callback(
             required_len,
             optional_len,
             submit_seq: 0,
+            caller_id,
+            caller_pid,
+            priority_hint: info.PriorityHint,
         };
 
         if !ctx.fetch_engine.submit(job) {

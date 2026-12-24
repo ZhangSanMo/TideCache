@@ -28,6 +28,17 @@ pub const SOFT_MAX_READAHEAD_BYTES: u64 = 64 * 1024; // 64 KiB cap (Soft TBW >= 
 const STREAM_SLOTS: usize = 4; // Per-file concurrent sequential stream slots (prevents multi-thread streak resets)
 const TRANSFER_CHUNK_SIZE: usize = 512 * 1024; // 512 KiB per CfExecute call
 const MAX_SEQ_ENTRIES: usize = 4096; // Bounded seq_map prevents unbounded 7x24 memory growth
+const MAX_PROCESS_ENTRIES: usize = 256; // Bounded process_stats prevents unbounded memory growth
+pub const CALLER_ID_KERNEL_NULL: u16 = 0;
+pub const CALLER_ID_SYSTEM: u16 = 1;
+pub const CALLER_ID_OTHER: u16 = 2;
+const HOST_PROCESS_NAMES: &[&str] = &[
+    "svchost.exe",
+    "dllhost.exe",
+    "rundll32.exe",
+    "backgroundtaskhost.exe",
+    "taskhostw.exe",
+];
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001u32 as i32;
 
@@ -44,6 +55,9 @@ pub struct FetchJob {
     pub required_len: u64,
     pub optional_len: u64,
     pub submit_seq: u64,
+    pub caller_id: u16,
+    pub caller_pid: Option<u32>,
+    pub priority_hint: u8,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -57,6 +71,8 @@ struct StreamSlot {
     last_spec_bytes: u64,
     /// Consecutive exact-contiguity hits (0 = initial/random 4K, 1 = 16K, 2 = 64K, 3 = 128K, 4+ = 256K).
     streak: u32,
+    /// Interned caller_id of the process that performed the last transfer in this slot.
+    last_caller_id: u16,
     /// Monotonic touch tick for LRU slot replacement.
     last_tick: u64,
 }
@@ -96,6 +112,225 @@ pub struct TopFetchPathDto {
     pub confirmed_spec_bytes: u64,
     #[serde(default)]
     pub raw_ratio: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TopFetchProcessDto {
+    pub process: String,
+    #[serde(default)]
+    pub image_path: String,
+    #[serde(default)]
+    pub last_pid: Option<u32>,
+    pub requests: u64,
+    pub req_bytes: u64,
+    pub xfer_bytes: u64,
+    #[serde(default)]
+    pub confirmed_spec_bytes: u64,
+    pub waf: f64,
+    #[serde(default)]
+    pub raw_ratio: f64,
+    #[serde(default)]
+    pub last_seen_ms: u64,
+}
+
+#[derive(Default, Clone)]
+struct ProcessAccum {
+    label: String,
+    image_path: String,
+    last_pid: Option<u32>,
+    requests: u64,
+    req_bytes: u64,
+    xfer_bytes: u64,
+    confirmed_spec_bytes: u64,
+    last_seen_ms: u64,
+}
+
+pub fn extract_image_basename(image_path: &str) -> String {
+    image_path
+        .rsplit(|c| c == '\\' || c == '/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase()
+}
+
+pub fn is_generic_host_image(image_path: &str) -> bool {
+    let base = extract_image_basename(image_path);
+    HOST_PROCESS_NAMES.iter().any(|&h| h == base)
+}
+
+/// Extract concise argument hint for generic host processes (e.g. `svchost.exe -k netsvcs`).
+fn extract_cmd_hint(command_line: &str) -> Option<String> {
+    let trimmed = command_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = if let Some(after_open) = trimmed.strip_prefix('"') {
+        after_open.split_once('"').map(|(_, r)| r.trim()).unwrap_or("")
+    } else {
+        trimmed
+            .split_once(char::is_whitespace)
+            .map(|(_, r)| r.trim())
+            .unwrap_or("")
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let mut compact = String::new();
+    for tok in rest.split_whitespace() {
+        if !compact.is_empty() {
+            compact.push(' ');
+        }
+        compact.push_str(tok);
+        if compact.len() >= 48 {
+            compact.truncate(48);
+            break;
+        }
+    }
+    if compact.is_empty() {
+        None
+    } else {
+        Some(compact)
+    }
+}
+
+pub fn normalize_process_label(image_path: &str, command_line: Option<&str>) -> String {
+    let base = extract_image_basename(image_path);
+    if base.is_empty() {
+        return "<unknown>".to_string();
+    }
+    if HOST_PROCESS_NAMES.iter().any(|&h| h == base) {
+        if let Some(hint) = command_line.and_then(extract_cmd_hint) {
+            return format!("{} ({})", base, hint);
+        }
+    }
+    base
+}
+
+struct ProcessTracker {
+    key_to_id: HashMap<String, u16>,
+    entries: Vec<ProcessAccum>,
+}
+
+impl ProcessTracker {
+    fn new() -> Self {
+        let mut entries = Vec::with_capacity(16);
+        entries.push(ProcessAccum {
+            label: "<kernel/null>".to_string(),
+            ..Default::default()
+        });
+        entries.push(ProcessAccum {
+            label: "<system:4>".to_string(),
+            last_pid: Some(4),
+            ..Default::default()
+        });
+        entries.push(ProcessAccum {
+            label: "<other>".to_string(),
+            ..Default::default()
+        });
+        Self {
+            key_to_id: HashMap::new(),
+            entries,
+        }
+    }
+
+    fn intern(
+        &mut self,
+        pid: Option<u32>,
+        image_path: Option<&str>,
+        command_line: Option<&str>,
+    ) -> u16 {
+        if pid == Some(4) {
+            return CALLER_ID_SYSTEM;
+        }
+        let Some(raw_img) = image_path.filter(|s| !s.trim().is_empty()) else {
+            return CALLER_ID_KERNEL_NULL;
+        };
+        let label = normalize_process_label(raw_img, command_line);
+        if let Some(&id) = self.key_to_id.get(&label) {
+            if let Some(acc) = self.entries.get_mut(id as usize) {
+                if acc.image_path.is_empty() {
+                    acc.image_path = raw_img.to_string();
+                }
+            }
+            return id;
+        }
+        if self.entries.len() >= MAX_PROCESS_ENTRIES {
+            return CALLER_ID_OTHER;
+        }
+        let id = self.entries.len() as u16;
+        self.key_to_id.insert(label.clone(), id);
+        self.entries.push(ProcessAccum {
+            label,
+            image_path: raw_img.to_string(),
+            last_pid: pid,
+            ..Default::default()
+        });
+        id
+    }
+
+    fn record(
+        &mut self,
+        caller_id: u16,
+        pid: Option<u32>,
+        req_bytes: u64,
+        xfer_bytes: u64,
+        confirmed_spec_bytes: u64,
+    ) {
+        let idx = (caller_id as usize).min(self.entries.len().saturating_sub(1));
+        if let Some(acc) = self.entries.get_mut(idx) {
+            acc.requests = acc.requests.saturating_add(1);
+            acc.req_bytes = acc.req_bytes.saturating_add(req_bytes);
+            acc.xfer_bytes = acc.xfer_bytes.saturating_add(xfer_bytes);
+            acc.confirmed_spec_bytes = acc
+                .confirmed_spec_bytes
+                .saturating_add(confirmed_spec_bytes);
+            if pid.is_some() && caller_id != CALLER_ID_KERNEL_NULL && caller_id != CALLER_ID_OTHER {
+                acc.last_pid = pid;
+            }
+            acc.last_seen_ms = crate::logging::unix_now_ms();
+        }
+    }
+
+    fn top(&self, limit: usize) -> Vec<TopFetchProcessDto> {
+        let mut items: Vec<TopFetchProcessDto> = self
+            .entries
+            .iter()
+            .filter(|acc| acc.requests > 0 || acc.xfer_bytes > 0)
+            .map(|acc| {
+                let useful = acc.req_bytes.saturating_add(acc.confirmed_spec_bytes);
+                let waf = if useful == 0 || acc.xfer_bytes == 0 {
+                    1.0
+                } else {
+                    (acc.xfer_bytes as f64 / useful as f64).max(1.0)
+                };
+                let raw_ratio = if acc.req_bytes == 0 || acc.xfer_bytes == 0 {
+                    1.0
+                } else {
+                    acc.xfer_bytes as f64 / acc.req_bytes as f64
+                };
+                TopFetchProcessDto {
+                    process: acc.label.clone(),
+                    image_path: acc.image_path.clone(),
+                    last_pid: acc.last_pid,
+                    requests: acc.requests,
+                    req_bytes: acc.req_bytes,
+                    xfer_bytes: acc.xfer_bytes,
+                    confirmed_spec_bytes: acc.confirmed_spec_bytes,
+                    waf,
+                    raw_ratio,
+                    last_seen_ms: acc.last_seen_ms,
+                }
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.xfer_bytes
+                .cmp(&a.xfer_bytes)
+                .then_with(|| b.requests.cmp(&a.requests))
+        });
+        items.truncate(limit);
+        items
+    }
 }
 
 const BUCKET_LABELS: [&str; 5] = ["<=4K", "4K-16K", "16K-64K", "64K-256K", ">256K"];
@@ -233,6 +468,9 @@ pub struct FetchEngine {
     #[allow(dead_code)]
     verbose: bool,
     state: Arc<(Mutex<SharedState>, Condvar)>,
+    /// Independent lock for process attribution so callback interning and per-process
+    /// telemetry never contend with the SharedState job queue mutex.
+    process_tracker: Mutex<ProcessTracker>,
     has_active_cancels: AtomicBool,
     /// Generation counter bumped whenever cold_store files are updated/renamed/deleted
     /// so per-worker HDD handle caches immediately reopen fresh inodes (zero stale reads).
@@ -282,6 +520,7 @@ impl FetchEngine {
             random_align_bytes,
             verbose,
             state,
+            process_tracker: Mutex::new(ProcessTracker::new()),
             has_active_cancels: AtomicBool::new(false),
             handle_gen: AtomicU64::new(1),
             stats,
@@ -357,6 +596,47 @@ impl FetchEngine {
         });
         items.truncate(limit);
         items
+    }
+
+    /// Intern a caller process identity into a bounded `u16` slot for zero-allocation FetchJob tracking.
+    pub fn intern_process(
+        &self,
+        pid: Option<u32>,
+        image_path: Option<&str>,
+        command_line: Option<&str>,
+    ) -> u16 {
+        if pid == Some(4) {
+            return CALLER_ID_SYSTEM;
+        }
+        if image_path.map(|s| s.trim().is_empty()).unwrap_or(true) {
+            return CALLER_ID_KERNEL_NULL;
+        }
+        self.process_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .intern(pid, image_path, command_line)
+    }
+
+    /// Return Top-N processes sorted by transferred bytes descending (zero disk I/O).
+    pub fn top_fetch_processes(&self, limit: usize) -> Vec<TopFetchProcessDto> {
+        self.process_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .top(limit)
+    }
+
+    fn record_process_fetch(
+        &self,
+        caller_id: u16,
+        pid: Option<u32>,
+        req_bytes: u64,
+        xfer_bytes: u64,
+        confirmed_spec_bytes: u64,
+    ) {
+        self.process_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(caller_id, pid, req_bytes, xfer_bytes, confirmed_spec_bytes);
     }
 
     /// Invalidate all per-worker cached HDD file handles (e.g., before/after reconcile or
@@ -559,6 +839,7 @@ impl FetchEngine {
     ///    does the window ramp `4K -> 16K -> 64K -> 128K -> 256K`, naturally snapping to
     ///    64 KiB NTFS sparse allocation units.
     /// Returns `(flight_id, aligned_start, final_len)`.
+    #[cfg(test)]
     fn plan_and_register_flight(
         &self,
         rel_path: &str,
@@ -566,12 +847,31 @@ impl FetchEngine {
         req_len: u64,
         file_size: u64,
     ) -> (u64, u64, u64) {
+        let (fid, start, len, _) = self.plan_and_register_flight_for_caller(
+            rel_path,
+            req_offset,
+            req_len,
+            file_size,
+            CALLER_ID_KERNEL_NULL,
+        );
+        (fid, start, len)
+    }
+
+    /// Returns `(flight_id, aligned_start, final_len, confirmed_spec_for_caller)`.
+    fn plan_and_register_flight_for_caller(
+        &self,
+        rel_path: &str,
+        req_offset: u64,
+        req_len: u64,
+        file_size: u64,
+        caller_id: u16,
+    ) -> (u64, u64, u64, u64) {
         if file_size == 0 || req_offset >= file_size {
             let (lock, _) = &*self.state;
             let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             let id = guard.next_flight_id;
             guard.next_flight_id += 1;
-            return (id, req_offset, req_len);
+            return (id, req_offset, req_len, 0);
         }
 
         let tbw_level = self.tbw.level();
@@ -600,7 +900,7 @@ impl FetchEngine {
             guard.seq_map.clear();
         }
 
-        let (slot_idx, streak, confirmed_spec, overlaps_recent, overlap_bytes) = {
+        let (slot_idx, streak, confirmed_spec, confirmed_spec_for_caller, overlaps_recent, overlap_bytes) = {
             let entry = guard.seq_map.entry(rel_path.to_string()).or_default();
             entry.tick = entry.tick.saturating_add(1);
 
@@ -627,12 +927,17 @@ impl FetchEngine {
             if let Some(idx) = exact_hit {
                 let slot = &entry.slots[idx];
                 let conf = slot.last_spec_bytes;
+                let conf_caller = if slot.last_caller_id == caller_id {
+                    conf
+                } else {
+                    0
+                };
                 let next_streak = if !overlaps && max_window > 0 {
                     slot.streak.saturating_add(1)
                 } else {
                     0
                 };
-                (idx, next_streak, conf, overlaps, max_ov)
+                (idx, next_streak, conf, conf_caller, overlaps, max_ov)
             } else {
                 // Pick an empty slot first, otherwise evict the least-recently-used slot
                 let lru_idx = entry
@@ -642,7 +947,7 @@ impl FetchEngine {
                     .min_by_key(|(_, s)| if s.last_xfer_end == 0 { 0 } else { s.last_tick })
                     .map(|(i, _)| i)
                     .unwrap_or(0);
-                (lru_idx, 0, 0, overlaps, max_ov)
+                (lru_idx, 0, 0, 0, overlaps, max_ov)
             }
         };
 
@@ -758,6 +1063,7 @@ impl FetchEngine {
                 last_xfer_end: aligned_end,
                 last_spec_bytes: spec_bytes,
                 streak,
+                last_caller_id: caller_id,
                 last_tick: tick,
             };
         }
@@ -772,7 +1078,7 @@ impl FetchEngine {
         if final_len >= req_len && (aligned_start % CLUSTER_ALIGN_SIZE == 0) {
             self.stats.aligned_requests.fetch_add(1, Ordering::Relaxed);
         }
-        (flight_id, aligned_start, final_len)
+        (flight_id, aligned_start, final_len, confirmed_spec_for_caller)
     }
 
     fn execute_fetch(
@@ -818,12 +1124,14 @@ impl FetchEngine {
             );
         }
 
-        let (flight_id, start, total_len) = self.plan_and_register_flight(
-            &job.rel_path,
-            job.required_offset,
-            job.required_len,
-            file_size,
-        );
+        let (flight_id, start, total_len, confirmed_spec_for_caller) =
+            self.plan_and_register_flight_for_caller(
+                &job.rel_path,
+                job.required_offset,
+                job.required_len,
+                file_size,
+                job.caller_id,
+            );
 
         // Record both file-level and 16 MiB region-level heat for S3-FIFO / partial dehydration
         self.access_tracker
@@ -833,8 +1141,11 @@ impl FetchEngine {
         let res = (|| -> Result<()> {
             crate::tc_debug!(
                 "FETCH",
-                "file={} req=({},{}) aligned=({},{})",
+                "file={} caller={} pid={:?} prio={} req=({},{}) aligned=({},{})",
                 job.rel_path,
+                job.caller_id,
+                job.caller_pid,
+                job.priority_hint,
                 job.required_offset,
                 job.required_len,
                 start,
@@ -944,6 +1255,14 @@ impl FetchEngine {
             acc.req_bytes = acc.req_bytes.saturating_add(job.required_len);
             acc.xfer_bytes = acc.xfer_bytes.saturating_add(job_transferred);
         }
+
+        self.record_process_fetch(
+            job.caller_id,
+            job.caller_pid,
+            job.required_len,
+            job_transferred,
+            confirmed_spec_for_caller,
+        );
 
         res
     }
@@ -1171,5 +1490,92 @@ mod tests {
         }
         let (lock, _) = &*eng.state;
         assert!(lock.lock().unwrap().in_flight.is_empty());
+    }
+
+    #[test]
+    fn test_process_attribution_buckets_host_cmd_and_bounds() {
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
+
+        // Fixed kernel/system buckets
+        assert_eq!(eng.intern_process(None, None, None), CALLER_ID_KERNEL_NULL);
+        assert_eq!(eng.intern_process(Some(4), Some("System"), None), CALLER_ID_SYSTEM);
+
+        // Normal NT device path normalization
+        let lol = eng.intern_process(
+            Some(1234),
+            Some(r"\Device\HarddiskVolume3\Games\League of Legends\Game\League of Legends.exe"),
+            None,
+        );
+        let lol_again = eng.intern_process(
+            Some(5678),
+            Some(r"\Device\HarddiskVolume3\Games\League of Legends\Game\LEAGUE OF LEGENDS.EXE"),
+            None,
+        );
+        assert_eq!(lol, lol_again);
+
+        // Host process disambiguation via CommandLine
+        let svc_a = eng.intern_process(
+            Some(100),
+            Some(r"\Device\HarddiskVolume3\Windows\System32\svchost.exe"),
+            Some(r"C:\Windows\System32\svchost.exe -k netsvcs -p -s Schedule"),
+        );
+        let svc_b = eng.intern_process(
+            Some(101),
+            Some(r"\Device\HarddiskVolume3\Windows\System32\svchost.exe"),
+            Some(r"C:\Windows\System32\svchost.exe -k LocalServiceNetworkRestricted"),
+        );
+        assert_ne!(svc_a, svc_b);
+
+        // Record transfers and verify Top-N sorting & metrics
+        eng.record_process_fetch(CALLER_ID_KERNEL_NULL, None, 4096, 4096, 0);
+        eng.record_process_fetch(lol, Some(5678), 4096, 65536, 61440);
+        eng.record_process_fetch(svc_a, Some(100), 8192, 16384, 0);
+
+        let top = eng.top_fetch_processes(10);
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].process, "league of legends.exe");
+        assert_eq!(top[0].xfer_bytes, 65536);
+        assert!((top[0].waf - 1.0).abs() < 1e-6);
+        assert_eq!(top[1].process, "svchost.exe (-k netsvcs -p -s Schedule)");
+        assert_eq!(top[2].process, "<kernel/null>");
+
+        // Cross-process confirmed_spec_bytes must not leak across different callers
+        let (f1, _, l1, c1) = eng.plan_and_register_flight_for_caller(
+            "shared.wad",
+            0,
+            4096,
+            10 * 1024 * 1024,
+            lol,
+        );
+        release_flight(&eng, f1);
+        assert_eq!(c1, 0);
+        let (f2, _, l2, c2) = eng.plan_and_register_flight_for_caller(
+            "shared.wad",
+            l1,
+            4096,
+            10 * 1024 * 1024,
+            lol,
+        );
+        release_flight(&eng, f2);
+        assert_eq!(c2, 0); // first chunk had 0 spec bytes, second chunk has 8 KiB spec bytes
+        // Different caller lands at exact end -> must NOT get lol's 8 KiB confirmed_spec_bytes
+        let (f3, _, _, c3) = eng.plan_and_register_flight_for_caller(
+            "shared.wad",
+            l1 + l2,
+            4096,
+            10 * 1024 * 1024,
+            svc_a,
+        );
+        release_flight(&eng, f3);
+        assert_eq!(c3, 0);
+
+        // Overflow beyond MAX_PROCESS_ENTRIES falls into CALLER_ID_OTHER
+        for i in 0..(MAX_PROCESS_ENTRIES + 20) {
+            let img = format!(r"\Device\HarddiskVolume3\Apps\app_{}.exe", i);
+            let cid = eng.intern_process(Some(10000 + i as u32), Some(&img), None);
+            assert!((cid as usize) < MAX_PROCESS_ENTRIES);
+        }
+        let overflow_id = eng.intern_process(Some(99999), Some(r"C:\overflow_proc.exe"), None);
+        assert_eq!(overflow_id, CALLER_ID_OTHER);
     }
 }
