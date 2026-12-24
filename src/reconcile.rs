@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_MODIFIED, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::CancelIoEx;
 
@@ -36,6 +36,8 @@ pub struct ReconcileStats {
     pub locked_skipped: usize,
     /// True traversal, read_dir, strip_prefix, or non-lock I/O errors.
     pub errors_skipped: usize,
+    /// Existing parent-directory `FILE_ACTION_MODIFIED` events skipped without recursive HDD walk.
+    pub dir_walks_skipped: usize,
 }
 
 fn is_lock_io_err(err: &std::io::Error) -> bool {
@@ -389,6 +391,17 @@ pub fn reconcile_single_path(
     dirty: Option<&DirtyTracker>,
     on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
 ) -> ReconcileStats {
+    reconcile_single_path_inner(cold_store, sync_root, rel_raw, dirty, on_cold_change, true)
+}
+
+fn reconcile_single_path_inner(
+    cold_store: &Path,
+    sync_root: &Path,
+    rel_raw: &str,
+    dirty: Option<&DirtyTracker>,
+    on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
+    allow_existing_dir_walk: bool,
+) -> ReconcileStats {
     let mut stats = ReconcileStats::default();
     let mut is_dir_change = false;
     let rel_str = rel_raw.trim_matches(['\\', '/']).replace('/', "\\");
@@ -404,6 +417,10 @@ pub fn reconcile_single_path(
             return stats;
         }
         if sym_meta.is_dir() {
+            if !allow_existing_dir_walk && sync_target.is_dir() {
+                stats.dir_walks_skipped += 1;
+                return stats;
+            }
             is_dir_change = true;
             if !ensure_parent_dir_placeholders(cold_store, sync_root, &rel_str, &mut stats) {
                 return stats;
@@ -494,10 +511,13 @@ pub fn reconcile_single_path(
 }
 
 const MAX_COLD_WATCH_PENDING: usize = 16_384;
+const COLD_WATCH_BUF_BYTES: usize = 256 * 1024;
 
 struct ColdWatchQueue {
-    /// `normalized_lower -> (orig_rel, last_seen)`
-    pending: HashMap<String, (String, Instant)>,
+    /// `normalized_lower -> (orig_rel, last_seen, allow_existing_dir_walk)`
+    /// `allow_existing_dir_walk` is sticky-OR'd so structural events (`ADDED`/`RENAMED_NEW_NAME`)
+    /// are never downgraded by a subsequent `FILE_ACTION_MODIFIED` during the debounce window.
+    pending: HashMap<String, (String, Instant, bool)>,
     overflow: bool,
 }
 
@@ -509,22 +529,28 @@ impl ColdWatchQueue {
         }
     }
 
-    fn push_paths(&mut self, paths: Vec<String>) {
-        if paths.is_empty() {
+    fn push_events(&mut self, events: Vec<(String, bool)>) {
+        if events.is_empty() {
             return;
         }
         let now = Instant::now();
-        for p in paths {
+        for (p, is_structural) in events {
             if p.is_empty() || p.ends_with(".tidecache.tmp") {
                 continue;
             }
             let key = p.replace('/', "\\").to_lowercase();
-            if self.pending.len() >= MAX_COLD_WATCH_PENDING && !self.pending.contains_key(&key) {
-                self.pending.clear();
-                self.overflow = true;
-                return;
+            if let Some(entry) = self.pending.get_mut(&key) {
+                entry.0 = p;
+                entry.1 = now;
+                entry.2 |= is_structural;
+            } else {
+                if self.pending.len() >= MAX_COLD_WATCH_PENDING {
+                    self.pending.clear();
+                    self.overflow = true;
+                    return;
+                }
+                self.pending.insert(key, (p, now, is_structural));
             }
-            self.pending.insert(key, (p, now));
         }
     }
 }
@@ -580,7 +606,7 @@ impl ColdStoreWatcher {
         let watcher_thread = thread::Builder::new()
             .name("tidecache-cold-watcher".to_string())
             .spawn(move || {
-                cold_watcher_loop(raw_handle, w_queue, w_stop);
+                cold_watcher_loop(raw_handle, w_queue, w_stop, COLD_WATCH_BUF_BYTES);
                 w_done.store(true, Ordering::Release);
             })?;
 
@@ -651,8 +677,11 @@ fn cold_watcher_loop(
     raw_handle: isize,
     queue: Arc<(Mutex<ColdWatchQueue>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
+    buf_bytes: usize,
 ) {
-    let mut buf = vec![0u8; 64 * 1024];
+    // 256 KiB kernel buffer (matching WritebackWatcher) absorbs bulk file bursts
+    // without triggering ERROR_NOTIFY_ENUM_DIR full-tree fallback walks.
+    let mut buf = vec![0u8; buf_bytes];
     let handle = HANDLE(raw_handle as *mut _);
 
     while !stop_flag.load(Ordering::SeqCst) {
@@ -686,7 +715,7 @@ fn cold_watcher_loop(
             continue;
         }
 
-        let mut paths = Vec::new();
+        let mut events = Vec::new();
         let mut offset = 0usize;
         while offset < bytes_returned as usize {
             let info = unsafe { &*(buf.as_ptr().add(offset) as *const FILE_NOTIFY_INFORMATION) };
@@ -694,8 +723,9 @@ fn cold_watcher_loop(
             let name_slice =
                 unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_len_u16) };
             let rel_name = String::from_utf16_lossy(name_slice);
+            let is_structural = info.Action != FILE_ACTION_MODIFIED;
             if !rel_name.is_empty() && !rel_name.ends_with(".tidecache.tmp") {
-                paths.push(rel_name);
+                events.push((rel_name, is_structural));
             }
             if info.NextEntryOffset == 0 {
                 break;
@@ -703,10 +733,10 @@ fn cold_watcher_loop(
             offset += info.NextEntryOffset as usize;
         }
 
-        if !paths.is_empty() {
+        if !events.is_empty() {
             {
                 let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
-                q.push_paths(paths);
+                q.push_events(events);
             }
             queue.1.notify_one();
         }
@@ -748,13 +778,13 @@ fn cold_sync_loop(
             let ready_keys: Vec<String> = q
                 .pending
                 .iter()
-                .filter(|(_, (_, ts))| now.duration_since(*ts) >= debounce)
+                .filter(|(_, (_, ts, _))| now.duration_since(*ts) >= debounce)
                 .map(|(k, _)| k.clone())
                 .collect();
             let mut ready = Vec::with_capacity(ready_keys.len());
             for k in ready_keys {
-                if let Some((orig, _)) = q.pending.remove(&k) {
-                    ready.push(orig);
+                if let Some((orig, _, allow_dir_walk)) = q.pending.remove(&k) {
+                    ready.push((orig, allow_dir_walk));
                 }
             }
             (ready, ov)
@@ -772,11 +802,18 @@ fn cold_sync_loop(
 
         if !ready.is_empty() {
             let mut agg = ReconcileStats::default();
-            for rel in ready {
+            for (rel, allow_dir_walk) in ready {
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                let st = reconcile_single_path(&cold_store, &sync_root, &rel, Some(&dirty), inv_ref);
+                let st = reconcile_single_path_inner(
+                    &cold_store,
+                    &sync_root,
+                    &rel,
+                    Some(&dirty),
+                    inv_ref,
+                    allow_dir_walk,
+                );
                 if st.files_deleted > 0 {
                     if let Some(ref at) = access_tracker {
                         at.remove(&rel);
@@ -789,6 +826,7 @@ fn cold_sync_loop(
                 agg.conflicts_preserved += st.conflicts_preserved;
                 agg.locked_skipped += st.locked_skipped;
                 agg.errors_skipped += st.errors_skipped;
+                agg.dir_walks_skipped += st.dir_walks_skipped;
             }
             if agg.dirs_added > 0
                 || agg.files_added > 0
@@ -798,13 +836,14 @@ fn cold_sync_loop(
             {
                 crate::tc_info!(
                     "RECONCILE",
-                    "event-driven cold sync: dirs={} added={} updated={} deleted={} conflicts={} locked={}",
+                    "event-driven cold sync: dirs={} added={} updated={} deleted={} conflicts={} locked={} dir_walks_skipped={}",
                     agg.dirs_added,
                     agg.files_added,
                     agg.files_updated,
                     agg.files_deleted,
                     agg.conflicts_preserved,
-                    agg.locked_skipped
+                    agg.locked_skipped,
+                    agg.dir_walks_skipped
                 );
             }
         } else {
@@ -841,17 +880,30 @@ mod tests {
     #[test]
     fn test_cold_watch_queue_dedup_tmp_skip_and_overflow() {
         let mut q = ColdWatchQueue::new();
-        q.push_paths(vec![
-            "a.bin".into(),
-            "A.BIN".into(),
-            ".save.tidecache.tmp".into(),
-            "".into(),
+        q.push_events(vec![
+            ("a.bin".into(), false),
+            ("A.BIN".into(), false),
+            (".save.tidecache.tmp".into(), true),
+            ("".into(), true),
         ]);
         assert_eq!(q.pending.len(), 1);
         assert!(!q.overflow);
+        assert!(!q.pending.get("a.bin").unwrap().2);
+
+        // Sticky-OR: structural event (ADDED/RENAMED) must survive a subsequent MODIFIED
+        q.push_events(vec![
+            ("new_dir".into(), true),
+            ("NEW_DIR".into(), false),
+        ]);
+        assert!(q.pending.get("new_dir").unwrap().2);
+
+        // Sticky-OR reverse order: MODIFIED then structural upgrades to true
+        q.push_events(vec![("a.bin".into(), true)]);
+        assert!(q.pending.get("a.bin").unwrap().2);
 
         // Single-path self-write skip: matching (len, mtime) returns all-zero stats
-        let base = std::env::temp_dir().join(format!("tidecache_reconcile_unit_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("tidecache_reconcile_unit_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let cold = base.join("cold");
         let sync = base.join("sync");
@@ -859,8 +911,10 @@ mod tests {
         fs::create_dir_all(&sync).unwrap();
         fs::write(cold.join("same.dat"), b"hello-world").unwrap();
         fs::copy(cold.join("same.dat"), sync.join("same.dat")).unwrap();
-        // Match exact mtime
-        let mtime = fs::metadata(cold.join("same.dat")).unwrap().modified().unwrap();
+        let mtime = fs::metadata(cold.join("same.dat"))
+            .unwrap()
+            .modified()
+            .unwrap();
         fs::File::options()
             .write(true)
             .open(sync.join("same.dat"))
@@ -871,6 +925,236 @@ mod tests {
         assert_eq!(st.files_updated, 0);
         assert_eq!(st.files_added, 0);
         assert_eq!(st.errors_skipped, 0);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_parent_dir_modified_skips_existing_dir_walk() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_reconcile_parent_skip_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold = base.join("cold");
+        let sync = base.join("sync");
+        let cold_sub = cold.join("GameData");
+        let sync_sub = sync.join("GameData");
+        fs::create_dir_all(&cold_sub).unwrap();
+        fs::create_dir_all(&sync_sub).unwrap();
+        fs::write(cold_sub.join("existing.pak"), b"data").unwrap();
+
+        // Existing dir + non-structural MODIFIED => skipped in O(1), no recursive walk
+        let st_skip = reconcile_single_path_inner(&cold, &sync, "GameData", None, None, false);
+        assert_eq!(st_skip.dir_walks_skipped, 1);
+        assert_eq!(st_skip.files_added, 0);
+        assert_eq!(st_skip.errors_skipped, 0);
+
+        // Non-existent dir in sync_root + non-structural MODIFIED => must NOT skip
+        let cold_new = cold.join("BrandNew");
+        fs::create_dir_all(&cold_new).unwrap();
+        let st_new = reconcile_single_path_inner(&cold, &sync, "BrandNew", None, None, false);
+        assert_eq!(st_new.dir_walks_skipped, 0);
+        // Outside a registered CFAPI sync root, create_dir_placeholder fails -> errors_skipped == 1,
+        // proving we entered the creation/walk path instead of skipping.
+        assert_eq!(st_new.errors_skipped, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_cold_watcher_parent_debounce_and_buf_ab() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_cold_watcher_verify_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold = base.join("cold");
+        let sync = base.join("sync");
+        let cold_sub = cold.join("GameData");
+        let sync_sub = sync.join("GameData");
+        fs::create_dir_all(&cold_sub).unwrap();
+        fs::create_dir_all(&sync_sub).unwrap();
+
+        // Part 1: Parent-dir recursive walk cost A/B on a 2,000-file directory
+        let file_count = 2_000usize;
+        for i in 0..file_count {
+            let name = format!("asset_{:04}.bin", i);
+            let p_cold = cold_sub.join(&name);
+            let p_sync = sync_sub.join(&name);
+            fs::write(&p_cold, b"0123456789abcdef").unwrap();
+            fs::copy(&p_cold, &p_sync).unwrap();
+            let mt = fs::metadata(&p_cold).unwrap().modified().unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&p_sync)
+                .unwrap()
+                .set_modified(mt)
+                .unwrap();
+        }
+
+        let t0 = Instant::now();
+        let st_before = reconcile_single_path_inner(&cold, &sync, "GameData", None, None, true);
+        let before_us = t0.elapsed().as_micros();
+
+        let t1 = Instant::now();
+        let st_after = reconcile_single_path_inner(&cold, &sync, "GameData", None, None, false);
+        let after_us = t1.elapsed().as_micros();
+
+        println!(
+            "[VERIFY-1] 2000-file dir parent MODIFIED: before(walk)={} us (skipped={}) vs after(debounce-skip)={} us (skipped={}) -> {:.1}x faster",
+            before_us,
+            st_before.dir_walks_skipped,
+            after_us,
+            st_after.dir_walks_skipped,
+            (before_us as f64) / (after_us.max(1) as f64)
+        );
+        assert_eq!(st_before.dir_walks_skipped, 0);
+        assert_eq!(st_after.dir_walks_skipped, 1);
+
+        // Part 2: Live NTFS ReadDirectoryChangesW event classification check
+        let cold_wide = to_wide_path(&cold);
+        let open_dir = || unsafe {
+            CreateFileW(
+                PCWSTR(cold_wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+            .unwrap()
+        };
+
+        let h = open_dir();
+        let raw_h = h.0 as isize;
+        let stop = Arc::new(AtomicBool::new(false));
+        let q = Arc::new((Mutex::new(ColdWatchQueue::new()), Condvar::new()));
+        let w_stop = Arc::clone(&stop);
+        let w_q = Arc::clone(&q);
+        let handle_thread = thread::spawn(move || {
+            cold_watcher_loop(raw_h, w_q, w_stop, COLD_WATCH_BUF_BYTES);
+        });
+        thread::sleep(Duration::from_millis(100));
+
+        // Trigger child file write inside existing GameData + create a brand-new dir
+        fs::write(cold_sub.join("patch_live.bin"), b"patched-payload").unwrap();
+        fs::create_dir_all(cold.join("NewDLC")).unwrap();
+        fs::write(cold.join("NewDLC").join("dlc.pak"), b"dlc-data").unwrap();
+        thread::sleep(Duration::from_millis(250));
+
+        stop.store(true, Ordering::SeqCst);
+        unsafe {
+            let _ = CancelIoEx(h, None);
+        }
+        let _ = handle_thread.join();
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+
+        {
+            let guard = q.0.lock().unwrap();
+            let gamedata_ev = guard.pending.get("gamedata").map(|e| e.2);
+            let child_ev = guard.pending.get("gamedata\\patch_live.bin").map(|e| e.2);
+            let newdlc_ev = guard.pending.get("newdlc").map(|e| e.2);
+            println!(
+                "[VERIFY-2] Live NTFS events: overflow={} gamedata_structural={:?} child_structural={:?} newdlc_structural={:?} total_pending={}",
+                guard.overflow, gamedata_ev, child_ev, newdlc_ev, guard.pending.len()
+            );
+            assert!(!guard.overflow);
+            assert_eq!(child_ev, Some(true));
+            assert_eq!(newdlc_ev, Some(true));
+            if let Some(gd_struct) = gamedata_ev {
+                assert!(
+                    !gd_struct,
+                    "existing parent dir GameData must only receive non-structural MODIFIED"
+                );
+            }
+        }
+
+        // Part 3: 64 KiB vs 256 KiB ReadDirectoryChangesW buffer overflow A/B under rapid burst
+        let run_burst = |buf_bytes: usize, label: &str| -> (bool, usize, u128) {
+            let burst_dir = base.join(format!("burst_{}", label));
+            let _ = fs::remove_dir_all(&burst_dir);
+            fs::create_dir_all(&burst_dir).unwrap();
+            let wide = to_wide_path(&burst_dir);
+            let bh = unsafe {
+                CreateFileW(
+                    PCWSTR(wide.as_ptr()),
+                    FILE_LIST_DIRECTORY.0,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    None,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS,
+                    None,
+                )
+                .unwrap()
+            };
+            let raw_bh = bh.0 as isize;
+            let b_stop = Arc::new(AtomicBool::new(false));
+            let b_q = Arc::new((Mutex::new(ColdWatchQueue::new()), Condvar::new()));
+            let bw_stop = Arc::clone(&b_stop);
+            let bw_q = Arc::clone(&b_q);
+            let t = thread::spawn(move || {
+                cold_watcher_loop(raw_bh, bw_q, bw_stop, buf_bytes);
+            });
+            thread::sleep(Duration::from_millis(100));
+
+            // Hold queue mutex briefly (simulating cold_sync_loop draining) while firing 1,500
+            // long-named file creates from 4 threads to stress the kernel notify buffer.
+            let t_start = Instant::now();
+            let lock_q = Arc::clone(&b_q);
+            let blocker = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(5));
+                let _g = lock_q.0.lock().unwrap();
+                thread::sleep(Duration::from_millis(80));
+            });
+
+            let mut writers = Vec::new();
+            for tid in 0..4usize {
+                let d = burst_dir.clone();
+                writers.push(thread::spawn(move || {
+                    for i in 0..375usize {
+                        let fname = format!(
+                            "long_game_asset_bundle_subdirectory_payload_chunk_t{}_idx_{:04}.pak",
+                            tid, i
+                        );
+                        let _ = fs::write(d.join(fname), b"x");
+                    }
+                }));
+            }
+            for w in writers {
+                let _ = w.join();
+            }
+            let _ = blocker.join();
+            let elapsed_ms = t_start.elapsed().as_millis();
+            thread::sleep(Duration::from_millis(200));
+
+            b_stop.store(true, Ordering::SeqCst);
+            unsafe {
+                let _ = CancelIoEx(bh, None);
+            }
+            let _ = t.join();
+            unsafe {
+                let _ = CloseHandle(bh);
+            }
+            let guard = b_q.0.lock().unwrap();
+            let res = (guard.overflow, guard.pending.len(), elapsed_ms);
+            drop(guard);
+            let _ = fs::remove_dir_all(&burst_dir);
+            res
+        };
+
+        let (ov64, n64, ms64) = run_burst(64 * 1024, "64k");
+        let (ov256, n256, ms256) = run_burst(COLD_WATCH_BUF_BYTES, "256k");
+        println!(
+            "[VERIFY-3] 1500-file 4T burst (80ms queue contention): 64 KiB -> overflow={} captured={} ({} ms) | 256 KiB -> overflow={} captured={} ({} ms)",
+            ov64, n64, ms64, ov256, n256, ms256
+        );
+        assert!(!ov256, "256 KiB buffer must not overflow under 1500-file burst");
+        assert_eq!(n256, 1500, "256 KiB buffer should capture all 1500 files");
+
         let _ = fs::remove_dir_all(&base);
     }
 }
