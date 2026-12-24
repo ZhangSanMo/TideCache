@@ -269,6 +269,7 @@ pub struct WritebackService {
     dir_handle_raw: isize,
     watcher_thread: Option<JoinHandle<()>>,
     flusher_thread: Option<JoinHandle<()>>,
+    recovery_thread: Option<JoinHandle<()>>,
 }
 
 impl WritebackService {
@@ -280,16 +281,6 @@ impl WritebackService {
         verbose: bool,
         on_cold_change: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self> {
-        // Recover any leftover NOT_IN_SYNC files from prior crash/power loss (0 hydration)
-        let recovered = scan_dirty_placeholders(&sync_root, &tracker);
-        if recovered > 0 {
-            crate::tc_info!(
-                "WRITEBACK",
-                "startup recovery queued {} leftover NOT_IN_SYNC file(s)",
-                recovered
-            );
-        }
-
         let root_wide = to_wide_path(&sync_root);
         let handle = unsafe {
             CreateFileW(
@@ -329,12 +320,13 @@ impl WritebackService {
 
         let flusher_stop = Arc::clone(&stop_flag);
         let flusher_tracker = Arc::clone(&tracker);
+        let flusher_sync_root = sync_root.clone();
         let debounce = Duration::from_millis(debounce_ms);
         let flusher_thread = thread::Builder::new()
             .name("tidecache-writeback".to_string())
             .spawn(move || {
                 flusher_loop(
-                    sync_root,
+                    flusher_sync_root,
                     cold_store,
                     flusher_tracker,
                     flusher_stop,
@@ -344,11 +336,36 @@ impl WritebackService {
                 );
             })?;
 
+        // Run leftover NOT_IN_SYNC crash-recovery scan asynchronously *after* the
+        // ReadDirectoryChangesW watcher is active so startup/IPC connects instantly
+        // even on 100k+ file Sync Roots without missing live writes.
+        let recovery_stop = Arc::clone(&stop_flag);
+        let recovery_tracker = Arc::clone(&tracker);
+        let recovery_sync_root = sync_root;
+        let recovery_thread = thread::Builder::new()
+            .name("tidecache-recovery".to_string())
+            .spawn(move || {
+                let recovered = scan_dirty_placeholders_cancellable(
+                    &recovery_sync_root,
+                    &recovery_tracker,
+                    &recovery_stop,
+                );
+                if recovered > 0 {
+                    crate::tc_info!(
+                        "WRITEBACK",
+                        "startup recovery queued {} leftover NOT_IN_SYNC file(s)",
+                        recovered
+                    );
+                }
+            })
+            .ok();
+
         Ok(Self {
             stop_flag,
             dir_handle_raw: raw_handle,
             watcher_thread: Some(watcher_thread),
             flusher_thread: Some(flusher_thread),
+            recovery_thread,
         })
     }
 
@@ -357,6 +374,9 @@ impl WritebackService {
         unsafe {
             let h = HANDLE(self.dir_handle_raw as *mut _);
             let _ = CancelIoEx(h, None);
+        }
+        if let Some(t) = self.recovery_thread.take() {
+            let _ = t.join();
         }
         if let Some(t) = self.watcher_thread.take() {
             let _ = t.join();
@@ -383,7 +403,17 @@ impl Drop for WritebackService {
 /// Used on startup crash recovery and after `ReadDirectoryChangesW` buffer overflow.
 pub fn scan_dirty_placeholders(sync_root: &Path, tracker: &DirtyTracker) -> usize {
     let mut found = 0usize;
-    scan_dirty_recursive(sync_root, sync_root, tracker, &mut found);
+    scan_dirty_recursive(sync_root, sync_root, tracker, None, &mut found);
+    found
+}
+
+fn scan_dirty_placeholders_cancellable(
+    sync_root: &Path,
+    tracker: &DirtyTracker,
+    stop_flag: &AtomicBool,
+) -> usize {
+    let mut found = 0usize;
+    scan_dirty_recursive(sync_root, sync_root, tracker, Some(stop_flag), &mut found);
     found
 }
 
@@ -391,12 +421,19 @@ fn scan_dirty_recursive(
     sync_root: &Path,
     cur: &Path,
     tracker: &DirtyTracker,
+    stop_flag: Option<&AtomicBool>,
     found: &mut usize,
 ) {
+    if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+        return;
+    }
     let Ok(rd) = fs::read_dir(cur) else {
         return;
     };
     for entry in rd.flatten() {
+        if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            return;
+        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -405,7 +442,7 @@ fn scan_dirty_recursive(
         }
         let path = entry.path();
         if ft.is_dir() {
-            scan_dirty_recursive(sync_root, &path, tracker, found);
+            scan_dirty_recursive(sync_root, &path, tracker, stop_flag, found);
         } else if ft.is_file() {
             if let Ok(rel_path) = path.strip_prefix(sync_root) {
                 let rel_str = rel_path.to_string_lossy().replace('/', "\\");
@@ -1088,6 +1125,26 @@ mod tests {
         assert!(!cold_dir.join(".active.log.tidecache.tmp").exists());
 
         drop(locked);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_scan_dirty_placeholders_cancellable_stops_early() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_wb_cancel_scan_test_{}",
+            std::process::id()
+        ));
+        let sub = base.join("sub");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("a.txt"), b"hello").unwrap();
+
+        let tracker = DirtyTracker::new();
+        let stop = AtomicBool::new(true);
+        let found = scan_dirty_placeholders_cancellable(&base, &tracker, &stop);
+        assert_eq!(found, 0);
+        assert_eq!(tracker.pending_len(), 0);
+
         let _ = fs::remove_dir_all(&base);
     }
 }
