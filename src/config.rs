@@ -195,7 +195,7 @@ pub struct WritebackSection {
 impl Default for WritebackSection {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             debounce_ms: 1500,
         }
     }
@@ -663,6 +663,7 @@ unknown_future_key = 123
         assert_eq!(cfg.cache.high_watermark, 85);
         assert_eq!(cfg.cache.low_watermark, 70);
         assert_eq!(cfg.cache.emergency_watermark, 95);
+        assert!(cfg.writeback.enabled);
 
         // Broken TOML syntax must return Err rather than panic
         assert!(TideConfig::from_toml_str("[mount\ncold_store = ???").is_err());
