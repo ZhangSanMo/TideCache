@@ -58,6 +58,7 @@ Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyCo
 - Unhydrated (`0 B`) cross-directory moves often arrive as `FILE_ACTION_REMOVED` + `FILE_ACTION_ADDED` rather than `RENAMED_OLD_NAME`/`NEW_NAME`. In `flush_one_file()`, run `set_in_sync_with_usn(..., pre_usn)` **before** `update_placeholder_identity()`—`CfUpdatePlaceholder` bumps the NTFS USN and would otherwise trigger a false `0x8007018C` conflict.
 - Updating a directory placeholder's `FileIdentity` requires `FILE_FLAG_BACKUP_SEMANTICS`; cascading updates to child files inside a renamed directory should use `preserve_dirty = true` (`CF_UPDATE_FLAG_NONE`) so unsaved dirty child edits are never falsely marked `InSync`.
 - When adding `\\?\` extended-length prefixes during recursive `reconcile_cold_to_sync`, strip `\\?\` (or `\\?\UNC\`) from both sides before calling `strip_prefix` — otherwise deep entries silently fail `strip_prefix` and disappear from `cold_rel_paths`. As a fail-safe, never run `reconcile_deletions` when `stats.errors_skipped > 0`.
+- `ColdStoreWatcher` uses a `256 KiB` `ReadDirectoryChangesW` buffer (matching `WritebackWatcher`) to absorb bulk creates, skips recursive HDD walks for existing parent-directory `FILE_ACTION_MODIFIED` events, and suppresses `WritebackService` self-writeback echoes via `SelfWriteSuppressor` (`3 s` TTL; parent directory suppressed only for non-structural `MODIFIED`, never `ADDED`/`RENAMED` or sibling files).
 
 ## Unbuffered direct disk I/O (`FILE_FLAG_NO_BUFFERING`)
 

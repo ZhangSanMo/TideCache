@@ -14,13 +14,13 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 
 ## Context pointers
 
-- **CFAPI & Win32 gotchas** — read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) before changing Cloud Files calls, running CFAPI tests/benchmarks from Session 0, or editing per-file `CfExecute` locking (`cf_exec_locks`), targeted `invalidate_path`, `PrefetchQueue.active_key` dedup, `CANCEL_FETCH_DATA` ordering, placeholder attributes (`NOT_CONTENT_INDEXED`), sparse-unit WAF accounting, `FILE_FLAG_NO_BUFFERING` I/O, or `Cargo.toml` dependencies under `x86_64-pc-windows-gnu`.
-- **Cross-module invariants** — read [`docs/architecture.md`](docs/architecture.md) before changing hydration, write-back timestamps, live reconcile, region/Ghost S3-FIFO eviction, Pin rules, tiered TBW throttling, IPC/discovery, `cold_store_health`, or `reload-rules` semantics.
-- **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase or checking verified acceptance metrics and known test timing caveats.
-- **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, CLI (`tidecache-cli.exe`), tray daemon (`tidecache-tray.exe`), or isolated `iced` UI (`tidecache-ui.exe`).
-- **Process attribution** — read [`docs/process-attribution.md`](docs/process-attribution.md) when changing `CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO` callback extraction, `ProcessTracker` / `top_fetch_processes`, or evaluating cold-scan defense boundaries.
-- **Zero-TBW cold passthrough (deferred)** — read [`docs/proposal-zero-tbw-cold-passthrough.md`](docs/proposal-zero-tbw-cold-passthrough.md) when evaluating or prototyping symlink/ETW cold-by-default tiering or directory-level `[passthrough]` Junction bypass.
-- **Phase 10 core engine optimization (implemented, pending field `diag-bundle`)** — read [`docs/proposal-phase10-core-optimization.md`](docs/proposal-phase10-core-optimization.md) for 10A–10D core mechanism upgrades (async writeback watcher, reconcile lock grading & event-driven HDD `ColdStoreWatcher`, S3-FIFO active-hit boost & orphan-range fallback, priority/coalescing `FetchEngine` + decoupled async `RamReadCache`, non-blocking maintenance workers, and 7×24 polish).
+- **CFAPI & Win32 gotchas** — read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) for Session 0 interactive `ScheduledTask` dispatch, `CfExecute` sizing/`cf_exec_locks`, `CANCEL_FETCH_DATA` ordering, placeholder attributes, sparse-unit WAF, `ReadDirectoryChangesW` / `ColdStoreWatcher` rules, `FILE_FLAG_NO_BUFFERING`, and `x86_64-pc-windows-gnu` dependency pins.
+- **Cross-module invariants** — read [`docs/architecture.md`](docs/architecture.md) for hydration, `RamReadCache`, targeted invalidation, write-back/`SelfWriteSuppressor`, live reconcile, S3-FIFO/heat-state defaults, tiered TBW throttling, IPC/`reload-rules`, `cold_store_health`, and telemetry (`build_rev`, session snapshots, 3-stage fetch timing).
+- **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase, checking verified acceptance/benchmark baselines, or reviewing test timing caveats.
+- **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, `tidecache-cli.exe`, `tidecache-tray.exe`, or `tidecache-ui.exe`.
+- **Process attribution** — read [`docs/process-attribution.md`](docs/process-attribution.md) when changing `CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO` callback extraction, `ProcessTracker` / `top_fetch_processes`, or cold-scan defense boundaries.
+- **Phase 10 core optimization** — read [`docs/proposal-phase10-core-optimization.md`](docs/proposal-phase10-core-optimization.md) for 10A–10D design rationale, post-10 follow-ups (`980f7a2`–`04776b9`), and deferred items (`LastAccessTime`, file-affine workers, live game `diag-bundle`).
+- **Zero-TBW cold passthrough (deferred)** — read [`docs/proposal-zero-tbw-cold-passthrough.md`](docs/proposal-zero-tbw-cold-passthrough.md) when evaluating symlink/ETW cold-by-default tiering or `[passthrough]` Junction bypass.
 
 ## Build & verify
 

@@ -117,3 +117,22 @@ Planned workstreams & acceptance criteria:
    - Add zero-disk-I/O diagnostics to `StatusSnapshot` / `diag-bundle.json`: `RequiredLength` bucket histogram (`req_bytes` / `xfer_bytes`), WAF breakdown (alignment vs. read-ahead vs. overlap bytes), bounded Top-10 high-WAF/high-xfer paths, `wb_deferred_locked` / `wb_bytes_written` / `wb_toctou_retries`, `req_bytes_delta` & `req_count_delta` in `TimeSeriesPoint`, and active runtime config parameters.
    - **Gate**: `diag-bundle.json` directly surfaces per-bucket WAF, Top-N contributor paths, and writeback efficiency counters with zero extra disk I/O.
 
+## Phase 10: Core Engine Optimization & Current Benchmark Baseline (`deb7b21`)
+
+See [`docs/proposal-phase10-core-optimization.md`](proposal-phase10-core-optimization.md) for 10A–10D design and implementation details. Latest release benchmark (`F:` TOSHIBA HDWD120 HDD → `E:` KIOXIA-EXCERIA G2 NVMe, `FILE_FLAG_NO_BUFFERING`, 100% checksum match, `waf=1.00x`, `errors=0`):
+
+1. **Standard `tidecache-cli bench` (256 MiB single pack)**:
+   - **4K Random (128 ops)**: Direct `0.5 MB/s (133 IOPS, P50 7.72 ms)` | Cold `0.4 MB/s (99 IOPS, P50 8.01 ms)` | Hot **`2.2 MB/s (552 IOPS, P50 0.20 ms, P95 15.16 ms)`** (`+131,072 B` hot delta from 2 residual `64 KiB` tail fills).
+   - **1M Seq (64 MiB)**: Direct `191.5 MB/s (P50 4.25 ms)` | Cold `153.3 MB/s (P50 3.51 ms)` | Hot **`340.5 MB/s (P50 0.90 ms, P95 1.02 ms)`**.
+   - **4T Mixed 64K (8 MiB)**: Direct `8.1 MB/s (130 IOPS, P50 30.50 ms)` | Cold **`8.8 MB/s (141 IOPS, P50 26.80 ms)`** | Hot **`204.0 MB/s (3,263 IOPS, P50 0.72 ms, P95 1.49 ms)`**.
+   - Footprint: `89.12 MiB / 256 MiB`, `ram_hits=2,927 / 3,210` (`73.8 MiB`), `waf=1.00x`.
+2. **Extended multi-scenario suite (268.5 MiB)**:
+   - **Mixed 4K/64K/256K seek (96 ops)**: Direct `15.0 MB/s (P50 7.95 ms)` | Cold `9.8 MB/s (P50 11.18 ms)` | Hot **`485.5 MB/s (P50 0.15 ms, P95 0.35 ms)`** (**32.4×**).
+   - **128M Seq stream (1M × 128)**: Direct `177.7 MB/s (P50 5.50 ms)` | Cold **`186.3 MB/s (P50 5.38 ms)`** | Hot **`1,145.8 MB/s (P50 0.78 ms)`** (**6.4×**; buffered app read `835.4 MB/s`).
+   - **8-file 4T concurrent 64K random**: Direct `11.7 MB/s (P50 19.62 ms)` | Cold `7.4 MB/s (P50 30.25 ms)` | Hot **`151.9 MB/s (P50 0.58 ms)`** (**13.0×**).
+   - **200 × 64K small files (4T)**: Direct `73.8 MB/s (P50 1.21 ms)` | Cold `23.2 MB/s (P50 1.22 ms, P95 52.04 ms)` | Hot **`430.3 MB/s (P50 0.58 ms, P95 0.62 ms)`** (**5.8×**).
+   - **Async writeback (`20 × 256 KiB = 5 MiB`, `debounce=300ms`)**: App write `12.4 ms (402.8 MB/s)`; `20/20` synced to HDD in `1.11s`.
+   - Telemetry: `requests=5,276`, `ram_hits=4,925` (`123.4 MiB / 156.7 MiB`), `waf=1.00x`, `errors=0`.
+   - Known cold-path boundary: per-file `cldflt.sys` open/hydration overhead drives P95 tail latency (`52.04 ms`) on bursts of many small cold files.
+3. **Post-`deb7b21` hardening (`04776b9`)**: Added `SelfWriteSuppressor` (`3 s` TTL) in `writeback.rs` / `reconcile.rs` to suppress self-writeback cold echoes without suppressing structural directory events, and added the W4 `4K Seq (8 MiB)` workload to `tidecache-cli bench`.
+
