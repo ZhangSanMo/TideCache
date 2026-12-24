@@ -117,9 +117,9 @@ Planned workstreams & acceptance criteria:
    - Add zero-disk-I/O diagnostics to `StatusSnapshot` / `diag-bundle.json`: `RequiredLength` bucket histogram (`req_bytes` / `xfer_bytes`), WAF breakdown (alignment vs. read-ahead vs. overlap bytes), bounded Top-10 high-WAF/high-xfer paths, `wb_deferred_locked` / `wb_bytes_written` / `wb_toctou_retries`, `req_bytes_delta` & `req_count_delta` in `TimeSeriesPoint`, and active runtime config parameters.
    - **Gate**: `diag-bundle.json` directly surfaces per-bucket WAF, Top-N contributor paths, and writeback efficiency counters with zero extra disk I/O.
 
-## Phase 10: Core Engine Optimization & Current Benchmark Baseline (`deb7b21`)
+## Phase 10: Core Engine Optimization & Current Benchmark Baseline (`deb7b21`–`04776b9`)
 
-See [`docs/proposal-phase10-core-optimization.md`](proposal-phase10-core-optimization.md) for 10A–10D design and implementation details. Latest release benchmark (`F:` TOSHIBA HDWD120 HDD → `E:` KIOXIA-EXCERIA G2 NVMe, `FILE_FLAG_NO_BUFFERING`, 100% checksum match, `waf=1.00x`, `errors=0`):
+Core batches 10A–10D and post-10 hardenings (`980f7a2`–`04776b9`) are implemented; active invariants live in [`docs/architecture.md`](architecture.md) and [`docs/cfapi-gotchas.md`](cfapi-gotchas.md), and the historical design proposal is archived at [`docs/archive/proposal-phase10-core-optimization.md`](archive/proposal-phase10-core-optimization.md). Latest release benchmark (`F:` TOSHIBA HDWD120 HDD → `E:` KIOXIA-EXCERIA G2 NVMe, `FILE_FLAG_NO_BUFFERING`, 100% checksum match, `waf=1.00x`, `errors=0`):
 
 1. **Standard `tidecache-cli bench` (256 MiB single pack)**:
    - **4K Random (128 ops)**: Direct `0.5 MB/s (133 IOPS, P50 7.72 ms)` | Cold `0.4 MB/s (99 IOPS, P50 8.01 ms)` | Hot **`2.2 MB/s (552 IOPS, P50 0.20 ms, P95 15.16 ms)`** (`+131,072 B` hot delta from 2 residual `64 KiB` tail fills).
@@ -135,4 +135,8 @@ See [`docs/proposal-phase10-core-optimization.md`](proposal-phase10-core-optimiz
    - Telemetry: `requests=5,276`, `ram_hits=4,925` (`123.4 MiB / 156.7 MiB`), `waf=1.00x`, `errors=0`.
    - Known cold-path boundary: per-file `cldflt.sys` open/hydration overhead drives P95 tail latency (`52.04 ms`) on bursts of many small cold files.
 3. **Post-`deb7b21` hardening (`04776b9`)**: Added `SelfWriteSuppressor` (`3 s` TTL) in `writeback.rs` / `reconcile.rs` to suppress self-writeback cold echoes without suppressing structural directory events, and added the W4 `4K Seq (8 MiB)` workload to `tidecache-cli bench`.
+4. **Remaining / deferred before final Phase 10 sign-off**:
+   - **Optional `10B.1` NTFS `LastAccessTime` signal**: capture `meta.last_access_time()` in `collect_physical_files` only on volumes actively updating `LastAccessTime`.
+   - **Optional `10C.1` file-affine worker dispatch**: hash `rel_path` to a preferred worker slot with work-stealing fallback.
+   - **Field validation (`F:\Game -> E:\TideCacheRoot`)**: capture a post-upgrade live gaming session `diag-bundle.json` and confirm `reconcile.errors_skipped == 0`, `cold_store_health == "healthy"`, `watcher_overflows == 0`, `wb_errors == 0`, and `fetch_waf <= 1.5x`.
 

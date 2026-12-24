@@ -1,6 +1,6 @@
 # Proposal: Phase 10 — Core Engine Hardening, Hit-Rate & Scheduling Optimization
 
-Status: **Core Batches 10A–10D Implemented (`cargo test` 49/49 PASS, `ui` 12/12 PASS, `cargo build --release` 0 warnings)**. Created 2026-12-23 from a first-principles audit of the runtime core (`fetch_engine.rs`, `writeback.rs`, `eviction.rs`, `reconcile.rs`, `engine.rs`, `tbw.rs`) and live field telemetry (`logs/diag-bundle.json`).
+Status: **Archived (Implemented 2026-12-23–24)**. Active invariants and open follow-ups live in `docs/architecture.md`, `docs/cfapi-gotchas.md`, and `docs/roadmap.md`. Originally created 2026-12-23 from a first-principles audit of the runtime core (`fetch_engine.rs`, `writeback.rs`, `eviction.rs`, `reconcile.rs`, `engine.rs`, `tbw.rs`) and live field telemetry (`logs/diag-bundle.json`).
 
 ### Implemented So Far (2026-12-24)
 - **10A.1**: Decoupled async `watcher_loop` (256 KiB buffer, bounded `RawEventQueue` capped at 65,536 with `Condvar` wakeup, zero inline `fs::metadata`/`is_placeholder_in_sync` syscalls, async overflow rescan in `flusher_loop`) + batch deduplication in `flusher_loop` + `watcher_overflows` counter in `StatusSnapshot`.

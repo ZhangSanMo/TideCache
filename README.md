@@ -82,7 +82,6 @@ cargo build --release
 
 - [跨模块架构与不变量](docs/architecture.md)
 - [分阶段路线图与验收门控](docs/roadmap.md)
-- [Phase 10 核心优化方案与后续硬化](docs/proposal-phase10-core-optimization.md)
 - [Cloud Files API 与工具链实战陷阱](docs/cfapi-gotchas.md)
 - [Pin 规则配置模板](rules.example.toml)
 - [Agent 协作指南](AGENTS.md)
