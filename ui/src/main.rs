@@ -325,9 +325,15 @@ struct StatusSnapshot {
     #[serde(default)]
     entry_mode: String,
     #[serde(default)]
+    entry_policy: String,
+    #[serde(default)]
     entry_active_pids: usize,
     #[serde(default)]
     entry_dirty_blocked: bool,
+    #[serde(default)]
+    entry_cooldown_secs: Option<u64>,
+    #[serde(default)]
+    entry_switching: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -499,7 +505,7 @@ enum Message {
     LogLevelFilter(String),
     LogSearchChanged(String),
     Action(&'static str),
-    ToggleEntryMode(bool),
+    SetEntryPolicy(&'static str, bool),
     ActionDone(String),
     RestartService,
     RestartRequested(Result<(), String>),
@@ -1455,12 +1461,59 @@ impl TideUi {
             ServiceTransition::None => {}
         }
         match &self.status {
-            Some(s) => format!(
-                "{} — {} ({})",
-                self.lang.tr("TideCache Dashboard", "TideCache 控制台"),
-                self.lang.health_label(&s.cold_store_health),
-                self.lang.tbw_level_label(&s.tbw_level)
-            ),
+            Some(s) => {
+                let entry_tag = if s.entry_path.is_empty() {
+                    String::new()
+                } else if s.entry_switching == "to_hot" {
+                    self.lang
+                        .tr(" [Switching -> Hot...]", " [正在切热盘...]")
+                        .to_string()
+                } else if s.entry_switching == "to_cold" {
+                    self.lang
+                        .tr(" [Switching -> Cold...]", " [正在切冷盘...]")
+                        .to_string()
+                } else {
+                    match (self.lang, s.entry_policy.as_str(), s.entry_mode.as_str()) {
+                        (Lang::Zh, "manual_hot", _) => " [锁定热盘]".to_string(),
+                        (Lang::Zh, "manual_cold", _) => " [锁定冷盘]".to_string(),
+                        (Lang::Zh, _, "hot") => {
+                            if s.entry_active_pids > 0 {
+                                format!(" [自动·热盘·{}进程]", s.entry_active_pids)
+                            } else if let Some(sec) = s.entry_cooldown_secs {
+                                format!(" [自动·热盘·{}s回冷]", sec)
+                            } else {
+                                " [自动·热盘]".to_string()
+                            }
+                        }
+                        (Lang::Zh, _, _) => " [自动·冷盘]".to_string(),
+                        (Lang::En, "manual_hot", _) => " [Locked Hot]".to_string(),
+                        (Lang::En, "manual_cold", _) => " [Locked Cold]".to_string(),
+                        (Lang::En, _, "hot") => {
+                            if s.entry_active_pids > 0 {
+                                format!(" [Auto·Hot·{}pid]", s.entry_active_pids)
+                            } else if let Some(sec) = s.entry_cooldown_secs {
+                                format!(" [Auto·Hot·{}s]", sec)
+                            } else {
+                                " [Auto·Hot]".to_string()
+                            }
+                        }
+                        (Lang::En, _, _) => " [Auto·Cold]".to_string(),
+                    }
+                };
+                let dirty_tag = if s.entry_dirty_blocked {
+                    self.lang.tr(" [Dirty Locked]", " [脏文件锁定]")
+                } else {
+                    ""
+                };
+                format!(
+                    "{}{}{} — {} ({})",
+                    self.lang.tr("TideCache", "TideCache"),
+                    entry_tag,
+                    dirty_tag,
+                    self.lang.health_label(&s.cold_store_health),
+                    self.lang.tbw_level_label(&s.tbw_level)
+                )
+            }
             None => self
                 .lang
                 .tr("TideCache Dashboard", "TideCache 控制台")
@@ -1664,7 +1717,7 @@ impl TideUi {
                     Message::ActionDone,
                 )
             }
-            Message::ToggleEntryMode(force) => {
+            Message::SetEntryPolicy(target_policy, force) => {
                 let lang = self.lang;
                 let Some(disc) = self.discovery.clone() else {
                     self.toast = Some((
@@ -1674,31 +1727,33 @@ impl TideUi {
                     ));
                     return Task::none();
                 };
-                let cur_hot = self
-                    .status
-                    .as_ref()
-                    .map(|s| s.entry_mode.eq_ignore_ascii_case("hot"))
-                    .unwrap_or(false);
-                let target = if cur_hot { "cold" } else { "hot" };
-                let endpoint = format!("/api/actions/set-mode?mode={}&force={}", target, force);
+                let endpoint = format!(
+                    "/api/actions/set-mode?policy={}&force={}&async=true",
+                    target_policy, force
+                );
                 Task::perform(
                     async move {
                         match http_req(&disc, "POST", &endpoint) {
-                            Ok((200, _)) => {
-                                if target == "hot" {
-                                    lang.tr(
-                                        "Switched to Hot (SSD CFAPI) mode",
-                                        "已切换为热缓存模式 (SSD CFAPI)",
+                            Ok((200 | 202, _)) => match target_policy {
+                                "auto" => lang
+                                    .tr(
+                                        "Switching to Auto mode...",
+                                        "已提交：正在切换为自动托管模式...",
                                     )
-                                    .to_string()
-                                } else {
-                                    lang.tr(
-                                        "Switched to Cold (HDD direct, 0-TBW) mode",
-                                        "已切换为冷盘直通模式 (HDD 0-TBW)",
+                                    .to_string(),
+                                "manual_hot" => lang
+                                    .tr(
+                                        "Locking Hot mode (aligning cold/hot directories)...",
+                                        "已提交：正在对齐冷热目录并锁定热盘...",
                                     )
-                                    .to_string()
-                                }
-                            }
+                                    .to_string(),
+                                _ => lang
+                                    .tr(
+                                        "Locking Cold mode (flushing dirty writes)...",
+                                        "已提交：正在刷盘并锁定冷盘...",
+                                    )
+                                    .to_string(),
+                            },
                             Ok((409, _)) => format!(
                                 "ERR: {}",
                                 lang.tr(
@@ -2769,30 +2824,91 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
     let mut header_row = row![health_badge].spacing(8).align_y(iced::Alignment::Center);
     if !s.entry_path.is_empty() {
         let is_hot = s.entry_mode.eq_ignore_ascii_case("hot");
-        let (mode_fg, mode_bg, mode_txt, toggle_txt) = if is_hot {
+        let policy = if s.entry_policy.is_empty() {
+            "auto"
+        } else {
+            s.entry_policy.as_str()
+        };
+        let (mode_fg, mode_bg, mode_txt) = if is_hot {
+            let suffix = match policy {
+                "manual_hot" => lang.tr(" · Locked", " · 已锁定").to_string(),
+                _ if s.entry_active_pids > 0 => match lang {
+                    Lang::Zh => format!(" · 自动 ({} 进程)", s.entry_active_pids),
+                    Lang::En => format!(" · Auto ({} active)", s.entry_active_pids),
+                },
+                _ => match s.entry_cooldown_secs {
+                    Some(sec) => match lang {
+                        Lang::Zh => format!(" · 自动 ({}s 后回冷)", sec),
+                        Lang::En => format!(" · Auto ({}s to Cold)", sec),
+                    },
+                    None => lang.tr(" · Auto", " · 自动").to_string(),
+                },
+            };
             (
-                ACCENT_BLUE,
-                Color::from_rgb(0.90, 0.95, 1.0),
-                lang.tr("Mode: Hot (SSD)", "模式：热盘加速 (SSD)"),
-                lang.tr("Switch to Cold", "切回冷盘"),
+                Color::from_rgb(0.85, 0.36, 0.06),
+                Color::from_rgb(1.0, 0.94, 0.88),
+                format!("{}{}", lang.tr("Hot (SSD)", "热盘加速 (SSD)"), suffix),
             )
         } else {
+            let suffix = if policy == "manual_cold" {
+                lang.tr(" · Locked", " · 已锁定")
+            } else {
+                lang.tr(" · Auto", " · 自动")
+            };
             (
                 ACCENT_GREEN,
                 Color::from_rgb(0.91, 0.97, 0.93),
-                lang.tr("Mode: Cold (HDD · 0-TBW)", "模式：冷盘直通 (HDD · 0-TBW)"),
-                lang.tr("Switch to Hot", "切换热盘"),
+                format!(
+                    "{}{}",
+                    lang.tr("Cold (HDD · 0-TBW)", "冷盘直通 (HDD · 0-TBW)"),
+                    suffix
+                ),
             )
         };
         let mode_badge = container(text(mode_txt).size(12).color(mode_fg))
             .padding([4, 10])
             .style(badge_style(mode_bg, mode_fg));
-        header_row = header_row.push(mode_badge).push(
-            button(text(toggle_txt).size(11))
-                .style(button::secondary)
-                .padding([4, 10])
-                .on_press(Message::ToggleEntryMode(false)),
-        );
+
+        let auto_btn = button(text(lang.tr("Auto", "自动")).size(11))
+            .style(if policy == "auto" {
+                button::primary
+            } else {
+                button::secondary
+            })
+            .padding([4, 9])
+            .on_press(Message::SetEntryPolicy("auto", false));
+        let hot_btn = button(text(lang.tr("Lock Hot", "锁定热盘")).size(11))
+            .style(if policy == "manual_hot" {
+                button::primary
+            } else {
+                button::secondary
+            })
+            .padding([4, 9])
+            .on_press(Message::SetEntryPolicy("manual_hot", false));
+        let cold_btn = button(text(lang.tr("Lock Cold", "锁定冷盘")).size(11))
+            .style(if policy == "manual_cold" {
+                button::primary
+            } else {
+                button::secondary
+            })
+            .padding([4, 9])
+            .on_press(Message::SetEntryPolicy("manual_cold", false));
+
+        header_row = header_row
+            .push(mode_badge)
+            .push(row![auto_btn, hot_btn, cold_btn].spacing(4));
+        if s.entry_switching == "to_hot" || s.entry_switching == "to_cold" {
+            let sw_txt = if s.entry_switching == "to_hot" {
+                lang.tr("Aligning -> Hot...", "正在对齐切热盘...")
+            } else {
+                lang.tr("Flushing -> Cold...", "正在刷盘切冷盘...")
+            };
+            header_row = header_row.push(
+                container(text(sw_txt).size(11).color(ACCENT_AMBER))
+                    .padding([3, 8])
+                    .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
+            );
+        }
         if s.entry_dirty_blocked {
             header_row = header_row.push(
                 container(

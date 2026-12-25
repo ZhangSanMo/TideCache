@@ -25,10 +25,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
     GetMessageW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_DISABLED,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_ENDSESSION,
-    WM_LBUTTONDBLCLK, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, MF_CHECKED,
+    MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_RESTORE, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_ENDSESSION, WM_LBUTTONDBLCLK, WM_QUERYENDSESSION, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
 use crate::engine::{tray_color_for_snapshot, ReadyHandle, TrayHealthColor};
@@ -40,7 +41,9 @@ const TRAY_ICON_ID: u32 = 1;
 
 const IDM_STATUS: usize = 1001;
 const IDM_OPEN_UI: usize = 1002;
-const IDM_TOGGLE_MODE: usize = 1012;
+const IDM_POLICY_AUTO: usize = 1012;
+const IDM_POLICY_HOT: usize = 1013;
+const IDM_POLICY_COLD: usize = 1014;
 const IDM_SYNC_NOW: usize = 1003;
 const IDM_RECLAIM_NOW: usize = 1004;
 const IDM_RELOAD_RULES: usize = 1005;
@@ -129,15 +132,29 @@ impl TrayLang {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayTierVisual {
+    Classic,
+    AutoCold,
+    AutoHot,
+    LockedCold,
+    LockedHot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrayIconKey {
+    health: TrayHealthColor,
+    tier: TrayTierVisual,
+}
+
 struct TrayState {
     ready: ReadyHandle,
     config_path: Option<PathBuf>,
     shutdown_flag: Arc<AtomicBool>,
     engine_handle: Option<JoinHandle<Result<String>>>,
-    icon_green: HICON,
-    icon_amber: HICON,
-    icon_red: HICON,
-    current_color: TrayHealthColor,
+    current_icon: HICON,
+    current_icon_key: TrayIconKey,
+    last_tip: String,
     taskbar_created_msg: u32,
     lang: TrayLang,
     tick_count: u32,
@@ -161,9 +178,62 @@ fn lerp_u8(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t.clamp(0.0, 1.0)
 }
 
+fn icon_key_for_snapshot(snap: &crate::ipc::StatusSnapshot) -> TrayIconKey {
+    let mut health = tray_color_for_snapshot(snap);
+    if (snap.entry_dirty_blocked || !snap.entry_switching.is_empty())
+        && health == TrayHealthColor::Green
+    {
+        health = TrayHealthColor::Amber;
+    }
+    let tier = if snap.entry_path.is_empty() {
+        TrayTierVisual::Classic
+    } else {
+        match (snap.entry_policy.as_str(), snap.entry_mode.as_str()) {
+            ("manual_hot", _) => TrayTierVisual::LockedHot,
+            ("manual_cold", _) => TrayTierVisual::LockedCold,
+            (_, "hot") => TrayTierVisual::AutoHot,
+            _ => TrayTierVisual::AutoCold,
+        }
+    };
+    TrayIconKey { health, tier }
+}
+
 /// Render a crisp 32x32 anti-aliased TideCache tray icon (4x4 supersampled):
-/// sleek dark-slate rounded-square badge with twin SSD/HDD tier bars + subtle corner status dot.
-fn create_solid_dot_icon(sr: u8, sg: u8, sb: u8) -> HICON {
+/// - Hot (SSD): top SSD tier bar glows vivid flame-orange (#FB923C), bottom HDD bar dimmed
+/// - Cold (HDD 0-TBW): bottom HDD tier bar glows cool ice-cyan (#38BDF8), top SSD bar dimmed
+/// - Locked (ManualHot / ManualCold): adds a crisp gold/white lock badge at top-right
+/// - Bottom-right status dot reflects health (emerald / amber / coral red).
+fn create_tray_icon(key: TrayIconKey) -> HICON {
+    let (sr, sg, sb): (u8, u8, u8) = match key.health {
+        TrayHealthColor::Green => (34, 197, 94),   // #22C55E emerald
+        TrayHealthColor::Amber => (245, 158, 11),  // #F59E0B warm amber
+        TrayHealthColor::Red => (239, 68, 68),     // #EF4444 coral red
+    };
+    let is_locked = matches!(
+        key.tier,
+        TrayTierVisual::LockedCold | TrayTierVisual::LockedHot
+    );
+    let (top_rgb, bot_rgb, bg_top, bg_bot) = match key.tier {
+        TrayTierVisual::Classic => (
+            (96.0f32, 165.0f32, 250.0f32),  // #60A5FA sky blue
+            (226.0f32, 232.0f32, 240.0f32), // #E2E8F0 silver
+            (37.0f32, 52.0f32, 71.0f32),
+            (20.0f32, 29.0f32, 41.0f32),
+        ),
+        TrayTierVisual::AutoHot | TrayTierVisual::LockedHot => (
+            (251.0f32, 146.0f32, 60.0f32),  // #FB923C vivid warm orange (Hot SSD)
+            (71.0f32, 85.0f32, 105.0f32),   // #475569 muted slate (idle HDD)
+            (54.0f32, 40.0f32, 52.0f32),    // warm dark indigo-plum tint
+            (24.0f32, 22.0f32, 34.0f32),
+        ),
+        TrayTierVisual::AutoCold | TrayTierVisual::LockedCold => (
+            (71.0f32, 85.0f32, 105.0f32),   // #475569 muted slate (idle SSD)
+            (56.0f32, 189.0f32, 248.0f32),  // #38BDF8 crisp ice-cyan (Cold HDD)
+            (28.0f32, 48.0f32, 68.0f32),    // cool deep ocean-slate tint
+            (15.0f32, 26.0f32, 40.0f32),
+        ),
+    };
+
     const SIZE: i32 = 32;
     const SS: i32 = 4; // 4x4 supersampling for silky edges
     let mut bmi = BITMAPINFO::default();
@@ -208,7 +278,7 @@ fn create_solid_dot_icon(sr: u8, sg: u8, sb: u8) -> HICON {
                             let fx = x as f32 + (sx as f32 + 0.5) * inv_ss;
                             let fy = y as f32 + (sy as f32 + 0.5) * inv_ss;
 
-                            // Badge rounded square: [1..29, 1..29] leaving breathing room for status dot
+                            // Badge rounded square: [1..29, 1..29] leaving breathing room for corner badges
                             let badge_d = rounded_rect_sdf(fx, fy, 15.0, 15.5, 13.0, 13.0, 6.2);
                             let mut pr = 0.0f32;
                             let mut pg = 0.0f32;
@@ -217,34 +287,54 @@ fn create_solid_dot_icon(sr: u8, sg: u8, sb: u8) -> HICON {
 
                             if badge_d <= 0.0 {
                                 let t = ((fy - 2.5) / 26.0).clamp(0.0, 1.0);
-                                // Deep slate-ocean gradient (#253447 -> #141D29)
-                                pr = lerp_u8(37.0, 20.0, t);
-                                pg = lerp_u8(52.0, 29.0, t);
-                                pb = lerp_u8(71.0, 41.0, t);
+                                pr = lerp_u8(bg_top.0, bg_bot.0, t);
+                                pg = lerp_u8(bg_top.1, bg_bot.1, t);
+                                pb = lerp_u8(bg_top.2, bg_bot.2, t);
                                 pa = 1.0;
 
-                                // Subtle top-edge specular rim
-                                if badge_d > -1.15 && fy < 16.0 {
+                                // Subtle top-edge specular rim (or gold lock rim when manually locked)
+                                if is_locked && badge_d > -1.55 {
+                                    pr = lerp_u8(pr, 250.0, 0.72);
+                                    pg = lerp_u8(pg, 204.0, 0.72);
+                                    pb = lerp_u8(pb, 21.0, 0.72);
+                                } else if badge_d > -1.15 && fy < 16.0 {
                                     let rim = 0.14;
                                     pr = lerp_u8(pr, 255.0, rim);
                                     pg = lerp_u8(pg, 255.0, rim);
                                     pb = lerp_u8(pb, 255.0, rim);
                                 }
 
-                                // Top tier bar (SSD hot cache — crisp sky blue #60A5FA)
-                                let wave_top = rounded_rect_sdf(fx, fy, 15.0, 11.8, 7.6, 2.1, 2.0);
+                                // Top tier bar (SSD hot cache)
+                                let wave_top = rounded_rect_sdf(fx, fy, 15.0, 11.6, 7.8, 2.3, 2.0);
                                 if wave_top <= 0.0 {
-                                    pr = 96.0;
-                                    pg = 165.0;
-                                    pb = 250.0;
+                                    pr = top_rgb.0;
+                                    pg = top_rgb.1;
+                                    pb = top_rgb.2;
                                 }
 
-                                // Bottom tier bar (HDD cold store — cool white/silver #E2E8F0)
-                                let wave_bot = rounded_rect_sdf(fx, fy, 15.0, 19.2, 7.6, 2.1, 2.0);
+                                // Bottom tier bar (HDD cold store)
+                                let wave_bot = rounded_rect_sdf(fx, fy, 15.0, 19.4, 7.8, 2.3, 2.0);
                                 if wave_bot <= 0.0 {
-                                    pr = 226.0;
-                                    pg = 232.0;
-                                    pb = 240.0;
+                                    pr = bot_rgb.0;
+                                    pg = bot_rgb.1;
+                                    pb = bot_rgb.2;
+                                }
+                            }
+
+                            // Top-right gold lock badge when manually locked (ManualHot / ManualCold)
+                            if is_locked {
+                                let lock_dist = (fx - 25.5).hypot(fy - 6.5);
+                                if lock_dist <= 5.2 {
+                                    pr = 15.0;
+                                    pg = 23.0;
+                                    pb = 42.0;
+                                    pa = 1.0;
+                                }
+                                if lock_dist <= 3.6 {
+                                    pr = 250.0; // #FACC15 crisp gold lock dot
+                                    pg = 204.0;
+                                    pb = 21.0;
+                                    pa = 1.0;
                                 }
                             }
 
@@ -311,81 +401,148 @@ fn fill_tip(buf: &mut [u16; 128], text: &str) {
     }
 }
 
-fn status_summary_line(st: &TrayState, lang: TrayLang) -> String {
-    let s = st.ready.status_provider.snapshot();
+fn format_entry_state_tag(s: &crate::ipc::StatusSnapshot, lang: TrayLang) -> String {
+    if s.entry_path.is_empty() {
+        return String::new();
+    }
+    if s.entry_switching == "to_hot" {
+        return lang
+            .tr("[Switching -> Hot...]", "[正在对齐切热盘...]")
+            .to_string();
+    }
+    if s.entry_switching == "to_cold" {
+        return lang
+            .tr("[Switching -> Cold...]", "[正在刷盘切冷盘...]")
+            .to_string();
+    }
+    match (lang, s.entry_policy.as_str(), s.entry_mode.as_str()) {
+        (TrayLang::Zh, "manual_hot", _) => "[锁定热盘]".to_string(),
+        (TrayLang::Zh, "manual_cold", _) => "[锁定冷盘]".to_string(),
+        (TrayLang::Zh, _, "hot") => {
+            if s.entry_active_pids > 0 {
+                format!("[自动·热盘·{}进程]", s.entry_active_pids)
+            } else if let Some(sec) = s.entry_cooldown_secs {
+                format!("[自动·热盘·{}s回冷]", sec)
+            } else {
+                "[自动·热盘]".to_string()
+            }
+        }
+        (TrayLang::Zh, _, _) => "[自动·冷盘]".to_string(),
+        (TrayLang::En, "manual_hot", _) => "[Locked Hot]".to_string(),
+        (TrayLang::En, "manual_cold", _) => "[Locked Cold]".to_string(),
+        (TrayLang::En, _, "hot") => {
+            if s.entry_active_pids > 0 {
+                format!("[Auto·Hot·{}pid]", s.entry_active_pids)
+            } else if let Some(sec) = s.entry_cooldown_secs {
+                format!("[Auto·Hot·{}s]", sec)
+            } else {
+                "[Auto·Hot]".to_string()
+            }
+        }
+        (TrayLang::En, _, _) => "[Auto·Cold]".to_string(),
+    }
+}
+
+fn status_summary_line_from_snap(s: &crate::ipc::StatusSnapshot, lang: TrayLang) -> String {
     let used_gb = s.estimated_cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let max_gb = s.max_cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let tbw_gb = s.tbw_today_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let lim_gb = s.tbw_daily_limit_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let health = lang.health_label(&s.cold_store_health);
-    let mode_tag = match (lang, s.entry_mode.as_str()) {
-        (TrayLang::Zh, "cold") => "[冷盘] ",
-        (TrayLang::Zh, "hot") => "[热盘] ",
-        (TrayLang::En, "cold") => "[Cold] ",
-        (TrayLang::En, "hot") => "[Hot] ",
-        _ => "",
+    let tag = format_entry_state_tag(s, lang);
+    let prefix = if tag.is_empty() {
+        "TideCache".to_string()
+    } else {
+        format!("TideCache {}", tag)
+    };
+    let dirty_suffix = if s.entry_dirty_blocked {
+        lang.tr(" · Dirty locked", " · 脏文件锁定")
+    } else {
+        ""
     };
     if s.max_cache_bytes > 0 && s.tbw_daily_limit_bytes > 0 {
         match lang {
             TrayLang::Zh => format!(
-                "TideCache {}: 缓存 {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB",
-                mode_tag.trim(), used_gb, max_gb, tbw_gb, lim_gb
+                "{}: 缓存 {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB{}",
+                prefix, used_gb, max_gb, tbw_gb, lim_gb, dirty_suffix
             ),
             TrayLang::En => format!(
-                "TideCache {}: {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB",
-                mode_tag.trim(), used_gb, max_gb, tbw_gb, lim_gb
+                "{}: {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB{}",
+                prefix, used_gb, max_gb, tbw_gb, lim_gb, dirty_suffix
             ),
         }
     } else if s.max_cache_bytes > 0 {
         match lang {
-            TrayLang::Zh => format!("TideCache {}: 缓存 {:.2}/{:.1} GB · {}", mode_tag.trim(), used_gb, max_gb, health),
-            TrayLang::En => format!("TideCache {}: {:.2}/{:.1} GB · {}", mode_tag.trim(), used_gb, max_gb, health),
+            TrayLang::Zh => format!(
+                "{}: 缓存 {:.2}/{:.1} GB · {}{}",
+                prefix, used_gb, max_gb, health, dirty_suffix
+            ),
+            TrayLang::En => format!(
+                "{}: {:.2}/{:.1} GB · {}{}",
+                prefix, used_gb, max_gb, health, dirty_suffix
+            ),
         }
     } else {
         match lang {
-            TrayLang::Zh => format!("TideCache {}: 缓存 {:.2} GB · {}", mode_tag.trim(), used_gb, health),
-            TrayLang::En => format!("TideCache {}: {:.2} GB · {}", mode_tag.trim(), used_gb, health),
+            TrayLang::Zh => format!(
+                "{}: 缓存 {:.2} GB · {}{}",
+                prefix, used_gb, health, dirty_suffix
+            ),
+            TrayLang::En => format!(
+                "{}: {:.2} GB · {}{}",
+                prefix, used_gb, health, dirty_suffix
+            ),
         }
     }
 }
 
-fn pick_icon(st: &TrayState, color: TrayHealthColor) -> HICON {
-    match color {
-        TrayHealthColor::Green => st.icon_green,
-        TrayHealthColor::Amber => st.icon_amber,
-        TrayHealthColor::Red => st.icon_red,
-    }
-}
-
-unsafe fn add_tray_icon(hwnd: HWND, st: &TrayState) {
+unsafe fn add_tray_icon(hwnd: HWND, st: &mut TrayState) {
     let snap = st.ready.status_provider.snapshot();
-    let color = tray_color_for_snapshot(&snap);
+    let key = icon_key_for_snapshot(&snap);
+    if key != st.current_icon_key {
+        let new_icon = create_tray_icon(key);
+        let old_icon = std::mem::replace(&mut st.current_icon, new_icon);
+        let _ = DestroyIcon(old_icon);
+        st.current_icon_key = key;
+    }
+    let tip = status_summary_line_from_snap(&snap, st.lang);
+    st.last_tip = tip.clone();
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ICON_ID,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY_ICON,
-        hIcon: pick_icon(st, color),
+        hIcon: st.current_icon,
         ..Default::default()
     };
-    fill_tip(&mut nid.szTip, &status_summary_line(st, st.lang));
+    fill_tip(&mut nid.szTip, &tip);
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
-unsafe fn update_tray_icon(hwnd: HWND, st: &mut TrayState) {
+unsafe fn update_tray_icon(hwnd: HWND, st: &mut TrayState, force: bool) {
     let snap = st.ready.status_provider.snapshot();
-    let color = tray_color_for_snapshot(&snap);
-    st.current_color = color;
+    let key = icon_key_for_snapshot(&snap);
+    let tip = status_summary_line_from_snap(&snap, st.lang);
+    if !force && key == st.current_icon_key && tip == st.last_tip {
+        return;
+    }
+    if key != st.current_icon_key {
+        let new_icon = create_tray_icon(key);
+        let old_icon = std::mem::replace(&mut st.current_icon, new_icon);
+        let _ = DestroyIcon(old_icon);
+        st.current_icon_key = key;
+    }
+    st.last_tip = tip.clone();
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ICON_ID,
         uFlags: NIF_ICON | NIF_TIP,
-        hIcon: pick_icon(st, color),
+        hIcon: st.current_icon,
         ..Default::default()
     };
-    fill_tip(&mut nid.szTip, &status_summary_line(st, st.lang));
+    fill_tip(&mut nid.szTip, &tip);
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
@@ -524,78 +681,147 @@ unsafe fn show_context_menu(hwnd: HWND) {
     };
 
     let lang = TrayLang::load();
-    let (summary, has_config, has_logs, entry_mode) = TRAY_STATE.with(|cell| {
+    let (summary, has_config, has_logs, entry_info) = TRAY_STATE.with(|cell| {
         if let Some(ref mut st) = *cell.borrow_mut() {
             if st.lang != lang {
                 st.lang = lang;
-                update_tray_icon(hwnd, st);
+                update_tray_icon(hwnd, st, true);
             }
-            let mode = st
-                .ready
-                .entry_controller
-                .as_ref()
-                .map(|ec| ec.mode());
+            let snap = st.ready.status_provider.snapshot();
+            let info = st.ready.entry_controller.as_ref().map(|ec| {
+                (
+                    ec.policy(),
+                    ec.mode(),
+                    ec.active_pid_count(),
+                    ec.cooldown_remaining_secs(),
+                )
+            });
             (
-                status_summary_line(st, lang),
+                status_summary_line_from_snap(&snap, lang),
                 st.config_path.is_some(),
                 st.ready.log_dir.is_some(),
-                mode,
+                info,
             )
         } else {
             ("TideCache".to_string(), false, false, None)
         }
     });
 
-    let add = |id: usize, text: &str, disabled: bool| {
+    let add = |id: usize, text: &str, disabled: bool, checked: bool| {
         let w = to_wide(text);
-        let flags = if disabled {
-            MF_STRING | MF_DISABLED | MF_GRAYED
-        } else {
-            MF_STRING
-        };
+        let mut flags = MF_STRING;
+        if disabled {
+            flags |= MF_DISABLED | MF_GRAYED;
+        }
+        if checked {
+            flags |= MF_CHECKED;
+        }
         let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
     };
 
-    add(IDM_STATUS, &summary, true);
+    add(IDM_STATUS, &summary, true, false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    add(IDM_OPEN_UI, lang.tr("Open Dashboard", "打开控制台"), false);
-    if let Some(mode) = entry_mode {
-        let mode_label = match mode {
-            crate::entry::EntryMode::Cold => lang.tr(
-                "Mode: Cold (HDD) — Switch to Hot (SSD)",
-                "模式：冷盘直通 (HDD) — 切换为热缓存 (SSD)",
-            ),
-            crate::entry::EntryMode::Hot => lang.tr(
-                "Mode: Hot (SSD) — Switch to Cold (HDD)",
-                "模式：热缓存 (SSD) — 切换为冷盘直通 (HDD)",
-            ),
+    add(IDM_OPEN_UI, lang.tr("Open Dashboard", "打开控制台"), false, false);
+    if let Some((policy, mode, pids, cooldown)) = entry_info {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let auto_label = match (lang, mode) {
+            (TrayLang::Zh, crate::entry::EntryMode::Cold) => {
+                "自动托管 (当前：冷盘直通 HDD)".to_string()
+            }
+            (TrayLang::Zh, crate::entry::EntryMode::Hot) => {
+                if pids > 0 {
+                    format!("自动托管 (当前：热盘加速 · {} 进程)", pids)
+                } else if let Some(sec) = cooldown {
+                    format!("自动托管 (当前：热盘 · {}s 后回冷)", sec)
+                } else {
+                    "自动托管 (当前：热盘加速 SSD)".to_string()
+                }
+            }
+            (TrayLang::En, crate::entry::EntryMode::Cold) => {
+                "Auto Manage (Now: Cold HDD)".to_string()
+            }
+            (TrayLang::En, crate::entry::EntryMode::Hot) => {
+                if pids > 0 {
+                    format!("Auto Manage (Now: Hot · {} active)", pids)
+                } else if let Some(sec) = cooldown {
+                    format!("Auto Manage (Now: Hot · {}s to Cold)", sec)
+                } else {
+                    "Auto Manage (Now: Hot SSD)".to_string()
+                }
+            }
         };
-        add(IDM_TOGGLE_MODE, mode_label, false);
+        add(
+            IDM_POLICY_AUTO,
+            &auto_label,
+            false,
+            policy == crate::entry::EntryControlPolicy::Auto,
+        );
+        add(
+            IDM_POLICY_HOT,
+            lang.tr(
+                "Lock Hot (SSD Cache · No Auto-Cold)",
+                "锁定热盘 (SSD 加速 · 屏蔽自动回冷)",
+            ),
+            false,
+            policy == crate::entry::EntryControlPolicy::ManualHot,
+        );
+        add(
+            IDM_POLICY_COLD,
+            lang.tr(
+                "Lock Cold (HDD 0-TBW · No Auto-Hot)",
+                "锁定冷盘 (HDD 0-TBW · 屏蔽自动切热)",
+            ),
+            false,
+            policy == crate::entry::EntryControlPolicy::ManualCold,
+        );
     }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    add(IDM_SYNC_NOW, lang.tr("Sync Now", "立即同步"), false);
-    add(IDM_RECLAIM_NOW, lang.tr("Reclaim Space", "回收缓存空间"), false);
-    add(IDM_RELOAD_RULES, lang.tr("Reload Rules", "重载缓存规则"), false);
+    add(IDM_SYNC_NOW, lang.tr("Sync Now", "立即同步"), false, false);
+    add(
+        IDM_RECLAIM_NOW,
+        lang.tr("Reclaim Space", "回收缓存空间"),
+        false,
+        false,
+    );
+    add(
+        IDM_RELOAD_RULES,
+        lang.tr("Reload Rules", "重载缓存规则"),
+        false,
+        false,
+    );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    add(IDM_OPEN_SYNC_ROOT, lang.tr("Open Sync Root", "打开挂载目录"), false);
+    add(
+        IDM_OPEN_SYNC_ROOT,
+        lang.tr("Open Sync Root", "打开挂载目录"),
+        false,
+        false,
+    );
     add(
         IDM_OPEN_CONFIG,
         lang.tr("Open Config File", "打开配置文件"),
         !has_config,
+        false,
     );
     add(
         IDM_OPEN_LOGS,
         lang.tr("Open Log Folder", "打开日志目录"),
         !has_logs,
+        false,
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add(
         IDM_TOGGLE_LANG,
         lang.tr("Language: 切换为中文", "语言: Switch to English"),
         false,
+        false,
     );
-    add(IDM_RESTART, lang.tr("Restart Service", "重启服务"), false);
-    add(IDM_QUIT, lang.tr("Quit Safely", "安全退出"), false);
+    add(
+        IDM_RESTART,
+        lang.tr("Restart Service", "重启服务"),
+        false,
+        false,
+    );
+    add(IDM_QUIT, lang.tr("Quit Safely", "安全退出"), false, false);
 
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -663,7 +889,7 @@ unsafe extern "system" fn tray_wnd_proc(
     });
     if taskbar_created != 0 && msg == taskbar_created {
         TRAY_STATE.with(|cell| {
-            if let Some(ref st) = *cell.borrow() {
+            if let Some(ref mut st) = *cell.borrow_mut() {
                 add_tray_icon(hwnd, st);
             }
         });
@@ -698,20 +924,26 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                     });
                 }
-                IDM_TOGGLE_MODE => {
+                IDM_POLICY_AUTO | IDM_POLICY_HOT | IDM_POLICY_COLD => {
+                    let target_policy = match id {
+                        IDM_POLICY_HOT => crate::entry::EntryControlPolicy::ManualHot,
+                        IDM_POLICY_COLD => crate::entry::EntryControlPolicy::ManualCold,
+                        _ => crate::entry::EntryControlPolicy::Auto,
+                    };
                     let ctrl_opt = TRAY_STATE.with(|cell| {
                         cell.borrow()
                             .as_ref()
                             .and_then(|st| st.ready.entry_controller.clone())
                     });
                     if let Some(ctrl) = ctrl_opt {
-                        let target = match ctrl.mode() {
-                            crate::entry::EntryMode::Cold => crate::entry::EntryMode::Hot,
-                            crate::entry::EntryMode::Hot => crate::entry::EntryMode::Cold,
-                        };
                         std::thread::spawn(move || {
-                            if let Err(e) = ctrl.set_mode(target, false) {
-                                crate::tc_warn!("TRAY", "toggle entry mode failed: {:#}", e);
+                            if let Err(e) = ctrl.set_policy(target_policy, false) {
+                                crate::tc_warn!(
+                                    "TRAY",
+                                    "set entry policy ({}) failed: {:#}",
+                                    target_policy.as_str(),
+                                    e
+                                );
                             }
                         });
                     }
@@ -767,7 +999,7 @@ unsafe extern "system" fn tray_wnd_proc(
                         if let Some(ref mut st) = *cell.borrow_mut() {
                             st.lang = st.lang.toggle();
                             st.lang.save();
-                            update_tray_icon(hwnd, st);
+                            update_tray_icon(hwnd, st, true);
                         }
                     });
                 }
@@ -816,10 +1048,13 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                         st.tick_count = st.tick_count.wrapping_add(1);
                         let disk_lang = TrayLang::load();
-                        if disk_lang != st.lang || st.tick_count % 4 == 0 {
+                        let lang_changed = disk_lang != st.lang;
+                        if lang_changed {
                             st.lang = disk_lang;
-                            update_tray_icon(hwnd, st);
                         }
+                        // Check icon key & tooltip on every 500ms tick so Cold/Hot/Lock/Countdown
+                        // transitions reflect on the tray icon immediately (no-op if unchanged).
+                        update_tray_icon(hwnd, st, lang_changed);
                     }
                     false
                 });
@@ -893,26 +1128,25 @@ pub fn run_tray_loop(
         let taskbar_msg_name = to_wide("TaskbarCreated");
         let taskbar_created_msg = RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr()));
 
-        let icon_green = create_solid_dot_icon(34, 197, 94);  // #22C55E emerald
-        let icon_amber = create_solid_dot_icon(245, 158, 11); // #F59E0B warm amber
-        let icon_red = create_solid_dot_icon(239, 68, 68);    // #EF4444 coral red
+        let initial_snap = ready.status_provider.snapshot();
+        let initial_key = icon_key_for_snapshot(&initial_snap);
+        let initial_icon = create_tray_icon(initial_key);
 
-        let state = TrayState {
+        let mut state = TrayState {
             ready,
             config_path,
             shutdown_flag,
             engine_handle: Some(engine_handle),
-            icon_green,
-            icon_amber,
-            icon_red,
-            current_color: TrayHealthColor::Green,
+            current_icon: initial_icon,
+            current_icon_key: initial_key,
+            last_tip: String::new(),
             taskbar_created_msg,
             lang: TrayLang::load(),
             tick_count: 0,
             quitting: false,
             exit_reason: TrayExitReason::Quit,
         };
-        add_tray_icon(hwnd, &state);
+        add_tray_icon(hwnd, &mut state);
         TRAY_STATE.with(|cell| {
             *cell.borrow_mut() = Some(state);
         });
@@ -925,13 +1159,11 @@ pub fn run_tray_loop(
             DispatchMessageW(&msg);
         }
 
-        // Cleanup icons and capture exit reason
+        // Cleanup icon and capture exit reason
         TRAY_STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().take() {
                 exit_reason = st.exit_reason;
-                let _ = DestroyIcon(st.icon_green);
-                let _ = DestroyIcon(st.icon_amber);
-                let _ = DestroyIcon(st.icon_red);
+                let _ = DestroyIcon(st.current_icon);
             }
         });
     }
@@ -960,5 +1192,102 @@ mod tests {
         assert_eq!(TrayLang::En.health_label("healthy"), "healthy");
         assert_eq!(TrayLang::Zh.health_label("degraded"), "降级");
         assert_eq!(TrayLang::En.health_label("unreachable"), "offline");
+    }
+
+    #[test]
+    fn test_tray_icon_key_and_state_tag_variants() {
+        let mut snap: crate::ipc::StatusSnapshot = serde_json::from_str(
+            r#"{
+                "pid": 1,
+                "uptime_secs": 10,
+                "sync_root": "E:\\Root",
+                "cold_store": "F:\\Cold",
+                "cold_store_health": "healthy",
+                "last_cold_error": null,
+                "max_cache_bytes": 0,
+                "high_watermark_pct": 85,
+                "low_watermark_pct": 70,
+                "emergency_watermark_pct": 95,
+                "estimated_cache_bytes": 0,
+                "last_scan_ts_ms": 0,
+                "fetch_requests": 0,
+                "fetch_aligned": 0,
+                "fetch_seq_coalesced": 0,
+                "fetch_req_bytes": 0,
+                "fetch_xfer_bytes": 0,
+                "fetch_waf": 1.0,
+                "fetch_dedup": 0,
+                "fetch_cancel_saved": 0,
+                "fetch_errors": 0,
+                "fetch_cancels": 0,
+                "wb_completed": 0,
+                "wb_errors": 0,
+                "ren_propagated": 0,
+                "del_propagated": 0,
+                "dirty_pending": 0,
+                "tbw_today_bytes": 0,
+                "tbw_session_bytes": 0,
+                "tbw_daily_limit_bytes": 0,
+                "tbw_level": "normal",
+                "ghost_hits": 0,
+                "rehydration_churn": 0,
+                "reconcile_running": false,
+                "evict_running": false,
+                "last_reconcile": null,
+                "last_evict": null,
+                "rules": {"pin_extensions":[],"pin_paths":[]}
+            }"#,
+        )
+        .unwrap();
+
+        // Classic (no entry_path)
+        assert_eq!(icon_key_for_snapshot(&snap).tier, TrayTierVisual::Classic);
+        assert_eq!(format_entry_state_tag(&snap, TrayLang::Zh), "");
+
+        // Auto Cold
+        snap.entry_path = r"F:\Game".to_string();
+        snap.entry_policy = "auto".to_string();
+        snap.entry_mode = "cold".to_string();
+        assert_eq!(icon_key_for_snapshot(&snap).tier, TrayTierVisual::AutoCold);
+        assert_eq!(format_entry_state_tag(&snap, TrayLang::Zh), "[自动·冷盘]");
+        assert_eq!(format_entry_state_tag(&snap, TrayLang::En), "[Auto·Cold]");
+
+        // Auto Hot with active PIDs & cooldown
+        snap.entry_mode = "hot".to_string();
+        snap.entry_active_pids = 2;
+        assert_eq!(icon_key_for_snapshot(&snap).tier, TrayTierVisual::AutoHot);
+        assert_eq!(
+            format_entry_state_tag(&snap, TrayLang::Zh),
+            "[自动·热盘·2进程]"
+        );
+        snap.entry_active_pids = 0;
+        snap.entry_cooldown_secs = Some(18);
+        assert_eq!(
+            format_entry_state_tag(&snap, TrayLang::Zh),
+            "[自动·热盘·18s回冷]"
+        );
+
+        // Manual locks
+        snap.entry_policy = "manual_hot".to_string();
+        assert_eq!(icon_key_for_snapshot(&snap).tier, TrayTierVisual::LockedHot);
+        assert_eq!(format_entry_state_tag(&snap, TrayLang::Zh), "[锁定热盘]");
+        snap.entry_policy = "manual_cold".to_string();
+        snap.entry_mode = "cold".to_string();
+        assert_eq!(
+            icon_key_for_snapshot(&snap).tier,
+            TrayTierVisual::LockedCold
+        );
+        assert_eq!(format_entry_state_tag(&snap, TrayLang::Zh), "[锁定冷盘]");
+
+        // Switching elevates health dot to Amber and shows live switching tag
+        snap.entry_switching = "to_hot".to_string();
+        assert_eq!(icon_key_for_snapshot(&snap).health, TrayHealthColor::Amber);
+        assert_eq!(
+            format_entry_state_tag(&snap, TrayLang::Zh),
+            "[正在对齐切热盘...]"
+        );
+        snap.entry_switching.clear();
+        snap.entry_dirty_blocked = true;
+        assert_eq!(icon_key_for_snapshot(&snap).health, TrayHealthColor::Amber);
     }
 }
