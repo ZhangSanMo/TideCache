@@ -13,7 +13,84 @@ pub const DEFAULT_MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
 pub const DEFAULT_MAX_FILES: usize = 3;
 pub const DEFAULT_DEDUP_WINDOW: Duration = Duration::from_secs(10);
 pub const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_secs(3);
+pub const DEFAULT_EVENTS_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub const DEFAULT_EVENTS_MAX_FILES: usize = 2;
 const MAX_DEDUP_KEYS: usize = 256;
+
+static GLOBAL_EVENTS: OnceLock<Mutex<EventLog>> = OnceLock::new();
+
+/// Bounded append-only JSONL structured event log (`events.jsonl`) for cross-session
+/// analysis (`日志 -> 优化 -> 日志 -> 优化`). Rotates cleanly at `max_file_bytes * max_files`.
+pub struct EventLog {
+    path: PathBuf,
+    max_file_bytes: u64,
+    max_files: usize,
+    cur_size: u64,
+}
+
+impl EventLog {
+    pub fn open(path: PathBuf, max_file_bytes: u64, max_files: usize) -> Self {
+        let cur_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Self {
+            path,
+            max_file_bytes: max_file_bytes.max(1024),
+            max_files: max_files.max(1),
+            cur_size,
+        }
+    }
+
+    pub fn record(&mut self, event: &str, data: serde_json::Value) {
+        let now_ms = unix_now_ms();
+        let line = match serde_json::json!({
+            "ts_ms": now_ms,
+            "ts_local": format_timestamp_ms(now_ms),
+            "event": event,
+            "data": data,
+        }) {
+            v => match serde_json::to_string(&v) {
+                Ok(s) => s,
+                Err(_) => return,
+            },
+        };
+        let byte_len = line.len() as u64 + 1;
+        if self.cur_size.saturating_add(byte_len) > self.max_file_bytes && self.cur_size > 0 {
+            rotate_log_files(&self.path, self.max_files);
+            self.cur_size = 0;
+        }
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            if writeln!(file, "{}", line).is_ok() {
+                self.cur_size = self.cur_size.saturating_add(byte_len);
+            }
+        }
+    }
+}
+
+/// Initialize the global `events.jsonl` stream under `log_dir`.
+pub fn init_events_file(log_dir: &Path) {
+    let path = log_dir.join("events.jsonl");
+    let _ = GLOBAL_EVENTS.set(Mutex::new(EventLog::open(
+        path,
+        DEFAULT_EVENTS_MAX_FILE_BYTES,
+        DEFAULT_EVENTS_MAX_FILES,
+    )));
+}
+
+/// Append a structured event to the global `events.jsonl` stream (no-op if disabled).
+pub fn record_event(event: &str, data: serde_json::Value) {
+    if let Some(ev) = GLOBAL_EVENTS.get() {
+        let mut guard = ev.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record(event, data);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -937,5 +1014,44 @@ mod tests {
             .bytes()
             .enumerate()
             .all(|(i, b)| i == 8 || b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn test_event_log_jsonl_and_rotation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_event_log_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("events.jsonl");
+
+        let mut ev = EventLog::open(path.clone(), 1024, 2);
+        for i in 0..20 {
+            ev.record(
+                "entry_switch",
+                serde_json::json!({
+                    "seq": i,
+                    "from": "cold",
+                    "to": "hot",
+                    "pad": "x".repeat(80),
+                }),
+            );
+        }
+
+        assert!(path.exists());
+        let raw = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert!(!lines.is_empty());
+        for line in lines {
+            let v: serde_json::Value = serde_json::from_str(line).expect("valid JSONL line");
+            assert_eq!(v["event"], "entry_switch");
+            assert!(v["ts_ms"].as_u64().is_some());
+            assert!(v["ts_local"].as_str().is_some());
+        }
+        assert!(rotated_path(&path, 1).exists());
+        assert!(!rotated_path(&path, 2).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

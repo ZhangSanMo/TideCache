@@ -24,6 +24,8 @@ use crate::placeholder::{
 use crate::sync_root::to_wide_path;
 use crate::writeback::DirtyTracker;
 
+pub const MAX_RECONCILE_SAMPLES: usize = 3;
+
 #[derive(Default, Debug)]
 pub struct ReconcileStats {
     pub dirs_added: usize,
@@ -38,6 +40,72 @@ pub struct ReconcileStats {
     pub errors_skipped: usize,
     /// Existing parent-directory `FILE_ACTION_MODIFIED` events skipped without recursive HDD walk.
     pub dir_walks_skipped: usize,
+    /// Up to `MAX_RECONCILE_SAMPLES` relative paths preserved as dirty conflicts.
+    pub conflict_samples: Vec<String>,
+    /// Up to `MAX_RECONCILE_SAMPLES` relative paths skipped due to file locks.
+    pub locked_samples: Vec<String>,
+}
+
+impl ReconcileStats {
+    pub fn record_conflict(&mut self, rel: &str) {
+        self.conflicts_preserved += 1;
+        if self.conflict_samples.len() < MAX_RECONCILE_SAMPLES
+            && !self.conflict_samples.iter().any(|s| s == rel)
+        {
+            self.conflict_samples.push(rel.to_string());
+        }
+    }
+
+    pub fn record_locked(&mut self, rel: &str) {
+        self.locked_skipped += 1;
+        if self.locked_samples.len() < MAX_RECONCILE_SAMPLES
+            && !self.locked_samples.iter().any(|s| s == rel)
+        {
+            self.locked_samples.push(rel.to_string());
+        }
+    }
+
+    pub fn merge_from(&mut self, other: &ReconcileStats) {
+        self.dirs_added += other.dirs_added;
+        self.files_added += other.files_added;
+        self.files_updated += other.files_updated;
+        self.files_deleted += other.files_deleted;
+        self.conflicts_preserved += other.conflicts_preserved;
+        self.locked_skipped += other.locked_skipped;
+        self.errors_skipped += other.errors_skipped;
+        self.dir_walks_skipped += other.dir_walks_skipped;
+        for s in &other.conflict_samples {
+            if self.conflict_samples.len() >= MAX_RECONCILE_SAMPLES {
+                break;
+            }
+            if !self.conflict_samples.iter().any(|x| x == s) {
+                self.conflict_samples.push(s.clone());
+            }
+        }
+        for s in &other.locked_samples {
+            if self.locked_samples.len() >= MAX_RECONCILE_SAMPLES {
+                break;
+            }
+            if !self.locked_samples.iter().any(|x| x == s) {
+                self.locked_samples.push(s.clone());
+            }
+        }
+    }
+
+    pub fn format_samples_suffix(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.conflict_samples.is_empty() {
+            parts.push(format!("conflict_samples={:?}", self.conflict_samples));
+        }
+        if !self.locked_samples.is_empty() {
+            parts.push(format!("locked_samples={:?}", self.locked_samples));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", parts.join(" "))
+        }
+    }
 }
 
 fn is_lock_io_err(err: &std::io::Error) -> bool {
@@ -202,12 +270,12 @@ fn reconcile_forward(
         if ft.is_dir() {
             if sync_target.exists() && sync_target.is_file() {
                 if is_dirty_entry(&sync_target, &rel_str, dirty) {
-                    stats.conflicts_preserved += 1;
+                    stats.record_conflict(&rel_str);
                     continue;
                 }
                 if let Err(e) = fs::remove_file(&sync_target) {
                     if is_lock_io_err(&e) {
-                        stats.locked_skipped += 1;
+                        stats.record_locked(&rel_str);
                     } else {
                         stats.errors_skipped += 1;
                     }
@@ -276,11 +344,11 @@ fn reconcile_forward(
                 if changed {
                     if is_dirty_entry(&sync_target, &rel_str, dirty) {
                         // Conflict: preserve SSD dirty data, never silently overwrite!
-                        stats.conflicts_preserved += 1;
+                        stats.record_conflict(&rel_str);
                     } else {
                         match update_placeholder_from_cold(&cold_path, &sync_target, &rel_str) {
                             Ok(()) => stats.files_updated += 1,
-                            Err(e) if is_lock_anyhow_err(&e) => stats.locked_skipped += 1,
+                            Err(e) if is_lock_anyhow_err(&e) => stats.record_locked(&rel_str),
                             Err(_) => stats.errors_skipped += 1,
                         }
                     }
@@ -338,11 +406,11 @@ fn reconcile_deletions(
         } else if ft.is_file() {
             if !cold_rel_paths.contains(&rel_str.to_lowercase()) {
                 if is_dirty_entry(&sync_path, &rel_str, dirty) {
-                    stats.conflicts_preserved += 1;
+                    stats.record_conflict(&rel_str);
                 } else {
                     match fs::remove_file(&sync_path) {
                         Ok(()) => stats.files_deleted += 1,
-                        Err(e) if is_lock_io_err(&e) => stats.locked_skipped += 1,
+                        Err(e) if is_lock_io_err(&e) => stats.record_locked(&rel_str),
                         Err(_) => stats.errors_skipped += 1,
                     }
                 }
@@ -472,11 +540,11 @@ fn reconcile_single_path_inner(
                         || sync_meta.last_write_time() != sym_meta.last_write_time();
                     if changed {
                         if is_dirty_entry(&sync_target, &rel_str, dirty) {
-                            stats.conflicts_preserved += 1;
+                            stats.record_conflict(&rel_str);
                         } else {
                             match update_placeholder_from_cold(&cold_path, &sync_target, &rel_str) {
                                 Ok(()) => stats.files_updated += 1,
-                                Err(e) if is_lock_anyhow_err(&e) => stats.locked_skipped += 1,
+                                Err(e) if is_lock_anyhow_err(&e) => stats.record_locked(&rel_str),
                                 Err(_) => stats.errors_skipped += 1,
                             }
                         }
@@ -489,11 +557,11 @@ fn reconcile_single_path_inner(
         if let Ok(sync_meta) = fs::symlink_metadata(&sync_target) {
             if sync_meta.is_file() {
                 if is_dirty_entry(&sync_target, &rel_str, dirty) {
-                    stats.conflicts_preserved += 1;
+                    stats.record_conflict(&rel_str);
                 } else {
                     match fs::remove_file(&sync_target) {
                         Ok(()) => stats.files_deleted += 1,
-                        Err(e) if is_lock_io_err(&e) => stats.locked_skipped += 1,
+                        Err(e) if is_lock_io_err(&e) => stats.record_locked(&rel_str),
                         Err(_) => stats.errors_skipped += 1,
                     }
                 }
@@ -882,14 +950,7 @@ fn cold_sync_loop(
                         at.remove(&rel);
                     }
                 }
-                agg.dirs_added += st.dirs_added;
-                agg.files_added += st.files_added;
-                agg.files_updated += st.files_updated;
-                agg.files_deleted += st.files_deleted;
-                agg.conflicts_preserved += st.conflicts_preserved;
-                agg.locked_skipped += st.locked_skipped;
-                agg.errors_skipped += st.errors_skipped;
-                agg.dir_walks_skipped += st.dir_walks_skipped;
+                agg.merge_from(&st);
             }
             if agg.dirs_added > 0
                 || agg.files_added > 0
@@ -897,16 +958,18 @@ fn cold_sync_loop(
                 || agg.files_deleted > 0
                 || agg.conflicts_preserved > 0
             {
+                let samples = agg.format_samples_suffix();
                 crate::tc_info!(
                     "RECONCILE",
-                    "event-driven cold sync: dirs={} added={} updated={} deleted={} conflicts={} locked={} dir_walks_skipped={}",
+                    "event-driven cold sync: dirs={} added={} updated={} deleted={} conflicts={} locked={} dir_walks_skipped={}{}",
                     agg.dirs_added,
                     agg.files_added,
                     agg.files_updated,
                     agg.files_deleted,
                     agg.conflicts_preserved,
                     agg.locked_skipped,
-                    agg.dir_walks_skipped
+                    agg.dir_walks_skipped,
+                    samples
                 );
             }
         } else {
@@ -938,6 +1001,28 @@ mod tests {
             "access denied",
         ));
         assert!(!is_lock_anyhow_err(&other_win));
+    }
+
+    #[test]
+    fn test_reconcile_stats_sample_cap_and_merge() {
+        let mut a = ReconcileStats::default();
+        a.record_conflict("logs\\a.log");
+        a.record_conflict("logs\\a.log"); // dedup
+        a.record_conflict("logs\\b.log");
+        a.record_locked("cache\\l1.dat");
+        assert_eq!(a.conflicts_preserved, 3);
+        assert_eq!(a.conflict_samples, vec!["logs\\a.log", "logs\\b.log"]);
+        assert_eq!(a.locked_samples, vec!["cache\\l1.dat"]);
+
+        let mut b = ReconcileStats::default();
+        b.record_conflict("logs\\c.log");
+        b.record_conflict("logs\\d.log"); // exceeds MAX_RECONCILE_SAMPLES (3)
+        a.merge_from(&b);
+        assert_eq!(a.conflicts_preserved, 5);
+        assert_eq!(a.conflict_samples.len(), MAX_RECONCILE_SAMPLES);
+        let suffix = a.format_samples_suffix();
+        assert!(suffix.contains("conflict_samples="));
+        assert!(suffix.contains("locked_samples="));
     }
 
     #[test]
