@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
@@ -276,85 +277,127 @@ pub fn validate_entry_paths(entry_path: &Path, cold_store: &Path, sync_root: &Pa
     Ok(())
 }
 
-/// Zero-dependency case-insensitive glob matcher supporting `*` and `?` wildcards.
-/// Path separators `/` and `\` are treated equivalently.
-pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    let pat: Vec<char> = pattern
-        .replace('/', "\\")
-        .to_ascii_lowercase()
-        .chars()
-        .collect();
-    let txt: Vec<char> = text
-        .replace('/', "\\")
-        .to_ascii_lowercase()
-        .chars()
-        .collect();
-
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
-
-    while ti < txt.len() {
-        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat[pi] == '*' {
-            star_pi = Some(pi);
-            star_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
+/// Normalize a glob pattern to forward slashes, trimming whitespace and leading `./` or `/`.
+fn normalize_glob_pattern(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
     }
-    while pi < pat.len() && pat[pi] == '*' {
-        pi += 1;
+    if let Some(rest) = s.strip_prefix('/') {
+        s = rest.to_string();
     }
-    pi == pat.len()
+    s
 }
 
-/// Returns `true` if `exe_path` matches any pattern in `ignore_exes`, testing both
-/// its file basename (e.g. `updater.exe`) and its path relative to any matching root.
-pub fn matches_ignore_exe(exe_path: &Path, roots: &[&Path], patterns: &[String]) -> bool {
-    if patterns.is_empty() {
+/// Path-aware, case-insensitive glob matcher powered by `globset`
+/// (`*` matches within a single path segment; `**` matches across arbitrary directory depths;
+/// `?`, `[abc]`, and `{a,b}` are supported; `/` and `\` are treated equivalently).
+pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
+    let pat = normalize_glob_pattern(pattern);
+    if pat.is_empty() {
         return false;
     }
-    let basename = exe_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    let norm_exe = normalize_win_path(exe_path);
-    let rel_candidates: Vec<String> = roots
-        .iter()
-        .filter_map(|root| {
+    let txt = text.replace('\\', "/");
+    let Ok(glob) = GlobBuilder::new(&pat)
+        .case_insensitive(true)
+        .literal_separator(true)
+        .build()
+    else {
+        return false;
+    };
+    glob.compile_matcher().is_match(&txt)
+}
+
+/// Precompiled `globset`-backed matcher for `[entry].ignore_exes`.
+///
+/// Patterns without `/` match the executable basename at any depth (e.g. `*update*.exe`,
+/// `TinyDL*.exe`). Patterns containing `/` match the path relative to `entry_path` or
+/// `cold_store` using standard path-aware glob semantics (`*` single segment, `**` recursive,
+/// leading `/` anchored to root, case-insensitive).
+#[derive(Debug)]
+pub struct IgnoreExeMatcher {
+    basename_set: GlobSet,
+    relpath_set: GlobSet,
+    empty: bool,
+}
+
+impl IgnoreExeMatcher {
+    pub fn compile(patterns: &[String]) -> Self {
+        let mut base_builder = GlobSetBuilder::new();
+        let mut rel_builder = GlobSetBuilder::new();
+        let mut count = 0usize;
+
+        for raw in patterns {
+            let pat = normalize_glob_pattern(raw);
+            if pat.is_empty() {
+                continue;
+            }
+            match GlobBuilder::new(&pat)
+                .case_insensitive(true)
+                .literal_separator(true)
+                .build()
+            {
+                Ok(glob) => {
+                    if pat.contains('/') {
+                        rel_builder.add(glob);
+                    } else {
+                        base_builder.add(glob);
+                    }
+                    count += 1;
+                }
+                Err(e) => {
+                    crate::tc_warn!(
+                        "ENTRY",
+                        "skipping invalid ignore_exes glob pattern {:?}: {}",
+                        raw,
+                        e
+                    );
+                }
+            }
+        }
+
+        let basename_set = base_builder.build().unwrap_or_else(|_| GlobSet::empty());
+        let relpath_set = rel_builder.build().unwrap_or_else(|_| GlobSet::empty());
+        Self {
+            basename_set,
+            relpath_set,
+            empty: count == 0,
+        }
+    }
+
+    pub fn is_match(&self, exe_path: &Path, roots: &[&Path]) -> bool {
+        if self.empty {
+            return false;
+        }
+        if let Some(basename) = exe_path.file_name().and_then(|s| s.to_str()) {
+            if !basename.is_empty() && self.basename_set.is_match(basename) {
+                return true;
+            }
+        }
+        let norm_exe = normalize_win_path(exe_path);
+        for root in roots {
             let norm_root = normalize_win_path(root);
             if norm_exe.starts_with(&norm_root)
                 && norm_exe.as_bytes().get(norm_root.len()) == Some(&b'\\')
             {
-                Some(norm_exe[norm_root.len() + 1..].to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    for raw_pat in patterns {
-        let pat = raw_pat.trim();
-        if pat.is_empty() {
-            continue;
-        }
-        if !basename.is_empty() && glob_match_ci(pat, basename) {
-            return true;
-        }
-        for rel in &rel_candidates {
-            if glob_match_ci(pat, rel) {
-                return true;
+                let rel = norm_exe[norm_root.len() + 1..].replace('\\', "/");
+                if self.relpath_set.is_match(&rel) {
+                    return true;
+                }
             }
         }
+        false
     }
-    false
+}
+
+/// Returns `true` if `exe_path` matches any pattern in `ignore_exes`, testing
+/// basename-only patterns against the executable filename and path patterns
+/// (containing `/` or `\`) against the path relative to any matching root.
+pub fn matches_ignore_exe(exe_path: &Path, roots: &[&Path], patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    IgnoreExeMatcher::compile(patterns).is_match(exe_path, roots)
 }
 
 /// Check if `path` exists as an NTFS reparse point (junction/symlink).
@@ -818,6 +861,7 @@ pub struct EntryController {
     cold_store: PathBuf,
     sync_root: PathBuf,
     cfg: RwLock<EntrySection>,
+    ignore_matcher: RwLock<Arc<IgnoreExeMatcher>>,
     mode: AtomicU8,
     policy_atomic: AtomicU8,
     switching_to: AtomicU8,
@@ -862,6 +906,7 @@ impl EntryController {
         usn_state_file: Option<PathBuf>,
     ) -> Arc<Self> {
         let initial_mode = EntryMode::parse(&entry_cfg.default_mode).unwrap_or(EntryMode::Cold);
+        let ignore_matcher = Arc::new(IgnoreExeMatcher::compile(&entry_cfg.ignore_exes));
         let defer = Arc::new(AtomicBool::new(initial_mode == EntryMode::Cold));
         let init_ov = dirty_tracker.watcher_overflows.load(Ordering::Acquire);
         Arc::new(Self {
@@ -869,6 +914,7 @@ impl EntryController {
             cold_store,
             sync_root,
             cfg: RwLock::new(entry_cfg),
+            ignore_matcher: RwLock::new(ignore_matcher),
             mode: AtomicU8::new(initial_mode as u8),
             policy_atomic: AtomicU8::new(EntryControlPolicy::Auto as u8),
             switching_to: AtomicU8::new(0),
@@ -1163,10 +1209,24 @@ impl EntryController {
 
     pub fn update_config(&self, new_cfg: EntrySection) {
         let passthrough = new_cfg.passthrough_dirs.clone();
+        let new_matcher = Arc::new(IgnoreExeMatcher::compile(&new_cfg.ignore_exes));
         *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = new_cfg;
+        *self
+            .ignore_matcher
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = new_matcher;
         if !passthrough.is_empty() {
             let _ = ensure_passthrough_junctions(&self.cold_store, &self.sync_root, &passthrough);
         }
+    }
+
+    pub fn is_ignored_exe(&self, exe_path: &Path) -> bool {
+        let matcher = self
+            .ignore_matcher
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        matcher.is_match(exe_path, &[&self.entry_path, &self.cold_store])
     }
 
     /// Initialize `entry_path` on engine startup, always resetting control policy to `Auto`
@@ -2037,7 +2097,7 @@ unsafe extern "system" fn entry_win_event_proc(
             return;
         }
         let cfg = st.controller.config_snapshot();
-        if matches_ignore_exe(&exe_path, &[entry_root, cold_root], &cfg.ignore_exes) {
+        if st.controller.is_ignored_exe(&exe_path) {
             let exe_name = exe_path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -2238,10 +2298,35 @@ mod tests {
         assert!(glob_match_ci("tools/patch?.exe", r"TOOLS\patch1.exe"));
         assert!(!glob_match_ci("*updater*.exe", "League of Legends.exe"));
         assert!(!glob_match_ci("patch?.exe", "patch12.exe"));
+        // Path-aware semantics: single `*` does not cross directory separators; `**` does.
+        assert!(!glob_match_ci("tools/*.exe", r"tools\sub\patch1.exe"));
+        assert!(glob_match_ci("tools/**/*.exe", r"tools\patch1.exe"));
+        assert!(glob_match_ci("tools/**/*.exe", r"tools\sub\patch1.exe"));
+        assert!(glob_match_ci(
+            "**/WeGameLauncher/**/*.exe",
+            r"WeGameLauncher\launcher.exe"
+        ));
+        assert!(glob_match_ci(
+            "**/WeGameLauncher/**/*.exe",
+            r"WeGameApps\rail_apps\英雄联盟(26)\WeGameLauncher\tinydl\Assistant.exe"
+        ));
+        assert!(!glob_match_ci(
+            "**/WeGameLauncher/**/*.exe",
+            r"FooWeGameLauncher\launcher.exe"
+        ));
+        // Brace expansion & leading `/` anchoring
+        assert!(glob_match_ci("{TinyDL,TenioDL}.exe", "teniodl.exe"));
+        assert!(glob_match_ci("/WeGameLauncher/*.exe", r"WeGameLauncher\launcher.exe"));
+        assert!(!glob_match_ci(
+            "/WeGameLauncher/*.exe",
+            r"sub\WeGameLauncher\launcher.exe"
+        ));
 
         let patterns = vec![
             "*updater*.exe".to_string(),
             "tools/helper*.exe".to_string(),
+            "**/WeGameLauncher/**/*.exe".to_string(),
+            "[invalid-glob".to_string(), // bad pattern must be skipped gracefully
         ];
         let root = Path::new(r"F:\Games\MyGame");
         assert!(matches_ignore_exe(
@@ -2251,6 +2336,26 @@ mod tests {
         ));
         assert!(matches_ignore_exe(
             Path::new(r"\\?\F:\Games\MyGame\tools\Helper64.exe"),
+            &[root],
+            &patterns
+        ));
+        assert!(!matches_ignore_exe(
+            Path::new(r"F:\Games\MyGame\tools\nested\Helper64.exe"),
+            &[root],
+            &patterns
+        ));
+        assert!(matches_ignore_exe(
+            Path::new(r"F:\Games\MyGame\WeGameLauncher\launcher.exe"),
+            &[root],
+            &patterns
+        ));
+        assert!(matches_ignore_exe(
+            Path::new(r"F:\Games\MyGame\WeGameApps\rail_apps\LOL\WeGameLauncher\tinydl\TinyDL.exe"),
+            &[root],
+            &patterns
+        ));
+        assert!(!matches_ignore_exe(
+            Path::new(r"F:\Games\MyGame\FooWeGameLauncher\launcher.exe"),
             &[root],
             &patterns
         ));

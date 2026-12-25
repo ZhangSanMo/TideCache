@@ -196,7 +196,9 @@ pub struct EntrySection {
     pub default_mode: String,
     /// Auto-switch Cold -> Hot when any GUI process inside `entry_path` or `cold_store` creates a window.
     pub auto_hot_on_launch: bool,
-    /// Glob patterns (basename or relative path) of in-directory executables that MUST NOT trigger auto-hot.
+    /// Path-aware `globset` patterns (`*` single segment, `**` recursive, case-insensitive)
+    /// of in-directory executables that MUST NOT trigger auto-hot (basename-only patterns
+    /// match at any depth; patterns containing `/` or `\` match relative paths).
     pub ignore_exes: Vec<String>,
     /// Seconds after all tracked in-directory processes exit before auto-returning Hot -> Cold (0 disables).
     pub auto_cold_delay_secs: u64,
@@ -452,7 +454,8 @@ rules_file = "%APPDATA%\\TideCache\\rules.toml"
 default_mode = "cold"
 # Auto-switch Cold -> Hot when an in-directory GUI process opens its first window
 auto_hot_on_launch = true
-# Basename or relative-path globs that must NOT trigger auto-hot
+# Path-aware globs (globset: * single segment, ** recursive, case-insensitive) that must NOT trigger auto-hot.
+# Patterns without "/" match executable basename at any depth; patterns with "/" match relative paths.
 ignore_exes = ["*updater*.exe", "*patch*.exe", "*setup*.exe", "*unins*.exe", "*crash*.exe"]
 # Seconds after all tracked in-directory processes exit before auto-returning Hot -> Cold (0 disables)
 auto_cold_delay_secs = 30
