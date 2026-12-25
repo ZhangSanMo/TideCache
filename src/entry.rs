@@ -16,6 +16,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
     FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     FSCTL_GET_REPARSE_POINT, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
@@ -742,6 +745,31 @@ fn is_pid_alive(pid: u32) -> bool {
         let _ = CloseHandle(handle);
         ok && exit_code == 259 // STILL_ACTIVE
     }
+}
+
+fn enumerate_all_pids() -> Vec<u32> {
+    let mut pids = Vec::with_capacity(256);
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return pids;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                if entry.th32ProcessID != 0 {
+                    pids.push(entry.th32ProcessID);
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    pids
 }
 
 fn query_process_exe_path(pid: u32) -> Option<PathBuf> {
@@ -1731,13 +1759,54 @@ impl EntryController {
         }
     }
 
+    /// Returns `true` if `exe_path` resides under `entry_path`, `cold_store`, or `sync_root`.
+    /// Note: Windows `QueryFullProcessImageNameW` resolves NTFS junctions to their physical target,
+    /// so processes launched through `entry_path` resolve to `cold_store` in Cold mode and to
+    /// `sync_root` in Hot mode (including during an in-flight `Hot -> Cold` flush window).
+    pub fn is_managed_exe_path(&self, exe_path: &Path) -> bool {
+        is_path_inside(exe_path, &self.entry_path)
+            || is_path_inside(exe_path, &self.cold_store)
+            || is_path_inside(exe_path, &self.sync_root)
+    }
+
     pub fn is_ignored_exe(&self, exe_path: &Path) -> bool {
         let matcher = self
             .ignore_matcher
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        matcher.is_match(exe_path, &[&self.entry_path, &self.cold_store])
+        matcher.is_match(
+            exe_path,
+            &[&self.entry_path, &self.cold_store, &self.sync_root],
+        )
+    }
+
+    /// One-shot startup scan of already-running processes under `entry_path`, `cold_store`,
+    /// or `sync_root`, filtering out `ignore_exes`. Takes ~1-3 ms with zero ongoing CPU cost.
+    pub fn scan_existing_managed_pids(&self) -> Vec<(u32, PathBuf)> {
+        let self_pid = std::process::id();
+        let mut found = Vec::new();
+        for pid in enumerate_all_pids() {
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let Some(exe_path) = query_process_exe_path(pid) else {
+                continue;
+            };
+            if !self.is_managed_exe_path(&exe_path) {
+                continue;
+            }
+            if self.is_ignored_exe(&exe_path) {
+                let exe_name = exe_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| exe_path.display().to_string());
+                self.record_ignored_exe(&exe_name);
+                continue;
+            }
+            found.push((pid, exe_path));
+        }
+        found
     }
 
     /// Initialize `entry_path` on engine startup, always resetting control policy to `Auto`
@@ -1746,9 +1815,13 @@ impl EntryController {
     pub fn init_on_startup(&self) -> Result<()> {
         validate_entry_paths(&self.entry_path, &self.cold_store, &self.sync_root)?;
         let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let existing_managed = self.scan_existing_managed_pids();
         {
             let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
             st.policy = EntryControlPolicy::Auto;
+            for &(pid, _) in &existing_managed {
+                st.active_pids.insert(pid);
+            }
             st.last_all_exited = None;
             st.epoch = st.epoch.wrapping_add(1);
         }
@@ -1786,6 +1859,30 @@ impl EntryController {
             .unwrap_or(false);
 
         if pointing_to_hot && default_mode == EntryMode::Cold {
+            if !existing_managed.is_empty() {
+                let sample: Vec<String> = existing_managed
+                    .iter()
+                    .take(5)
+                    .map(|(pid, p)| {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p.display().to_string());
+                        format!("{} (PID {})", name, pid)
+                    })
+                    .collect();
+                self.mode.store(EntryMode::Hot as u8, Ordering::Release);
+                self.defer_cold_watcher.store(false, Ordering::Release);
+                self.needs_startup_reconcile.store(false, Ordering::Release);
+                self.cold_changes_pending.store(false, Ordering::Release);
+                crate::tc_info!(
+                    "ENTRY",
+                    "startup detected {} running managed process(es) in Hot mode ({:?}); keeping Hot",
+                    existing_managed.len(),
+                    sample
+                );
+                return Ok(());
+            }
             // Crash/reboot self-healing: drain any leftover NOT_IN_SYNC dirty files first.
             let recovered =
                 crate::writeback::scan_dirty_placeholders(&self.sync_root, &self.dirty_tracker);
@@ -2118,6 +2215,54 @@ impl EntryController {
         }
     }
 
+    /// Prune exited PIDs and enforce the Active-Process Soft-Gate.
+    /// Returns `Some(EntrySwitchOutcome::ActiveProcessBlocked { .. })` when any tracked
+    /// process is still alive (recording block state, event, and warning log).
+    fn check_active_process_gate_locked(
+        &self,
+        prev_policy: EntryControlPolicy,
+        trigger: &str,
+    ) -> Option<EntrySwitchOutcome> {
+        let active_list: Vec<u32> = {
+            let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_pids.retain(|&pid| is_pid_alive(pid));
+            let mut v: Vec<u32> = st.active_pids.iter().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        if active_list.is_empty() {
+            return None;
+        }
+        let sample_exes = self.sample_active_exes(&active_list, 5);
+        let msg = format!(
+            "active_process_blocked: {} active process(es): {}",
+            active_list.len(),
+            sample_exes.join(", ")
+        );
+        self.record_switch_block_state(msg, sample_exes.clone(), false, true);
+        self.bump_switch_seq();
+        crate::logging::record_event(
+            "entry_active_pid_blocked",
+            serde_json::json!({
+                "trigger": trigger,
+                "active_pids": active_list.len(),
+                "sample_exes": &sample_exes,
+            }),
+        );
+        crate::tc_warn!(
+            "ENTRY",
+            "{} blocked by {} active process(es): {:?}",
+            trigger,
+            active_list.len(),
+            sample_exes
+        );
+        Some(EntrySwitchOutcome::ActiveProcessBlocked {
+            active_pids: active_list.len(),
+            sample_exes,
+            policy: prev_policy,
+        })
+    }
+
     /// Perform the physical `Hot -> Cold` flip (after dirty drain) while `transition_lock` is held.
     fn flip_to_cold_locked(&self) -> Result<()> {
         self.defer_cold_watcher.store(true, Ordering::Release);
@@ -2225,41 +2370,12 @@ impl EntryController {
                 let t0 = Instant::now();
                 if current_mode != EntryMode::Cold {
                     // Guard 1: Active-Process Soft-Gate (unless force == true).
-                    let active_list: Vec<u32> = {
-                        let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
-                        st.active_pids.retain(|&pid| is_pid_alive(pid));
-                        let mut v: Vec<u32> = st.active_pids.iter().copied().collect();
-                        v.sort_unstable();
-                        v
-                    };
-                    if !active_list.is_empty() && !force {
-                        let sample_exes = self.sample_active_exes(&active_list, 5);
-                        let msg = format!(
-                            "active_process_blocked: {} active process(es): {}",
-                            active_list.len(),
-                            sample_exes.join(", ")
-                        );
-                        self.record_switch_block_state(msg, sample_exes.clone(), false, true);
-                        self.bump_switch_seq();
-                        crate::logging::record_event(
-                            "entry_active_pid_blocked",
-                            serde_json::json!({
-                                "trigger": "manual_cold",
-                                "active_pids": active_list.len(),
-                                "sample_exes": &sample_exes,
-                            }),
-                        );
-                        crate::tc_warn!(
-                            "ENTRY",
-                            "manual_cold blocked by {} active process(es): {:?}",
-                            active_list.len(),
-                            sample_exes
-                        );
-                        return Ok(EntrySwitchOutcome::ActiveProcessBlocked {
-                            active_pids: active_list.len(),
-                            sample_exes,
-                            policy: prev_policy,
-                        });
+                    if !force {
+                        if let Some(blocked) =
+                            self.check_active_process_gate_locked(prev_policy, "manual_cold")
+                        {
+                            return Ok(blocked);
+                        }
                     }
 
                     let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Cold);
@@ -2301,6 +2417,16 @@ impl EntryController {
                             dirty_pending: pending,
                             policy: prev_policy,
                         });
+                    }
+                    // Guard 3: Post-flush TOCTOU re-check so a game launched during
+                    // `wb.flush_now_sync` is never flipped to Cold underneath its feet.
+                    if !force {
+                        if let Some(blocked) = self.check_active_process_gate_locked(
+                            prev_policy,
+                            "manual_cold_post_flush",
+                        ) {
+                            return Ok(blocked);
+                        }
                     }
                     if let Err(e) = self.flip_to_cold_locked() {
                         let msg = format!("Hot -> Cold failed: {:#}", e);
@@ -2741,10 +2867,7 @@ unsafe extern "system" fn entry_win_event_proc(
         let Some(exe_path) = query_process_exe_path(pid) else {
             return;
         };
-        let entry_root = st.controller.entry_path();
-        let cold_root = st.controller.cold_store();
-        let inside = is_path_inside(&exe_path, entry_root) || is_path_inside(&exe_path, cold_root);
-        if !inside {
+        if !st.controller.is_managed_exe_path(&exe_path) {
             return;
         }
         let cfg = st.controller.config_snapshot();
@@ -2794,9 +2917,22 @@ impl EntryAutoWatcher {
         let (worker_tx, worker_rx) = mpsc::channel::<EntryWorkerMsg>();
         let pre_reconcile_queued = Arc::new(AtomicBool::new(false));
 
-        // Immediately trigger startup background pre-reconcile when initialized in Cold mode
-        // so the very first game launch or ManualHot switch flips in 0 ms.
-        if controller.should_background_pre_reconcile() {
+        // Plan A (Cell 1A): If managed game processes were already running before TideCache
+        // started in Auto/Cold mode, immediately queue AutoHot so newly opened game assets
+        // switch to SSD CFAPI right away. Otherwise run startup background pre-reconcile.
+        let startup_cfg = controller.config_snapshot();
+        if controller.mode() == EntryMode::Cold
+            && controller.policy() == EntryControlPolicy::Auto
+            && startup_cfg.auto_hot_on_launch
+            && controller.active_pid_count() > 0
+        {
+            crate::tc_info!(
+                "ENTRY",
+                "startup detected {} running managed process(es) in Cold mode; queuing auto-hot",
+                controller.active_pid_count()
+            );
+            let _ = worker_tx.send(EntryWorkerMsg::AutoHot(0));
+        } else if controller.should_background_pre_reconcile() {
             pre_reconcile_queued.store(true, Ordering::Release);
             let _ = worker_tx.send(EntryWorkerMsg::BackgroundPreReconcile);
         }
@@ -3657,6 +3793,203 @@ mod tests {
             assert!(dc.paths.is_empty());
         }
 
+        let _ = fs::remove_dir(&entry_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_hot_mode_sync_root_exe_detection_and_ignore_matching() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_entry_sync_root_exe_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        fs::create_dir_all(&cold_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut cfg = EntrySection::default();
+        cfg.ignore_exes = vec![
+            "*updater*.exe".to_string(),
+            "WeGameLauncher/*.exe".to_string(),
+        ];
+
+        let dirty = DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            cfg,
+            dirty,
+            fetch,
+            metrics,
+            None,
+            None,
+        );
+
+        // Processes launched via entry_path resolve to cold_store in Cold mode and sync_root in Hot mode.
+        assert!(ctrl.is_managed_exe_path(&entry_dir.join("Game.exe")));
+        assert!(ctrl.is_managed_exe_path(&cold_dir.join("bin").join("Game.exe")));
+        assert!(ctrl.is_managed_exe_path(&sync_dir.join("bin").join("Game.exe")));
+        assert!(!ctrl.is_managed_exe_path(&base.join("sync_other").join("Game.exe")));
+
+        // Relative ignore_exes patterns MUST also match when resolved under sync_root (Hot mode).
+        assert!(ctrl.is_ignored_exe(&sync_dir.join("WeGameLauncher").join("helper.exe")));
+        assert!(ctrl.is_ignored_exe(&sync_dir.join("GameUpdater.exe")));
+        assert!(!ctrl.is_ignored_exe(&sync_dir.join("bin").join("Game.exe")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_manual_cold_post_flush_active_pid_toctou_gate() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_entry_post_flush_gate_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        fs::create_dir_all(&cold_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut cfg = EntrySection::default();
+        cfg.default_mode = "cold".to_string();
+
+        let dirty = DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            cfg,
+            dirty,
+            fetch,
+            metrics,
+            None,
+            None,
+        );
+        ctrl.init_on_startup().unwrap();
+        ctrl.set_policy(EntryControlPolicy::ManualHot, false)
+            .unwrap();
+
+        // Simulate a PID arriving after Guard 1 passed (e.g. during wb.flush_now_sync):
+        // check_active_process_gate_locked MUST block and preserve Hot mode + prior policy.
+        ctrl.track_pid(std::process::id());
+        let blocked = ctrl
+            .check_active_process_gate_locked(EntryControlPolicy::ManualHot, "manual_cold_post_flush")
+            .expect("live PID tracked mid-flush must trigger ActiveProcessBlocked");
+        match blocked {
+            EntrySwitchOutcome::ActiveProcessBlocked {
+                active_pids,
+                sample_exes,
+                policy,
+            } => {
+                assert_eq!(active_pids, 1);
+                assert!(!sample_exes.is_empty());
+                assert_eq!(policy, EntryControlPolicy::ManualHot);
+            }
+            other => panic!("expected ActiveProcessBlocked, got {:?}", other),
+        }
+        assert!(ctrl.active_pid_blocked());
+        assert_eq!(ctrl.mode(), EntryMode::Hot);
+
+        let _ = fs::remove_dir(&entry_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_startup_scan_existing_process_tracks_pid_filters_ignored_and_keeps_hot() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_entry_startup_scan_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        fs::create_dir_all(&cold_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+        set_junction_target(&entry_dir, &cold_dir).unwrap();
+
+        // Copy lightweight Windows cmd.exe as a fake game and a fake ignored updater.
+        let sys_cmd = Path::new(r"C:\Windows\System32\cmd.exe");
+        let game_exe = cold_dir.join("FakeGame.exe");
+        let upd_exe = cold_dir.join("GameUpdater.exe");
+        fs::copy(sys_cmd, &game_exe).unwrap();
+        fs::copy(sys_cmd, &upd_exe).unwrap();
+
+        // Spawn both BEFORE init_on_startup() (sleeping cleanly via ping loopback).
+        let mut game_child = std::process::Command::new(entry_dir.join("FakeGame.exe"))
+            .args(["/C", "ping -n 6 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let mut upd_child = std::process::Command::new(entry_dir.join("GameUpdater.exe"))
+            .args(["/C", "ping -n 6 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+
+        let mut cfg = EntrySection::default();
+        cfg.default_mode = "cold".to_string();
+        cfg.auto_hot_on_launch = true;
+        cfg.ignore_exes = vec!["*updater*.exe".to_string()];
+
+        let dirty = DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            cfg,
+            dirty,
+            fetch,
+            metrics,
+            None,
+            None,
+        );
+
+        // 1. Cold startup with pre-existing game + updater: tracks ONLY FakeGame, ignores GameUpdater.
+        ctrl.init_on_startup().unwrap();
+        assert_eq!(ctrl.active_pid_count(), 1);
+        assert!(ctrl.telemetry_snapshot().ignored_exe_hits >= 1);
+
+        // 2. Restart with junction left pointing to Hot while FakeGame is still alive:
+        //    init_on_startup MUST preserve Hot instead of yanking it back to Cold.
+        set_junction_target(&entry_dir, &sync_dir).unwrap();
+        ctrl.init_on_startup().unwrap();
+        assert_eq!(ctrl.mode(), EntryMode::Hot);
+        assert_eq!(ctrl.active_pid_count(), 1);
+
+        let _ = game_child.kill();
+        let _ = game_child.wait();
+        let _ = upd_child.kill();
+        let _ = upd_child.wait();
         let _ = fs::remove_dir(&entry_dir);
         let _ = fs::remove_dir_all(&base);
     }
