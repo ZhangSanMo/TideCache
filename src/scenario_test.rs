@@ -128,10 +128,20 @@ fn switch_mode(disc: &InstanceDiscovery, policy: &str, force: bool) -> Result<(u
     send_ipc_post_json(disc, "/api/actions/set-mode", &body)
 }
 
+fn usn_temp_state_file(sync_dir: &Path) -> std::path::PathBuf {
+    let guid = crate::ipc::guid_short_for_sync_root(sync_dir);
+    std::env::temp_dir()
+        .join("TideCache")
+        .join("state")
+        .join(format!("usn_{}.state", guid))
+}
+
 fn prepare_fresh_sandbox(cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) -> Result<()> {
     let _ = unregister_sync_root(sync_dir);
     let _ = fs::remove_dir(entry_dir);
     let _ = fs::remove_dir(sync_dir.join("OldLogs"));
+    let _ = fs::remove_dir(sync_dir.join("DirtyLogs"));
+    let _ = fs::remove_file(usn_temp_state_file(sync_dir));
     let _ = fs::remove_dir_all(sync_dir);
     let _ = fs::remove_dir_all(cold_dir);
     fs::create_dir_all(cold_dir)?;
@@ -143,6 +153,8 @@ fn prepare_fresh_sandbox(cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) -> 
 fn cleanup_sandbox(hdd_sandbox: &Path, cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) {
     let _ = fs::remove_dir(entry_dir);
     let _ = fs::remove_dir(sync_dir.join("OldLogs"));
+    let _ = fs::remove_dir(sync_dir.join("DirtyLogs"));
+    let _ = fs::remove_file(usn_temp_state_file(sync_dir));
     let _ = unregister_sync_root(sync_dir);
     let _ = fs::remove_dir_all(sync_dir);
     let _ = fs::remove_dir_all(cold_dir);
@@ -250,9 +262,13 @@ fn gate1_locked_writeback_deferred(
     let expected_sha = sha256_bytes(&final_expected);
     let in_sync = is_placeholder_in_sync(&session_log_path).unwrap_or(false);
 
-    // 1b: Also verify existing placeholder exclusive append flushes byte-exact after close
+    // 1b: Also verify existing hydrated placeholder exclusive append hits DeferredLocked while
+    //     held open (0 wasted HDD bytes) and flushes byte-exact after close.
     let existing_log_path = sync_dir.join("live_game.log");
     let _ = fs::read(&existing_log_path)?;
+    let pre_1b_snap = get_status(&disc)?;
+    let deferred_before_1b = pre_1b_snap.wb_deferred_locked;
+    let bytes_before_1b = pre_1b_snap.wb_bytes_written;
     let mut existing_expected = init_data.clone();
     {
         let mut f = OpenOptions::new()
@@ -261,16 +277,46 @@ fn gate1_locked_writeback_deferred(
             .share_mode(0)
             .open(&existing_log_path)
             .context("open existing live_game.log exclusively")?;
-        let extra = pattern_bytes(4096, 0x2F);
-        f.write_all(&extra)?;
-        f.flush()?;
-        existing_expected.extend_from_slice(&extra);
+        for round in 0..2u8 {
+            let extra = pattern_bytes(2048, 0x2E + round);
+            f.write_all(&extra)?;
+            f.flush()?;
+            existing_expected.extend_from_slice(&extra);
+            thread::sleep(Duration::from_millis(250));
+        }
+        let dl_1b_lock = Instant::now() + Duration::from_secs(3);
+        let mut snap_1b_lock = get_status(&disc)?;
+        while Instant::now() < dl_1b_lock && snap_1b_lock.wb_deferred_locked <= deferred_before_1b {
+            thread::sleep(Duration::from_millis(100));
+            snap_1b_lock = get_status(&disc)?;
+        }
+        if snap_1b_lock.wb_deferred_locked <= deferred_before_1b {
+            drop(f);
+            let _ = stop_engine(&shutdown, handle);
+            bail!(
+                "1b expected wb_deferred_locked to increment while existing placeholder exclusively locked (before={}, now={})",
+                deferred_before_1b,
+                snap_1b_lock.wb_deferred_locked
+            );
+        }
+        if snap_1b_lock.wb_bytes_written != bytes_before_1b {
+            drop(f);
+            let _ = stop_engine(&shutdown, handle);
+            bail!(
+                "1b expected 0 wasted HDD write bytes while locked (before={}, now={})",
+                bytes_before_1b,
+                snap_1b_lock.wb_bytes_written
+            );
+        }
     }
-    let dl_exist = Instant::now() + Duration::from_secs(4);
+    let dl_exist = Instant::now() + Duration::from_secs(5);
+    let mut post_1b_snap = get_status(&disc)?;
     while Instant::now() < dl_exist
-        && fs::metadata(cold_dir.join("live_game.log"))?.len() != existing_expected.len() as u64
+        && (fs::metadata(cold_dir.join("live_game.log"))?.len() != existing_expected.len() as u64
+            || post_1b_snap.dirty_pending > 0)
     {
         thread::sleep(Duration::from_millis(80));
+        post_1b_snap = get_status(&disc)?;
     }
     let existing_sha_ok =
         sha256_file(&cold_dir.join("live_game.log"))? == sha256_bytes(&existing_expected);
@@ -295,17 +341,17 @@ fn gate1_locked_writeback_deferred(
             existing_expected.len()
         );
     }
-    if final_snap.wb_errors != 0 || final_snap.cold_store_health != "healthy" {
+    if post_1b_snap.wb_errors != 0 || post_1b_snap.cold_store_health != "healthy" {
         bail!(
-            "post-flush unexpected errors/health: wb_errors={}, health={}",
-            final_snap.wb_errors,
-            final_snap.cold_store_health
+            "post-1b unexpected errors/health: wb_errors={}, health={}",
+            post_1b_snap.wb_errors,
+            post_1b_snap.cold_store_health
         );
     }
 
     Ok(format!(
         "deferred_locked={}, wb_completed={}, wb_bytes_written={}, wb_errors=0, health=healthy",
-        final_snap.wb_deferred_locked, final_snap.wb_completed, final_snap.wb_bytes_written
+        post_1b_snap.wb_deferred_locked, post_1b_snap.wb_completed, post_1b_snap.wb_bytes_written
     ))
 }
 
@@ -335,8 +381,18 @@ fn gate2_cold_watcher_self_write_suppressor(
     }
 
     let sync_a = sync_dir.join("hot_a.bin");
-    // Hydrate hot_a.bin
+    let sync_b = sync_dir.join("hot_b.bin");
+    // Hydrate BOTH hot_a.bin AND hot_b.bin so hot_b genuinely holds v1 on SSD before external edit
     let _ = fs::read(&sync_a)?;
+    let _ = fs::read(&sync_b)?;
+    let phys_b_before = get_compressed_file_size(&sync_b)?;
+    if phys_b_before < 64 * 1024 || sha256_file(&sync_b)? != sha256_bytes(&data_b_v1) {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "Gate 2 precondition failed: hot_b.bin not hydrated with v1 on SSD (phys={} B)",
+            phys_b_before
+        );
+    }
 
     // Modify hot_a.bin in Hot mode to trigger writeback -> HDD
     let data_a_v2 = pattern_bytes(128 * 1024, 0x41);
@@ -359,28 +415,32 @@ fn gate2_cold_watcher_self_write_suppressor(
     }
 
     // Immediately inside the 3s SelfWriteSuppressor window, perform external HDD changes in the same directory:
-    // 1) create a brand-new sibling file; 2) modify hot_b.bin directly on cold_store.
+    // 1) create a brand-new sibling file; 2) overwrite already-hydrated hot_b.bin (same 64 KiB size!) directly on cold_store.
     let ext_sibling_data = pattern_bytes(32 * 1024, 0x55);
     let data_b_v2 = pattern_bytes(64 * 1024, 0x56);
     fs::write(cold_dir.join("ext_sibling.bin"), &ext_sibling_data)?;
     fs::write(cold_dir.join("hot_b.bin"), &data_b_v2)?;
 
-    // Wait > 1.5s for ColdStoreWatcher debounce (500ms) + processing
+    // Wait for ColdStoreWatcher debounce (500ms) + processing: both ext_sibling creation AND hot_b invalidation (dehydration -> 0 B)
     let watch_deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < watch_deadline && !sync_dir.join("ext_sibling.bin").exists() {
+    while Instant::now() < watch_deadline
+        && (!sync_dir.join("ext_sibling.bin").exists()
+            || get_compressed_file_size(&sync_b).unwrap_or(1) > 0)
+    {
         thread::sleep(Duration::from_millis(100));
     }
-    // Give a brief settle window so any mistaken echo reconcile would have already happened
+    // Give a brief settle window so any mistaken echo reconcile on hot_a would have already happened
     thread::sleep(Duration::from_millis(700));
 
     let phys_a_after = get_compressed_file_size(&sync_a)?;
+    let phys_b_invalidated = get_compressed_file_size(&sync_b)?;
     let sibling_exists = sync_dir.join("ext_sibling.bin").exists();
     let sibling_sha_ok = if sibling_exists {
         sha256_file(&sync_dir.join("ext_sibling.bin"))? == sha256_bytes(&ext_sibling_data)
     } else {
         false
     };
-    let b_sha_ok = sha256_file(&sync_dir.join("hot_b.bin"))? == sha256_bytes(&data_b_v2);
+    let b_sha_ok = sha256_file(&sync_b)? == sha256_bytes(&data_b_v2);
     let cold_a_ok = sha256_file(&cold_dir.join("hot_a.bin"))? == sha256_bytes(&data_a_v2);
 
     stop_engine(&shutdown, handle)?;
@@ -401,12 +461,16 @@ fn gate2_cold_watcher_self_write_suppressor(
             sibling_sha_ok
         );
     }
-    if !b_sha_ok {
-        bail!("ColdStoreWatcher missed external update to hot_b.bin within suppressor window");
+    if phys_b_invalidated != 0 || !b_sha_ok {
+        bail!(
+            "ColdStoreWatcher missed external update to hydrated hot_b.bin within suppressor window (phys_after_watch={} B, sha_ok={})",
+            phys_b_invalidated,
+            b_sha_ok
+        );
     }
 
     Ok(format!(
-        "hot_a retained {} B (0 echo dehydration); ext_sibling + hot_b_v2 synced cleanly",
+        "hot_a retained {} B (0 echo); hydrated hot_b invalidated to 0 B & re-read v2; ext_sibling synced",
         phys_a_after
     ))
 }
@@ -418,10 +482,14 @@ fn gate3_passthrough_existing_dir_migration(
     sync_dir: &Path,
 ) -> Result<String> {
     prepare_fresh_sandbox(cold_dir, entry_dir, sync_dir)?;
-    // Step 1: Run initially WITHOUT passthrough_dirs so sync_root\OldLogs becomes a real populated dir with placeholders
+    // Step 1: Run initially WITHOUT passthrough_dirs so sync_root\OldLogs and sync_root\DirtyLogs
+    //         become real populated placeholder dirs.
     fs::create_dir_all(cold_dir.join("OldLogs"))?;
+    fs::create_dir_all(cold_dir.join("DirtyLogs"))?;
     let old_log = pattern_bytes(16 * 1024, 0x61);
+    let dirty_base = pattern_bytes(8 * 1024, 0x63);
     fs::write(cold_dir.join("OldLogs").join("preexisting.log"), &old_log)?;
+    fs::write(cold_dir.join("DirtyLogs").join("base.log"), &dirty_base)?;
     sync_placeholders(cold_dir, sync_dir)?;
 
     let cfg1 = make_base_config(entry_dir, cold_dir, sync_dir);
@@ -435,7 +503,7 @@ fn gate3_passthrough_existing_dir_migration(
     let _ = fs::read(sync_dir.join("OldLogs").join("preexisting.log"))?;
     stop_engine(&shutdown1, handle1)?;
 
-    // Step 2: Now user adds "OldLogs" to passthrough_dirs and restarts
+    // Step 2a: User adds clean "OldLogs" to passthrough_dirs and restarts -> must migrate with 0 dirty/wb
     let mut cfg2 = make_base_config(entry_dir, cold_dir, sync_dir);
     cfg2.entry.passthrough_dirs = vec!["OldLogs".to_string()];
     let (shutdown2, _ready2, disc2, handle2) = start_engine(cfg2)?;
@@ -453,24 +521,67 @@ fn gate3_passthrough_existing_dir_migration(
         .map(|t| normalize_win_path(t) == expected_target)
         .unwrap_or(false);
 
-    // Write a new file via entry_dir\OldLogs and verify if it hits cold_store directly with 0 dirty_pending
+    // 3a: Verify preexisting file still readable byte-exact, and new write bypasses directly to cold_store with 0 dirty/wb
+    let preexisting_ok =
+        sha256_file(&entry_dir.join("OldLogs").join("preexisting.log"))? == sha256_bytes(&old_log);
+    let st_before_write = get_status(&disc2)?;
     let new_log = pattern_bytes(8192, 0x62);
     fs::write(entry_dir.join("OldLogs").join("after_passthrough.log"), &new_log)?;
-    let direct_on_cold = cold_dir.join("OldLogs").join("after_passthrough.log").exists();
+    thread::sleep(Duration::from_millis(350));
+    let st_after_write = get_status(&disc2)?;
+    let direct_on_cold = cold_dir.join("OldLogs").join("after_passthrough.log").exists()
+        && sha256_file(&cold_dir.join("OldLogs").join("after_passthrough.log"))?
+            == sha256_bytes(&new_log);
     stop_engine(&shutdown2, handle2)?;
 
     if !is_passthrough_junction {
         bail!(
-            "existing non-empty sync_root\\OldLogs was NOT converted to a passthrough junction (target={:?}, direct_on_cold={})",
+            "3a existing non-empty sync_root\\OldLogs was NOT converted to a passthrough junction (target={:?}, direct_on_cold={})",
             target,
             direct_on_cold
         );
     }
+    if !preexisting_ok {
+        bail!("3a preexisting.log SHA-256 mismatch after passthrough migration");
+    }
     if !direct_on_cold {
-        bail!("write through entry\\OldLogs did not bypass directly to cold_store");
+        bail!("3a write through entry\\OldLogs did not bypass directly to cold_store");
+    }
+    if st_after_write.dirty_pending != 0
+        || st_after_write.wb_completed != st_before_write.wb_completed
+    {
+        bail!(
+            "3a passthrough write unexpectedly triggered writeback (dirty {}->{}, wb {}->{})",
+            st_before_write.dirty_pending,
+            st_after_write.dirty_pending,
+            st_before_write.wb_completed,
+            st_after_write.wb_completed
+        );
     }
 
-    Ok("existing populated OldLogs converted to passthrough junction cleanly".to_string())
+    // Step 2b: Plant an un-flushed (plain, non-placeholder -> NOT_IN_SYNC) file inside sync_root\DirtyLogs
+    //          while engine is stopped, then restart with "DirtyLogs" in passthrough_dirs -> MUST refuse migration!
+    let unsynced_data = pattern_bytes(4096, 0x64);
+    fs::write(sync_dir.join("DirtyLogs").join("unsynced.log"), &unsynced_data)?;
+    let mut cfg3 = make_base_config(entry_dir, cold_dir, sync_dir);
+    cfg3.entry.passthrough_dirs = vec!["OldLogs".to_string(), "DirtyLogs".to_string()];
+    cfg3.writeback.debounce_ms = 60_000;
+    let (shutdown3, _ready3, _disc3, handle3) = start_engine(cfg3)?;
+    let dirty_dir_target = get_junction_target(&sync_dir.join("DirtyLogs")).ok().flatten();
+    let unsynced_preserved = sync_dir.join("DirtyLogs").join("unsynced.log").exists()
+        && sha256_file(&sync_dir.join("DirtyLogs").join("unsynced.log"))?
+            == sha256_bytes(&unsynced_data);
+    stop_engine(&shutdown3, handle3)?;
+
+    if dirty_dir_target.is_some() || !unsynced_preserved {
+        bail!(
+            "3b dirty-refusal guard failed on DirtyLogs (junction={:?}, unsynced_preserved={})",
+            dirty_dir_target,
+            unsynced_preserved
+        );
+    }
+
+    Ok("3a clean OldLogs migrated (0 dirty/wb, preexisting intact); 3b DirtyLogs migration refused & unsynced file preserved".to_string())
 }
 
 /// Gate 4: Phase 11 Foolproofing completion — force=true override + ExternalDrift self-sync.
@@ -565,8 +676,8 @@ fn gate5_waf_and_ram_cache_gate(
     sync_dir: &Path,
 ) -> Result<String> {
     prepare_fresh_sandbox(cold_dir, entry_dir, sync_dir)?;
-    let seq_len = 2 * 1024 * 1024; // 2 MiB (512 x 4 KiB sequential reads)
-    let sparse_len = 512 * 1024;   // 512 KiB (16 x 4 KiB reads spaced 32 KiB apart)
+    let seq_len = 2 * 1024 * 1024;    // 2 MiB (512 x 4 KiB sequential reads)
+    let sparse_len = 1024 * 1024;     // 1 MiB (4 x 4 KiB sparse reads spaced 256 KiB apart -> max 4 x 64 KiB NTFS sparse units)
     let seq_data = pattern_bytes(seq_len, 0x71);
     let sparse_data = pattern_bytes(sparse_len, 0x72);
     fs::write(cold_dir.join("wad_seq.bin"), &seq_data)?;
@@ -599,12 +710,12 @@ fn gate5_waf_and_ram_cache_gate(
         bail!("5a wad_seq.bin SHA-256 mismatch");
     }
 
-    // 5b: 16 x 4 KiB sparse random reads spaced 32 KiB apart (must not snowball)
+    // 5b: 4 x 4 KiB sparse random reads spaced 256 KiB apart (must not snowball)
     {
         let mut f = File::open(sync_dir.join("sparse_4k.bin"))?;
         let mut buf = [0u8; 4096];
-        for i in 0..16usize {
-            let off = i * 32 * 1024;
+        for i in 0..4usize {
+            let off = i * 256 * 1024;
             f.seek(SeekFrom::Start(off as u64))?;
             f.read_exact(&mut buf)?;
             if buf[..] != sparse_data[off..off + 4096] {
@@ -617,19 +728,38 @@ fn gate5_waf_and_ram_cache_gate(
     // Allow any trailing Cache Manager probes to settle
     thread::sleep(Duration::from_millis(300));
     let snap = get_status(&disc)?;
+    let sparse_phys = get_compressed_file_size(&sync_dir.join("sparse_4k.bin"))?;
     stop_engine(&shutdown, handle)?;
+
+    let app_logical_read_bytes = (seq_len + 4 * 4096) as u64;
+    let logical_waf = snap.fetch_xfer_bytes as f64 / app_logical_read_bytes as f64;
+    let sparse_xfer = snap
+        .top_fetch_paths
+        .iter()
+        .find(|p| p.rel_path.eq_ignore_ascii_case("sparse_4k.bin"))
+        .map(|p| p.xfer_bytes)
+        .unwrap_or(0);
 
     if snap.fetch_errors != 0 {
         bail!("fetch_errors={} (expected 0)", snap.fetch_errors);
     }
-    if snap.fetch_waf > 1.50 {
+    if snap.fetch_waf > 1.50 || logical_waf > 1.50 {
         bail!(
-            "WAF regression: fetch_waf={:.2}x > 1.50x (req={} B, xfer={} B, align_pad={} B, ra={} B)",
+            "WAF regression: fetch_waf={:.2}x, logical_waf={:.2}x > 1.50x (app_read={} B, req={} B, xfer={} B, align_pad={} B, ra={} B)",
             snap.fetch_waf,
+            logical_waf,
+            app_logical_read_bytes,
             snap.fetch_req_bytes,
             snap.fetch_xfer_bytes,
             snap.fetch_align_pad_bytes,
             snap.fetch_readahead_bytes
+        );
+    }
+    if sparse_phys > 512 * 1024 || sparse_xfer > 256 * 1024 {
+        bail!(
+            "5b sparse_4k.bin snowballed: phys={} B, xfer={} B on 1 MiB file (only 16 KiB read)",
+            sparse_phys,
+            sparse_xfer
         );
     }
     if snap.ram_cache_hits == 0 {
@@ -640,8 +770,8 @@ fn gate5_waf_and_ram_cache_gate(
     }
 
     Ok(format!(
-        "waf={:.2}x (<=1.50x), ram_hits={}, req={} B, xfer={} B, errors=0",
-        snap.fetch_waf, snap.ram_cache_hits, snap.fetch_req_bytes, snap.fetch_xfer_bytes
+        "waf={:.2}x, logical_waf={:.2}x (<=1.50x), sparse_phys={} B / xfer={} B, ram_hits={}, errors=0",
+        snap.fetch_waf, logical_waf, sparse_phys, sparse_xfer, snap.ram_cache_hits
     ))
 }
 
@@ -693,19 +823,39 @@ fn gate6_truncate_and_zero_byte_lifecycle(
     }
     let dl2 = Instant::now() + Duration::from_secs(4);
     while Instant::now() < dl2
-        && fs::metadata(cold_dir.join("trunc_hot.bin"))?.len() != 0
+        && (fs::metadata(cold_dir.join("trunc_hot.bin"))?.len() != 0
+            || get_status(&disc)?.dirty_pending > 0)
     {
         thread::sleep(Duration::from_millis(80));
     }
-    if fs::metadata(cold_dir.join("trunc_hot.bin"))?.len() != 0 {
+    let hot_zero_in_sync = is_placeholder_in_sync(&sync_hot).unwrap_or(false);
+    let hot_zero_read = fs::read(&sync_hot)?;
+    if fs::metadata(cold_dir.join("trunc_hot.bin"))?.len() != 0
+        || !hot_zero_in_sync
+        || !hot_zero_read.is_empty()
+    {
         let _ = stop_engine(&shutdown, handle);
         bail!(
-            "6a Hot->Cold truncate to 0 B failed (cold len={})",
-            fs::metadata(cold_dir.join("trunc_hot.bin"))?.len()
+            "6a Hot->Cold truncate to 0 B failed (cold_len={}, in_sync={}, read_len={})",
+            fs::metadata(cold_dir.join("trunc_hot.bin"))?.len(),
+            hot_zero_in_sync,
+            hot_zero_read.len()
         );
     }
 
-    // 6b: Switch Cold, truncate trunc_cold.bin on cold_store from 128 KiB -> 4096 B, switch Hot, read back
+    // 6b: Hydrate trunc_cold.bin on SSD FIRST (128 KiB), then switch Cold, truncate on cold_store
+    //     from 128 KiB -> 4096 B, switch Hot, and verify hydrated placeholder shrinks cleanly to 4096 B.
+    let sync_cold = sync_dir.join("trunc_cold.bin");
+    let _ = fs::read(&sync_cold)?;
+    let phys_cold_pre = get_compressed_file_size(&sync_cold)?;
+    if phys_cold_pre < 128 * 1024 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "6b precondition failed: trunc_cold.bin not hydrated before Cold truncate (phys={} B)",
+            phys_cold_pre
+        );
+    }
+
     let (c_cold, b_cold) = switch_mode(&disc, "manual_cold", false)?;
     if c_cold != 200 {
         let _ = stop_engine(&shutdown, handle);
@@ -722,18 +872,23 @@ fn gate6_truncate_and_zero_byte_lifecycle(
         let _ = stop_engine(&shutdown, handle);
         bail!("6b second ManualHot failed: HTTP {} {}", c_hot2, b_hot2);
     }
-    let read_res = fs::read(sync_dir.join("trunc_cold.bin"));
+    let sync_cold_len = fs::metadata(&sync_cold)?.len();
+    let read_res = fs::read(&sync_cold);
     stop_engine(&shutdown, handle)?;
     let read_back = read_res?;
 
-    if read_back.len() != 4096 || sha256_bytes(&read_back) != sha256_bytes(&full_cold[..4096]) {
+    if sync_cold_len != 4096
+        || read_back.len() != 4096
+        || sha256_bytes(&read_back) != sha256_bytes(&full_cold[..4096])
+    {
         bail!(
-            "6b Cold->Hot truncated file mismatch (len={}, expected 4096)",
+            "6b Cold->Hot hydrated truncated file mismatch (meta_len={}, read_len={}, expected 4096)",
+            sync_cold_len,
             read_back.len()
         );
     }
 
-    Ok("6a Hot truncate 128K->4K->0B synced; 6b Cold truncate 128K->4K aligned cleanly".to_string())
+    Ok("6a Hot truncate 128K->4K->0B InSync; 6b hydrated Cold truncate 128K->4K aligned cleanly".to_string())
 }
 
 /// Gate 7: `use_usn_sync = true` alignment path + orphaned `.tidecache.tmp` isolation on restart.
@@ -750,42 +905,61 @@ fn gate7_usn_sync_and_orphan_tmp_isolation(
     fs::write(cold_dir.join(".usn_base.bin.tidecache.tmp"), &tmp_garbage)?;
     sync_placeholders(cold_dir, sync_dir)?;
 
-    let mut cfg = make_base_config(entry_dir, cold_dir, sync_dir);
-    cfg.entry.use_usn_sync = true;
-    let (shutdown, _ready, disc, handle) = start_engine(cfg)?;
+    // Run 1: First Cold -> Hot (establishes USN cursor on disk & aligns, isolating orphan .tidecache.tmp)
+    let mut cfg1 = make_base_config(entry_dir, cold_dir, sync_dir);
+    cfg1.entry.use_usn_sync = true;
+    let (shutdown1, _ready1, disc1, handle1) = start_engine(cfg1)?;
 
-    // First Cold -> Hot (establishes USN cursor & aligns)
-    let (c1, b1) = switch_mode(&disc, "manual_hot", false)?;
+    let (c1, b1) = switch_mode(&disc1, "manual_hot", false)?;
     if c1 != 200 {
-        let _ = stop_engine(&shutdown, handle);
+        let _ = stop_engine(&shutdown1, handle1);
         bail!("7 first ManualHot failed: HTTP {} {}", c1, b1);
     }
+    let st1 = get_status(&disc1)?;
     if sync_dir.join(".usn_base.bin.tidecache.tmp").exists() {
-        let _ = stop_engine(&shutdown, handle);
+        let _ = stop_engine(&shutdown1, handle1);
         bail!("7b orphan .tidecache.tmp leaked into sync_root as a placeholder!");
     }
     let read_base = fs::read(sync_dir.join("usn_base.bin"))?;
     if sha256_bytes(&read_base) != sha256_bytes(&base_data) {
-        let _ = stop_engine(&shutdown, handle);
+        let _ = stop_engine(&shutdown1, handle1);
         bail!("7b usn_base.bin corrupted by orphan .tidecache.tmp");
     }
+    // Cleanly stop engine (returns to Cold) so Run 2 starts with `needs_startup_reconcile = true`
+    stop_engine(&shutdown1, handle1)?;
 
-    // Flip Cold -> no changes -> Hot (USN fast-skip path)
-    let (c2, b2) = switch_mode(&disc, "manual_cold", false)?;
+    // Run 2: Restart with 0 HDD changes -> Cold -> Hot MUST enter `run_alignment_reconcile_locked`
+    //        and exercise the USN Journal check (fast-skipping full reconcile when elevated/USN active).
+    let mut cfg2 = make_base_config(entry_dir, cold_dir, sync_dir);
+    cfg2.entry.use_usn_sync = true;
+    let (shutdown2, _ready2, disc2, handle2) = start_engine(cfg2)?;
+    let (c2, b2) = switch_mode(&disc2, "manual_hot", false)?;
     if c2 != 200 {
-        let _ = stop_engine(&shutdown, handle);
-        bail!("7 ManualCold (no-change) failed: HTTP {} {}", c2, b2);
+        let _ = stop_engine(&shutdown2, handle2);
+        bail!("7 Run 2 ManualHot (USN fast-skip) failed: HTTP {} {}", c2, b2);
     }
-    let (c3, b3) = switch_mode(&disc, "manual_hot", false)?;
-    if c3 != 200 {
-        let _ = stop_engine(&shutdown, handle);
-        bail!("7 ManualHot (no-change USN fast-skip) failed: HTTP {} {}", c3, b3);
+    let st2 = get_status(&disc2)?;
+    if st1.entry_usn_checked_count == 0 || st2.entry_usn_checked_count == 0 {
+        let _ = stop_engine(&shutdown2, handle2);
+        bail!(
+            "7a USN Journal was NEVER queried (run1_checked={}, run2_checked={}) — check usn_state_file or admin elevation",
+            st1.entry_usn_checked_count,
+            st2.entry_usn_checked_count
+        );
+    }
+    if st2.entry_usn_fast_skip_count == 0 || st2.last_reconcile.is_some() {
+        let _ = stop_engine(&shutdown2, handle2);
+        bail!(
+            "7a USN fast-skip did NOT skip reconcile on 0-change restart (fast_skip={}, last_reconcile={:?})",
+            st2.entry_usn_fast_skip_count,
+            st2.last_reconcile
+        );
     }
 
-    // Flip Cold -> modify & add on cold_store -> Hot (USN change detection path)
-    let (c4, b4) = switch_mode(&disc, "manual_cold", false)?;
+    // Flip Cold -> modify & add on cold_store -> Hot (USN MUST detect changes & run reconcile!)
+    let (c4, b4) = switch_mode(&disc2, "manual_cold", false)?;
     if c4 != 200 {
-        let _ = stop_engine(&shutdown, handle);
+        let _ = stop_engine(&shutdown2, handle2);
         bail!("7 second ManualCold failed: HTTP {} {}", c4, b4);
     }
     let updated_data = pattern_bytes(48 * 1024, 0x92);
@@ -793,15 +967,19 @@ fn gate7_usn_sync_and_orphan_tmp_isolation(
     fs::write(cold_dir.join("usn_base.bin"), &updated_data)?;
     fs::write(cold_dir.join("usn_added.bin"), &added_data)?;
 
-    let (c5, b5) = switch_mode(&disc, "manual_hot", false)?;
+    let (c5, b5) = switch_mode(&disc2, "manual_hot", false)?;
     if c5 != 200 {
-        let _ = stop_engine(&shutdown, handle);
+        let _ = stop_engine(&shutdown2, handle2);
         bail!("7 ManualHot (after Cold edits under USN) failed: HTTP {} {}", c5, b5);
     }
+    let st3 = get_status(&disc2)?;
     let read_upd = fs::read(sync_dir.join("usn_base.bin"))?;
     let read_add = fs::read(sync_dir.join("usn_added.bin"))?;
-    stop_engine(&shutdown, handle)?;
+    stop_engine(&shutdown2, handle2)?;
 
+    if st3.last_reconcile.is_none() {
+        bail!("7a USN falsely skipped reconcile after Cold edits!");
+    }
     if sha256_bytes(&read_upd) != sha256_bytes(&updated_data) {
         bail!("7a USN sync missed updated usn_base.bin");
     }
@@ -809,7 +987,10 @@ fn gate7_usn_sync_and_orphan_tmp_isolation(
         bail!("7a USN sync missed newly added usn_added.bin");
     }
 
-    Ok("7a USN fast-skip + edit/add detection OK; 7b orphan .tidecache.tmp isolated".to_string())
+    Ok(format!(
+        "7a USN verified (checked={}, fast_skip={}, edits reconciled); 7b orphan .tidecache.tmp isolated",
+        st3.entry_usn_checked_count, st3.entry_usn_fast_skip_count
+    ))
 }
 
 /// Gate 8: Real small-VHDX `disk_guard` low-space emergency breaking through TBW Hard freeze,
@@ -836,15 +1017,17 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
         );
     }
 
-    let sz = 2 * 1024 * 1024usize; // 2 MiB each
-    let data_a = pattern_bytes(sz, 0xA1);
-    let data_b = pattern_bytes(sz, 0xA2);
+    // Use 3 x 2 MiB files (6 MiB total -> disk_guard target low_bytes = 3 MiB).
+    // Hydrate `pinned.pin` and `dirty_edit.bin` FIRST (oldest last_access!) and `normal_a.bin` LAST:
+    // even after evicting `normal_a.bin` (2 MiB), remaining physical = 4 MiB > 3 MiB, so eviction
+    // MUST explicitly confront and skip both `[pin]` and `dirty` rather than stopping early!
+    let sz = 2 * 1024 * 1024usize;
     let data_pin = pattern_bytes(sz, 0xA3);
     let data_dirty = pattern_bytes(sz, 0xA4);
-    fs::write(cold_dir.join("normal_a.bin"), &data_a)?;
-    fs::write(cold_dir.join("normal_b.bin"), &data_b)?;
+    let data_a = pattern_bytes(sz, 0xA1);
     fs::write(cold_dir.join("pinned.pin"), &data_pin)?;
     fs::write(cold_dir.join("dirty_edit.bin"), &data_dirty)?;
+    fs::write(cold_dir.join("normal_a.bin"), &data_a)?;
     sync_placeholders(cold_dir, vhdx_sync_dir)?;
 
     let rules_path = cold_dir
@@ -855,11 +1038,11 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
 
     let mut cfg = make_base_config(entry_dir, cold_dir, vhdx_sync_dir);
     cfg.mount.rules_file = Some(rules_path.clone());
-    cfg.cache.max_cache_mb = 500; // Way above 8 MiB so normal watermark NEVER triggers
+    cfg.cache.max_cache_mb = 500; // Way above 6 MiB so normal watermark NEVER triggers
     cfg.cache.high_watermark = 85;
     cfg.cache.low_watermark = 50;
     cfg.cache.min_residency_secs = 3600; // 1h residency lock
-    cfg.tbw.daily_budget_mb = 1; // 1 MiB budget -> hydrating 8 MiB enters TBW Hard freeze!
+    cfg.tbw.daily_budget_mb = 1; // 1 MiB budget -> hydrating 6 MiB enters TBW Hard freeze!
     cfg.writeback.debounce_ms = 60_000; // Keep dirty_edit.bin dirty during eviction check
 
     let (shutdown, _ready, disc, handle) = start_engine(cfg)?;
@@ -870,11 +1053,12 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
         bail!("ManualHot failed: HTTP {} {}", c_hot, b_hot);
     }
 
-    // Hydrate all 4 files (8 MiB total) -> triggers TBW Hard freeze
-    let _ = fs::read(vhdx_sync_dir.join("normal_a.bin"))?;
-    let _ = fs::read(vhdx_sync_dir.join("normal_b.bin"))?;
+    // Hydrate pinned & dirty FIRST (oldest last_access), normal_a LAST -> triggers TBW Hard freeze
     let _ = fs::read(vhdx_sync_dir.join("pinned.pin"))?;
+    thread::sleep(Duration::from_millis(30));
     let _ = fs::read(vhdx_sync_dir.join("dirty_edit.bin"))?;
+    thread::sleep(Duration::from_millis(30));
+    let _ = fs::read(vhdx_sync_dir.join("normal_a.bin"))?;
 
     // Mutate dirty_edit.bin so it becomes NOT_IN_SYNC dirty
     {
@@ -888,10 +1072,16 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     thread::sleep(Duration::from_millis(250));
 
     let st_hard = get_status(&disc)?;
+    let dirty_is_unsync = !is_placeholder_in_sync(&vhdx_sync_dir.join("dirty_edit.bin")).unwrap_or(true);
     if st_hard.tbw_level != "hard" {
         let _ = stop_engine(&shutdown, handle);
         let _ = fs::remove_file(&rules_path);
         bail!("expected tbw_level == hard, got {}", st_hard.tbw_level);
+    }
+    if st_hard.dirty_pending == 0 && !dirty_is_unsync {
+        let _ = stop_engine(&shutdown, handle);
+        let _ = fs::remove_file(&rules_path);
+        bail!("Gate 8 precondition failed: dirty_edit.bin is neither dirty_pending nor NOT_IN_SYNC");
     }
 
     // Step 1: With plenty of free space (> 5%), trigger evict -> MUST evict 0 files
@@ -903,15 +1093,13 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     }
     thread::sleep(Duration::from_millis(600));
     let phys_a_before = get_compressed_file_size(&vhdx_sync_dir.join("normal_a.bin"))?;
-    let phys_b_before = get_compressed_file_size(&vhdx_sync_dir.join("normal_b.bin"))?;
-    if phys_a_before < sz as u64 || phys_b_before < sz as u64 {
+    if phys_a_before < sz as u64 {
         let _ = stop_engine(&shutdown, handle);
         let _ = fs::remove_file(&rules_path);
         bail!(
-            "premature eviction while VHDX had plenty of free space (free={} MiB, a={}, b={})",
+            "premature eviction while VHDX had plenty of free space (free={} MiB, a={})",
             free_init / (1024 * 1024),
-            phys_a_before,
-            phys_b_before
+            phys_a_before
         );
     }
 
@@ -948,11 +1136,9 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     }
     let dl = Instant::now() + Duration::from_secs(5);
     let mut phys_a_after = get_compressed_file_size(&vhdx_sync_dir.join("normal_a.bin"))?;
-    let mut phys_b_after = get_compressed_file_size(&vhdx_sync_dir.join("normal_b.bin"))?;
-    while Instant::now() < dl && phys_a_after > 0 && phys_b_after > 0 {
+    while Instant::now() < dl && phys_a_after > 0 {
         thread::sleep(Duration::from_millis(100));
         phys_a_after = get_compressed_file_size(&vhdx_sync_dir.join("normal_a.bin"))?;
-        phys_b_after = get_compressed_file_size(&vhdx_sync_dir.join("normal_b.bin"))?;
     }
     let phys_pin_after = get_compressed_file_size(&vhdx_sync_dir.join("pinned.pin"))?;
     let phys_dirty_after = get_compressed_file_size(&vhdx_sync_dir.join("dirty_edit.bin"))?;
@@ -961,8 +1147,6 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     let _ = fs::remove_file(&balloon_path);
     let rehyd_ok = if phys_a_after == 0 {
         sha256_file(&vhdx_sync_dir.join("normal_a.bin"))? == sha256_bytes(&data_a)
-    } else if phys_b_after == 0 {
-        sha256_file(&vhdx_sync_dir.join("normal_b.bin"))? == sha256_bytes(&data_b)
     } else {
         false
     };
@@ -972,11 +1156,10 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     let _ = unregister_sync_root(vhdx_sync_dir);
     let _ = fs::remove_dir_all(vhdx_sync_dir);
 
-    if phys_a_after > 0 && phys_b_after > 0 {
+    if phys_a_after > 0 {
         bail!(
-            "disk_guard failed to break TBW Hard freeze (normal_a={}, normal_b={})",
-            phys_a_after,
-            phys_b_after
+            "disk_guard failed to break TBW Hard freeze (normal_a={})",
+            phys_a_after
         );
     }
     if phys_pin_after < sz as u64 {
@@ -990,10 +1173,8 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     }
 
     Ok(format!(
-        "VHDX {} MiB <5% broke TBW Hard freeze (a={} B, b={} B); pinned={} B & dirty={} B protected; re-hydration SHA OK",
+        "VHDX {} MiB <5% broke TBW Hard (normal_a=0 B); oldest pinned={} B & dirty={} B actively protected; re-hydration SHA OK",
         total_now / (1024 * 1024),
-        phys_a_after,
-        phys_b_after,
         phys_pin_after,
         phys_dirty_after
     ))
@@ -1008,7 +1189,9 @@ fn gate9_hard_kill_hot_dirty_and_tmp_recovery(
 ) -> Result<String> {
     prepare_fresh_sandbox(cold_dir, entry_dir, sync_dir)?;
     let survivor_data = pattern_bytes(64 * 1024, 0xC1);
+    let existing_v1 = pattern_bytes(32 * 1024, 0xC3);
     fs::write(cold_dir.join("survivor.bin"), &survivor_data)?;
+    fs::write(cold_dir.join("existing_dirty.bin"), &existing_v1)?;
     sync_placeholders(cold_dir, sync_dir)?;
 
     let sandbox_parent = cold_dir.parent().unwrap_or(cold_dir);
@@ -1066,19 +1249,34 @@ enable_file_logging = false
         bail!("Gate 9 child mount did not enter Hot mode in time");
     }
 
-    // Hydrate survivor.bin, write un-flushed dirty file, and plant orphan .tidecache.tmp on cold_store
+    // Hydrate survivor.bin & existing_dirty.bin, write BOTH a new un-flushed dirty file AND an
+    // in-place edit to existing_dirty.bin, and plant orphan .tidecache.tmp on cold_store.
     let _ = fs::read(entry_dir.join("survivor.bin"))?;
+    let _ = fs::read(entry_dir.join("existing_dirty.bin"))?;
     let dirty_payload = pattern_bytes(32 * 1024, 0xC2);
+    let mut existing_v2 = existing_v1.clone();
+    let patch_head = pattern_bytes(4096, 0xC4);
+    existing_v2[..4096].copy_from_slice(&patch_head);
     fs::write(entry_dir.join("crash_dirty.sav"), &dirty_payload)?;
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .open(entry_dir.join("existing_dirty.bin"))?;
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(&patch_head)?;
+        f.flush()?;
+    }
     fs::write(cold_dir.join(".survivor.bin.tidecache.tmp"), &pattern_bytes(8192, 0xEE))?;
     thread::sleep(Duration::from_millis(200));
 
-    // Confirm dirty file has NOT flushed yet (debounce is 60s), then hard-kill child!
-    if cold_dir.join("crash_dirty.sav").exists() {
+    // Confirm neither dirty file has flushed yet (debounce is 60s), then hard-kill child!
+    if cold_dir.join("crash_dirty.sav").exists()
+        || sha256_file(&cold_dir.join("existing_dirty.bin"))? != sha256_bytes(&existing_v1)
+    {
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_file(&cfg_path);
-        bail!("Gate 9 precondition failed: crash_dirty.sav flushed before kill");
+        bail!("Gate 9 precondition failed: dirty file flushed before kill");
     }
     child.kill().context("TerminateProcess on child mount")?;
     let _ = child.wait();
@@ -1090,7 +1288,7 @@ enable_file_logging = false
         bail!("expected stale Hot junction after hard-kill, got {:?}", stale_target);
     }
 
-    // Restart engine in default_mode = "cold" -> must rescue crash_dirty.sav & self-heal to Cold!
+    // Restart engine in default_mode = "cold" -> must rescue BOTH dirty files & self-heal to Cold!
     let mut cfg_rec = make_base_config(entry_dir, cold_dir, sync_dir);
     cfg_rec.entry.default_mode = "cold".to_string();
     cfg_rec.writeback.debounce_ms = 200;
@@ -1104,6 +1302,13 @@ enable_file_logging = false
     } else {
         false
     };
+    let existing_rescued_ok =
+        sha256_file(&cold_dir.join("existing_dirty.bin"))? == sha256_bytes(&existing_v2);
+
+    // Now flip Cold -> Hot so pre-Hot alignment reconcile ACTUALLY scans cold_dir containing
+    // `.survivor.bin.tidecache.tmp`, proving orphan .tmp is truly filtered during reconcile!
+    let (c_hot_after, b_hot_after) = switch_mode(&disc, "manual_hot", false)?;
+    let st_hot = get_status(&disc)?;
     let tmp_leaked = sync_dir.join(".survivor.bin.tidecache.tmp").exists();
     let survivor_ok = sha256_file(&cold_dir.join("survivor.bin"))? == sha256_bytes(&survivor_data);
     stop_engine(&shutdown, handle)?;
@@ -1122,6 +1327,17 @@ enable_file_logging = false
             rescued_sha_ok
         );
     }
+    if !existing_rescued_ok {
+        bail!("un-flushed in-place edit on existing_dirty.bin was NOT rescued to cold_store");
+    }
+    if c_hot_after != 200 || st_hot.last_reconcile.is_none() {
+        bail!(
+            "post-recovery Cold->Hot reconcile did not run (HTTP {} {}, last_reconcile={:?})",
+            c_hot_after,
+            b_hot_after,
+            st_hot.last_reconcile
+        );
+    }
     if tmp_leaked || !survivor_ok {
         bail!(
             "orphan .tidecache.tmp leaked or corrupted survivor (leaked={}, survivor_ok={})",
@@ -1130,7 +1346,7 @@ enable_file_logging = false
         );
     }
 
-    Ok("hard-kill in Hot mode: crash_dirty.sav rescued SHA-256 exact, Hot->Cold self-healed, .tmp isolated".to_string())
+    Ok("hard-kill in Hot mode: new + existing dirty rescued SHA-256 exact, Hot->Cold self-healed, post-reconcile .tmp isolated".to_string())
 }
 
 pub fn run_scenario_test(

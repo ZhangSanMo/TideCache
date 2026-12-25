@@ -175,6 +175,10 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub entry_ignored_exe_hits: u64,
     #[serde(default)]
+    pub entry_usn_checked_count: u64,
+    #[serde(default)]
+    pub entry_usn_fast_skip_count: u64,
+    #[serde(default)]
     pub entry_last_switch_ms: u64,
     #[serde(default)]
     pub entry_last_trigger: Option<String>,
@@ -1179,6 +1183,8 @@ mod tests {
                 entry_manual_cold_count: 0,
                 entry_dirty_block_count: 0,
                 entry_ignored_exe_hits: 0,
+                entry_usn_checked_count: 0,
+                entry_usn_fast_skip_count: 0,
                 entry_last_switch_ms: 0,
                 entry_last_trigger: None,
                 entry_switching: String::new(),

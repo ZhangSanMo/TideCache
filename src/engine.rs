@@ -349,6 +349,16 @@ impl StatusProvider for EngineStatusProvider {
                 .as_ref()
                 .map(|e| e.telemetry_snapshot().ignored_exe_hits)
                 .unwrap_or(0),
+            entry_usn_checked_count: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().usn_checked_count)
+                .unwrap_or(0),
+            entry_usn_fast_skip_count: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().usn_fast_skip_count)
+                .unwrap_or(0),
             entry_last_switch_ms: self
                 .entry_controller
                 .as_ref()
@@ -550,6 +560,10 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 .unwrap_or_else(std::env::temp_dir)
                 .join("TideCache")
                 .join("state");
+            let guid = crate::ipc::guid_short_for_sync_root(&sync_root);
+            Some(base.join(format!("usn_{}.state", guid)))
+        } else if cfg.entry.use_usn_sync {
+            let base = std::env::temp_dir().join("TideCache").join("state");
             let guid = crate::ipc::guid_short_for_sync_root(&sync_root);
             Some(base.join(format!("usn_{}.state", guid)))
         } else {

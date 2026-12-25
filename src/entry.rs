@@ -894,6 +894,57 @@ fn check_usn_journal_no_changes(cold_store: &Path, state_file: &Path) -> Option<
     Some(no_changes)
 }
 
+/// Snapshot the current volume `NextUsn` into `state_file` without running a diff.
+/// Called after `Hot -> Cold` junction flips so TideCache's own `FSCTL_SET_REPARSE_POINT`
+/// on `entry_path` (which shares the HDD volume with `cold_store`) does not immediately
+/// invalidate the saved USN cursor on the very next `Cold -> Hot` switch.
+fn snapshot_usn_cursor(cold_store: &Path, state_file: &Path) {
+    let Some(vol_path) = drive_volume_device_path(cold_store) else {
+        return;
+    };
+    let wide = to_wide_path(Path::new(&vol_path));
+    let Ok(handle) = (unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            FILE_GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            Default::default(),
+            None,
+        )
+    }) else {
+        return;
+    };
+    let mut jd = USN_JOURNAL_DATA_V0::default();
+    let mut bytes_ret = 0u32;
+    let q_ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_QUERY_USN_JOURNAL,
+            None,
+            0,
+            Some(&mut jd as *mut _ as *mut _),
+            std::mem::size_of::<USN_JOURNAL_DATA_V0>() as u32,
+            Some(&mut bytes_ret),
+            None,
+        )
+        .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if q_ok {
+        save_usn_cursor(
+            state_file,
+            UsnCursor {
+                journal_id: jd.UsnJournalID,
+                next_usn: jd.NextUsn,
+            },
+        );
+    }
+}
+
 /// Mutable arbitration state protected by a single leaf mutex (never held across I/O).
 struct EntryArbState {
     policy: EntryControlPolicy,
@@ -913,6 +964,8 @@ pub struct EntryTelemetrySnapshot {
     pub manual_cold_count: u64,
     pub dirty_block_count: u64,
     pub ignored_exe_hits: u64,
+    pub usn_checked_count: u64,
+    pub usn_fast_skip_count: u64,
     pub last_switch_ms: u64,
     pub last_trigger: Option<String>,
 }
@@ -969,6 +1022,8 @@ pub struct EntryController {
     manual_cold_count: AtomicU64,
     dirty_block_count: AtomicU64,
     ignored_exe_hits: AtomicU64,
+    usn_checked_count: AtomicU64,
+    usn_fast_skip_count: AtomicU64,
     last_switch_ms: AtomicU64,
     last_trigger: Mutex<Option<String>>,
     last_switch_error: Mutex<Option<String>>,
@@ -1027,6 +1082,8 @@ impl EntryController {
             manual_cold_count: AtomicU64::new(0),
             dirty_block_count: AtomicU64::new(0),
             ignored_exe_hits: AtomicU64::new(0),
+            usn_checked_count: AtomicU64::new(0),
+            usn_fast_skip_count: AtomicU64::new(0),
             last_switch_ms: AtomicU64::new(0),
             last_trigger: Mutex::new(None),
             last_switch_error: Mutex::new(None),
@@ -1047,6 +1104,8 @@ impl EntryController {
             manual_cold_count: self.manual_cold_count.load(Ordering::Relaxed),
             dirty_block_count: self.dirty_block_count.load(Ordering::Relaxed),
             ignored_exe_hits: self.ignored_exe_hits.load(Ordering::Relaxed),
+            usn_checked_count: self.usn_checked_count.load(Ordering::Relaxed),
+            usn_fast_skip_count: self.usn_fast_skip_count.load(Ordering::Relaxed),
             last_switch_ms: self.last_switch_ms.load(Ordering::Relaxed),
             last_trigger: self
                 .last_trigger
@@ -1457,9 +1516,13 @@ impl EntryController {
         }
         if cfg.use_usn_sync {
             if let Some(ref usn_path) = self.usn_state_file {
-                if let Some(true) = check_usn_journal_no_changes(&self.cold_store, usn_path) {
-                    crate::tc_info!("ENTRY", "USN Journal confirmed 0 HDD changes; skipped reconcile");
-                    return Ok(false);
+                if let Some(no_changes) = check_usn_journal_no_changes(&self.cold_store, usn_path) {
+                    self.usn_checked_count.fetch_add(1, Ordering::Relaxed);
+                    if no_changes {
+                        self.usn_fast_skip_count.fetch_add(1, Ordering::Relaxed);
+                        crate::tc_info!("ENTRY", "USN Journal confirmed 0 HDD changes; skipped reconcile");
+                        return Ok(false);
+                    }
                 }
             }
         }
@@ -1570,6 +1633,14 @@ impl EntryController {
         set_junction_target(&self.entry_path, &self.cold_store)?;
         self.mode.store(EntryMode::Cold as u8, Ordering::Release);
         self.clear_switch_block_state();
+        if self.config_snapshot().use_usn_sync
+            && !self.needs_startup_reconcile.load(Ordering::Acquire)
+            && !self.cold_changes_pending.load(Ordering::Acquire)
+        {
+            if let Some(ref usn_path) = self.usn_state_file {
+                snapshot_usn_cursor(&self.cold_store, usn_path);
+            }
+        }
         Ok(())
     }
 

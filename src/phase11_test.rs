@@ -309,24 +309,26 @@ fn run_gates(cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) -> Result<()> {
         bail!("Gate 1 FAIL: passthrough_dirs write did not land directly on HDD");
     }
 
-    // 4-thread concurrent reads during 20 rapid Cold <-> Hot flips -> 0 errors
+    // 4-thread concurrent reads during 20 rapid Cold <-> Hot flips -> 0 errors & byte-exact content
     let stop_readers = Arc::new(AtomicBool::new(false));
     let read_errs = Arc::new(AtomicUsize::new(0));
     let read_ok = Arc::new(AtomicUsize::new(0));
+    let expected_head = Arc::new(data_a[..4096].to_vec());
     let mut readers = Vec::new();
     for _ in 0..4 {
         let sr = Arc::clone(&stop_readers);
         let re = Arc::clone(&read_errs);
         let ro = Arc::clone(&read_ok);
+        let exp = Arc::clone(&expected_head);
         let target_file = entry_dir.join("file_a.bin");
         readers.push(thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while !sr.load(Ordering::Relaxed) {
                 match File::open(&target_file).and_then(|mut f| f.read_exact(&mut buf)) {
-                    Ok(()) => {
+                    Ok(()) if buf[..] == exp[..] => {
                         ro.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(_) => {
+                    _ => {
                         re.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -621,26 +623,30 @@ fn run_gates(cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) -> Result<()> {
         );
     }
 
-    // Verify `tidecache-cli launch --entry <entry_dir> -- cmd /c exit 0` flips to Hot before child runs
-    let launch_st = std::process::Command::new(&self_exe)
+    // Verify `tidecache-cli launch` flips to Hot BEFORE child runs AND keeps Hot via track-pid
+    // for a non-GUI child running longer than auto_cold_delay_secs (2s).
+    let mut launch_child = std::process::Command::new(&self_exe)
         .arg("launch")
         .arg("--entry")
         .arg(entry_dir)
         .arg("--")
-        .args(["cmd", "/c", "exit", "0"])
-        .status()?;
+        .args(["cmd", "/c", "ping -n 4 127.0.0.1 >nul"])
+        .spawn()?;
+    thread::sleep(Duration::from_millis(2400));
+    let st_during_launch = get_status(&disc3)?;
+    let launch_st = launch_child.wait()?;
     if !launch_st.success() {
         bail!("Gate 5 FAIL: tidecache-cli launch exited with {:?}", launch_st);
     }
-    let st_after_launch = get_status(&disc3)?;
-    if st_after_launch.entry_mode != "hot" {
+    if st_during_launch.entry_mode != "hot" || st_during_launch.entry_active_pids == 0 {
         bail!(
-            "Gate 5 FAIL: expected entry_mode=hot after `tidecache-cli launch`, got {}",
-            st_after_launch.entry_mode
+            "Gate 5 FAIL: expected entry_mode=hot & active_pids>=1 during `tidecache-cli launch` (mode={}, active_pids={})",
+            st_during_launch.entry_mode,
+            st_during_launch.entry_active_pids
         );
     }
     stop_engine(&shutdown3, handle3)?;
-    println!("[P11 Gate 5] PASS (stale Hot junction self-healed to Cold; `tidecache-cli launch` flipped Hot cleanly)");
+    println!("[P11 Gate 5] PASS (stale Hot junction self-healed to Cold; `tidecache-cli launch` held Hot + track-pid across non-GUI child)");
 
     // =========================================================================
     // GATE 6: Cold/Hot Foolproofing E2E (Active-Process Soft-Gate + Overflow Dirty Rescue)

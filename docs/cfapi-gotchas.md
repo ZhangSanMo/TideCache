@@ -78,6 +78,7 @@ Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyCo
 - Applying `FSCTL_SET_REPARSE_POINT` directly to an existing CFAPI placeholder directory inside `sync_root` (e.g. adding a previously synced subfolder to `passthrough_dirs`) fails with `ERROR_CLOUD_FILE_ACCESS_DENIED (0x8007018B)` or `ERROR_DIR_NOT_EMPTY`. Always verify zero `NOT_IN_SYNC` dirty files inside the subtree (`find_first_dirty_file_in_dir`) before calling `fs::remove_dir_all` and creating the clean passthrough junction; refuse migration if any dirty file exists.
 - `SetWinEventHook(EVENT_OBJECT_CREATE)` runs under standard-user privileges with `0%` idle CPU via `MsgWaitForMultipleObjects`; normalize both exe paths and roots (strip `\\?\`, lowercase) before containment checks.
 - On `Hot → Cold`, if `DirtyTracker.watcher_overflows` increased since the last transition, run `scan_dirty_placeholders` before checking `pending_len() == 0` so missed `ReadDirectoryChangesW` `NOT_IN_SYNC` files are rescued to `cold_store` prior to flipping Cold.
+- **USN Journal self-invalidation on same-volume `entry_path`**: Because `entry_path` and `cold_store` share the HDD NTFS volume, calling `FSCTL_SET_REPARSE_POINT` during `Hot → Cold` advances the volume's `NextUsn`. Always call `snapshot_usn_cursor` *after* `flip_to_cold_locked` finishes updating the junction (when `!needs_startup_reconcile && !cold_changes_pending`) so the next `Cold → Hot` restart can genuinely hit O(1) `usn_fast_skip`.
 
 ## GNU toolchain (`x86_64-pc-windows-gnu`) & Cargo dependencies
 
