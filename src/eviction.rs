@@ -61,19 +61,30 @@ pub fn query_volume_space(path: &Path) -> Option<(u64, u64)> {
     }
 }
 
-/// Returns true if the physical SSD volume is critically low on free space
-/// (< 5% of total volume or < 10 GiB, ignoring tiny < 20 GiB virtual/test disks).
-pub fn is_volume_critically_low(path: &Path) -> bool {
-    const MIN_REAL_VOLUME_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+/// Pure threshold helper for `is_volume_critically_low`:
+/// - Volumes >= 20 GiB: critical when free < max(5% of total, 10 GiB).
+/// - Smaller dedicated cache partitions / VHDX volumes (< 20 GiB): critical when free < 5% of total.
+pub fn is_space_critically_low(free: u64, total: u64) -> bool {
+    const LARGE_VOLUME_BYTES: u64 = 20 * 1024 * 1024 * 1024;
     const MIN_FREE_FLOOR_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+    if total == 0 {
+        return false;
+    }
+    let threshold = if total >= LARGE_VOLUME_BYTES {
+        (total / 20).max(MIN_FREE_FLOOR_BYTES)
+    } else {
+        (total / 20).max(1)
+    };
+    free < threshold
+}
+
+/// Returns true if the physical SSD volume is critically low on free space
+/// (< 5% of total volume, or < 10 GiB on volumes >= 20 GiB).
+pub fn is_volume_critically_low(path: &Path) -> bool {
     let Some((free, total)) = query_volume_space(path) else {
         return false;
     };
-    if total < MIN_REAL_VOLUME_BYTES {
-        return false;
-    }
-    let threshold = (total / 20).max(MIN_FREE_FLOOR_BYTES);
-    free < threshold
+    is_space_critically_low(free, total)
 }
 
 impl EvictionConfig {
@@ -1181,6 +1192,17 @@ mod tests {
         // Real existing temp dir should return valid positive volume size
         let space = query_volume_space(&std::env::temp_dir());
         assert!(space.map(|(_, total)| total > 0).unwrap_or(false));
+
+        // Large volume (>= 20 GiB): < 10 GiB or < 5% triggers emergency
+        let vol_100g = 100 * 1024 * 1024 * 1024u64;
+        assert!(is_space_critically_low(9 * 1024 * 1024 * 1024, vol_100g));
+        assert!(!is_space_critically_low(11 * 1024 * 1024 * 1024, vol_100g));
+
+        // Small dedicated partition / VHDX (< 20 GiB): < 5% triggers emergency
+        let vol_64m = 64 * 1024 * 1024u64;
+        assert!(is_space_critically_low(2 * 1024 * 1024, vol_64m));
+        assert!(!is_space_critically_low(10 * 1024 * 1024, vol_64m));
+        assert!(!is_space_critically_low(0, 0));
     }
 
     #[test]

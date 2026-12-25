@@ -701,10 +701,19 @@ impl ColdStoreWatcher {
         let w_stop = Arc::clone(&stop_flag);
         let w_done = Arc::clone(&watcher_done);
         let w_queue = Arc::clone(&queue);
+        let w_defer = defer_sync.clone();
+        let w_on_cold_activity = on_cold_activity.clone();
         let watcher_thread = thread::Builder::new()
             .name("tidecache-cold-watcher".to_string())
             .spawn(move || {
-                cold_watcher_loop(raw_handle, w_queue, w_stop, COLD_WATCH_BUF_BYTES);
+                cold_watcher_loop(
+                    raw_handle,
+                    w_queue,
+                    w_stop,
+                    COLD_WATCH_BUF_BYTES,
+                    w_defer,
+                    w_on_cold_activity,
+                );
                 w_done.store(true, Ordering::Release);
             })?;
 
@@ -778,6 +787,8 @@ fn cold_watcher_loop(
     queue: Arc<(Mutex<ColdWatchQueue>, Condvar)>,
     stop_flag: Arc<AtomicBool>,
     buf_bytes: usize,
+    defer_sync: Option<Arc<AtomicBool>>,
+    on_cold_activity: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     // 256 KiB kernel buffer (matching WritebackWatcher) absorbs bulk file bursts
     // without triggering ERROR_NOTIFY_ENUM_DIR full-tree fallback walks.
@@ -802,15 +813,28 @@ fn cold_watcher_loop(
             )
         };
 
+        let deferred = defer_sync
+            .as_ref()
+            .map(|f| f.load(Ordering::Acquire))
+            .unwrap_or(false);
+
         if ok.is_err() || bytes_returned == 0 {
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
-            {
-                let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
-                q.overflow = true;
+            if deferred {
+                // Immediately mark cold activity without waiting for the 500ms debounce window
+                // so a rapid Cold -> Hot transition never misses an overflowed cold change.
+                if let Some(ref cb) = on_cold_activity {
+                    cb();
+                }
+            } else {
+                {
+                    let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                    q.overflow = true;
+                }
+                queue.1.notify_one();
             }
-            queue.1.notify_one();
             thread::sleep(Duration::from_millis(200));
             continue;
         }
@@ -834,11 +858,20 @@ fn cold_watcher_loop(
         }
 
         if !events.is_empty() {
-            {
-                let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
-                q.push_events(events);
+            if deferred {
+                // While entry_path is in Cold mode, signal cold_changes_pending immediately
+                // (zero debounce lag) so an immediate Cold -> Hot flip always runs alignment,
+                // without queuing stale per-file events into ColdWatchQueue.
+                if let Some(ref cb) = on_cold_activity {
+                    cb();
+                }
+            } else {
+                {
+                    let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                    q.push_events(events);
+                }
+                queue.1.notify_one();
             }
-            queue.1.notify_one();
         }
     }
 }
@@ -1182,7 +1215,7 @@ mod tests {
         let w_stop = Arc::clone(&stop);
         let w_q = Arc::clone(&q);
         let handle_thread = thread::spawn(move || {
-            cold_watcher_loop(raw_h, w_q, w_stop, COLD_WATCH_BUF_BYTES);
+            cold_watcher_loop(raw_h, w_q, w_stop, COLD_WATCH_BUF_BYTES, None, None);
         });
         thread::sleep(Duration::from_millis(100));
 
@@ -1245,7 +1278,7 @@ mod tests {
             let bw_stop = Arc::clone(&b_stop);
             let bw_q = Arc::clone(&b_q);
             let t = thread::spawn(move || {
-                cold_watcher_loop(raw_bh, bw_q, bw_stop, buf_bytes);
+                cold_watcher_loop(raw_bh, bw_q, bw_stop, buf_bytes, None, None);
             });
             thread::sleep(Duration::from_millis(100));
 

@@ -849,8 +849,31 @@ where
     }
 }
 
+/// Fallback dirty check for `cldflt.sys` edge cases (such as `FILE_APPEND_DATA` / `append(true)`
+/// writes on an existing hydrated placeholder under `CF_INSYNC_POLICY_NONE`) where Windows leaves
+/// `CF_IN_SYNC_STATE_IN_SYNC` set even though the placeholder's size or LastWriteTime diverged
+/// from `cold_store`. Normal CFAPI hydration never alters logical size or LastWriteTime.
+fn sync_diverged_from_cold(sync_meta: &fs::Metadata, cold_path: &Path) -> bool {
+    let Ok(cold_meta) = fs::metadata(cold_path) else {
+        // Placeholder exists in sync_root but has no cold counterpart -> treat as dirty
+        return true;
+    };
+    if sync_meta.len() != cold_meta.len() {
+        return true;
+    }
+    if let (Ok(sm), Ok(cm)) = (sync_meta.modified(), cold_meta.modified()) {
+        if let Ok(delta) = sm.duration_since(cm) {
+            if delta > Duration::from_millis(10) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn drain_and_classify_raw_events(
     sync_root: &Path,
+    cold_store: &Path,
     tracker: &DirtyTracker,
     raw_events: &(Mutex<RawEventQueue>, Condvar),
     stop_flag: &AtomicBool,
@@ -874,11 +897,15 @@ fn drain_and_classify_raw_events(
     }
     classify_raw_events(drained, tracker, |rel_name| {
         let full_path = sync_root.join(rel_name);
-        // Only mark regular files whose kernel InSync state is NOT_IN_SYNC
-        // (avoids marking hydration writes triggered by cldflt itself!)
+        // Mark regular files whose kernel InSync state is NOT_IN_SYNC, OR whose logical
+        // size / LastWriteTime diverged from cold_store (catches FILE_APPEND_DATA writes
+        // where cldflt.sys leaves InSyncState == IN_SYNC).
         if let Ok(meta) = fs::metadata(&full_path) {
             if meta.is_file() {
-                return !is_placeholder_in_sync(&full_path).unwrap_or(false);
+                if !is_placeholder_in_sync(&full_path).unwrap_or(false) {
+                    return true;
+                }
+                return sync_diverged_from_cold(&meta, &cold_store.join(rel_name));
             }
         }
         false
@@ -1290,7 +1317,7 @@ fn flusher_loop(
         if stop_flag.load(Ordering::SeqCst) {
             break;
         }
-        drain_and_classify_raw_events(&sync_root, &tracker, &raw_events, &stop_flag);
+        drain_and_classify_raw_events(&sync_root, &cold_store, &tracker, &raw_events, &stop_flag);
         let (eff_debounce, ignore_backoff) = if immediate_req.is_some() {
             (Duration::ZERO, true)
         } else {
@@ -1316,7 +1343,13 @@ fn flusher_loop(
 
     // Graceful shutdown final drain: classify any remaining raw events and flush all
     // dirty/renamed/deleted items immediately (ignoring debounce/backoff)!
-    drain_and_classify_raw_events(&sync_root, &tracker, &raw_events, &AtomicBool::new(false));
+    drain_and_classify_raw_events(
+        &sync_root,
+        &cold_store,
+        &tracker,
+        &raw_events,
+        &AtomicBool::new(false),
+    );
     process_pending_ops(
         &sync_root,
         &cold_store,
@@ -1709,5 +1742,34 @@ mod tests {
         let after_ttl = t0 + SELF_WRITE_SUPPRESS_TTL + Duration::from_millis(1);
         assert!(!sup.is_suppressed("game\\logs\\match.log", false, after_ttl));
         assert!(!sup.is_suppressed("game\\logs", false, after_ttl));
+    }
+
+    #[test]
+    fn test_sync_diverged_from_cold_detects_append_size_change() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_diverge_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cold = base.join("cold.log");
+        let sync = base.join("sync.log");
+        fs::write(&cold, b"hello world").unwrap();
+        fs::write(&sync, b"hello world").unwrap();
+        let cold_mtime = fs::metadata(&cold).unwrap().modified().unwrap();
+        File::options()
+            .write(true)
+            .open(&sync)
+            .unwrap()
+            .set_modified(cold_mtime)
+            .unwrap();
+        let sync_meta_eq = fs::metadata(&sync).unwrap();
+        assert!(!sync_diverged_from_cold(&sync_meta_eq, &cold));
+
+        fs::write(&sync, b"hello world + appended").unwrap();
+        let sync_meta_appended = fs::metadata(&sync).unwrap();
+        assert!(sync_diverged_from_cold(&sync_meta_appended, &cold));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

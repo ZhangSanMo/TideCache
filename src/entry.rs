@@ -591,8 +591,39 @@ pub fn set_junction_target(junction_path: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Recursively inspect `dir` for any `NOT_IN_SYNC` or plain (non-placeholder) file.
+/// Returns `Ok(Some(path))` on the first dirty file found so callers never delete un-flushed data.
+fn find_first_dirty_file_in_dir(dir: &Path) -> Result<Option<PathBuf>> {
+    let entries = fs::read_dir(dir)
+        .with_context(|| format!("failed to scan {} for dirty files", dir.display()))?;
+    for entry_res in entries {
+        let entry = entry_res?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            if let Some(dirty) = find_first_dirty_file_in_dir(&path)? {
+                return Ok(Some(dirty));
+            }
+        } else if ft.is_file() {
+            let in_sync = crate::placeholder::is_placeholder_in_sync(&path).unwrap_or(false);
+            if !in_sync {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Ensure configured `passthrough_dirs` exist as NTFS Junctions inside `sync_root`
 /// pointing directly to `cold_store\<rel>` (always 0 B SSD TBW even in Hot mode).
+///
+/// If `sync_root\<rel>` already exists as a regular/CFAPI placeholder directory (e.g. the user
+/// added an existing directory to `passthrough_dirs` after initial mount), verifies that ZERO
+/// `NOT_IN_SYNC` dirty files reside under it before safely removing the placeholder copy and
+/// replacing it with a clean NTFS Directory Junction.
 pub fn ensure_passthrough_junctions(
     cold_store: &Path,
     sync_root: &Path,
@@ -618,6 +649,59 @@ pub fn ensure_passthrough_junctions(
             if normalize_win_path(&existing) == normalize_win_path(&cold_sub) {
                 configured += 1;
                 continue;
+            }
+        }
+        // If sync_sub already exists as a non-junction directory (e.g. CFAPI placeholder dir),
+        // FSCTL_SET_REPARSE_POINT will fail with ERROR_CLOUD_FILE_ACCESS_DENIED (0x8007018B)
+        // or ERROR_DIR_NOT_EMPTY. Safely migrate it ONLY when zero dirty files exist inside.
+        if let Ok(meta) = fs::symlink_metadata(&sync_sub) {
+            if !meta.file_type().is_symlink() {
+                if !meta.is_dir() {
+                    crate::tc_warn!(
+                        "ENTRY",
+                        "skipping passthrough_dirs {}: {} exists and is not a directory",
+                        rel,
+                        sync_sub.display()
+                    );
+                    continue;
+                }
+                match find_first_dirty_file_in_dir(&sync_sub) {
+                    Ok(Some(dirty_path)) => {
+                        crate::tc_warn!(
+                            "ENTRY",
+                            "refusing to migrate {} to passthrough junction: un-flushed dirty file detected ({})",
+                            sync_sub.display(),
+                            dirty_path.display()
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        crate::tc_warn!(
+                            "ENTRY",
+                            "refusing to migrate {} to passthrough junction: dirty check failed ({:#})",
+                            sync_sub.display(),
+                            e
+                        );
+                        continue;
+                    }
+                    Ok(None) => {
+                        if let Err(e) = fs::remove_dir_all(&sync_sub) {
+                            crate::tc_warn!(
+                                "ENTRY",
+                                "failed to remove clean placeholder dir {} before passthrough junction creation: {:#}",
+                                sync_sub.display(),
+                                e
+                            );
+                            continue;
+                        }
+                        crate::tc_info!(
+                            "ENTRY",
+                            "migrated clean placeholder directory {} to passthrough junction -> {}",
+                            sync_sub.display(),
+                            cold_sub.display()
+                        );
+                    }
+                }
             }
         }
         if let Err(e) = set_junction_target(&sync_sub, &cold_sub) {
@@ -2801,6 +2885,71 @@ mod tests {
         assert!(ctrl.last_switch_error().is_some());
 
         let _ = fs::remove_dir(&entry_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_passthrough_refuses_dirty_existing_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_passthrough_dirty_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        fs::create_dir_all(cold_dir.join("Logs")).unwrap();
+        fs::create_dir_all(sync_dir.join("Logs")).unwrap();
+        // Plain (non-placeholder) file inside sync_dir\Logs is treated as NOT_IN_SYNC dirty.
+        let dirty_file = sync_dir.join("Logs").join("unsynced.log");
+        fs::write(&dirty_file, b"important unsynced log").unwrap();
+
+        let configured =
+            ensure_passthrough_junctions(&cold_dir, &sync_dir, &["Logs".to_string()]).unwrap();
+        assert_eq!(
+            configured, 0,
+            "must refuse migrating a directory containing un-flushed dirty files"
+        );
+        assert!(
+            dirty_file.exists(),
+            "dirty file must never be deleted during passthrough migration refusal"
+        );
+        assert!(
+            get_junction_target(&sync_dir.join("Logs"))
+                .unwrap_or(None)
+                .is_none(),
+            "sync_dir\\Logs must remain a normal directory when refused"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_usn_cursor_corrupt_and_roundtrip_handling() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_usn_cursor_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let state_file = base.join("usn_test.state");
+
+        // Corrupt / truncated cursor must cleanly parse as None (forcing safe full reconcile)
+        fs::write(&state_file, "journal_id=not_a_number\nnext_usn=???\n").unwrap();
+        assert!(load_usn_cursor(&state_file).is_none());
+
+        fs::write(&state_file, "").unwrap();
+        assert!(load_usn_cursor(&state_file).is_none());
+
+        // Valid roundtrip
+        let cur = UsnCursor {
+            journal_id: 0x01DB_1234_5678_9ABC,
+            next_usn: 987_654_321,
+        };
+        save_usn_cursor(&state_file, cur);
+        let loaded = load_usn_cursor(&state_file).expect("valid cursor should load");
+        assert_eq!(loaded.journal_id, cur.journal_id);
+        assert_eq!(loaded.next_usn, cur.next_usn);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

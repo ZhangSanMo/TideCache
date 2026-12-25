@@ -21,6 +21,7 @@ pub mod placeholder;
 pub mod poc;
 pub mod reconcile;
 pub mod rules;
+pub mod scenario_test;
 pub mod sync_root;
 pub mod tbw;
 pub mod tray;

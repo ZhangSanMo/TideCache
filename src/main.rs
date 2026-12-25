@@ -19,6 +19,7 @@ use tidecache::phase6_test::run_phase6_test;
 use tidecache::phase7_test::run_phase7_test;
 use tidecache::phase11_test::{run_phase11_test, run_test_gui_window};
 use tidecache::phase8_test::run_phase8_test;
+use tidecache::scenario_test::run_scenario_test;
 use tidecache::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder, sync_placeholders,
 };
@@ -228,6 +229,16 @@ enum Commands {
         hdd_sandbox: PathBuf,
         #[arg(long, default_value = r"E:\TideCache\.sandbox_p11_sync")]
         ssd_sync_root: PathBuf,
+    },
+    ScenarioTest {
+        #[arg(long, default_value = r"F:\.sandbox_scenario")]
+        hdd_sandbox: PathBuf,
+        #[arg(long, default_value = r"E:\TideCache\.sandbox_scenario_sync")]
+        ssd_sync_root: PathBuf,
+        #[arg(long)]
+        vhdx_sync_root: Option<PathBuf>,
+        #[arg(long)]
+        gate: Option<u8>,
     },
     #[command(hide = true)]
     TestGuiWindow {
@@ -630,6 +641,14 @@ fn main() -> Result<()> {
             ssd_sync_root,
         } => {
             run_phase11_test(&hdd_sandbox, &ssd_sync_root)?;
+        }
+        Commands::ScenarioTest {
+            hdd_sandbox,
+            ssd_sync_root,
+            vhdx_sync_root,
+            gate,
+        } => {
+            run_scenario_test(&hdd_sandbox, &ssd_sync_root, vhdx_sync_root.as_deref(), gate)?;
         }
         Commands::TestGuiWindow { duration_ms } => {
             run_test_gui_window(duration_ms)?;

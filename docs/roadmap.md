@@ -153,4 +153,18 @@ Verified `cargo test --lib` (**70 passed, 0 failed**, 1 ignored), `cargo test --
 5. **Gate 5 (Crash/Reboot Recovery & `tidecache-cli launch`)**: Stale `Hot` junction self-healed to `Cold` on restart; `tidecache-cli launch` flipped `Hot` cleanly before spawning child.
 6. **Gate 6 (Cold/Hot Foolproofing E2E)**: Real GUI process (`fake_game.exe`) in `Hot` blocked non-forced `ManualCold` with `409 Conflict` + `entry_active_pid_blocked = true` + exe name; `watcher_overflows` bump triggered fallback `scan_dirty_placeholders` that rescued a missed `NOT_IN_SYNC` file (`overflow_rescue.bin`) to `cold_store` with exact SHA-256 before flipping `Cold`.
 
+### Post-Phase 11 Extended Scenario Verification (`tidecache-cli scenario-test`)
+
+Verified `cargo test --lib` (**73 passed, 0 failed**, 1 ignored), `cargo build --release --bin tidecache-cli` (**0 warnings**), `phase11-test` (**6/6 PASS**), and real CFAPI `scenario-test --vhdx-sync-root V:\sync_guard` in interactive desktop session (**9/9 PASS**, 64 MiB temporary NTFS VHDX on `F:` with `0 B` physical SSD wear, cleanly detached on exit):
+
+1. **Gate 1 (Locked-File Writeback & `FILE_APPEND_DATA`)**: Exclusive-locked new log hit `DeferredLocked` with `0 B` wasted HDD I/O, `wb_errors = 0`, `cold_store_health = healthy`, and flushed byte-exact after close; existing hydrated placeholder `append(true)` writeback caught via `sync_diverged_from_cold()` despite `cldflt.sys` retaining `IN_SYNC`.
+2. **Gate 2 (`ColdStoreWatcher` + `SelfWriteSuppressor`)**: Hot writeback retained `131,072 B` SSD heat (`0` echo dehydration) while external sibling create and edit within the `3 s` suppressor window synced cleanly.
+3. **Gate 3 (`passthrough_dirs` Existing Non-Empty Dir Migration)**: Clean existing CFAPI placeholder dir (`OldLogs`) migrated safely to an NTFS passthrough junction (dirty dirs refused by `find_first_dirty_file_in_dir`, verified via unit test).
+4. **Gate 4 (Foolproofing `force=true` & `ExternalDrift`)**: Active GUI process `409 → 200` forced Cold override and external junction drift self-repair verified end-to-end.
+5. **Gate 5 (`WAF <= 1.5x` & `RamReadCache` Regression Gate)**: 2 MiB 4K sequential + 16×4K sparse reads achieved `waf=1.00x`, `ram_hits=538`, `errors=0`.
+6. **Gate 6 (Hot & Cold File Truncate)**: Hot `128K → 4K → 0B` and immediate Cold `128K → 4K` truncate → Hot alignment verified (fixed `ColdStoreWatcher` 500 ms Cold debounce race).
+7. **Gate 7 (`use_usn_sync` & Orphan `.tidecache.tmp` Isolation)**: USN no-change fast-skip, Cold edit/add alignment, corrupt cursor fallback unit test, and orphan `.tidecache.tmp` isolation verified.
+8. **Gate 8 (Small-VHDX `disk_guard` vs TBW Hard Freeze)**: On a 64 MiB NTFS VHDX (`max_cache_mb=500`, `min_residency_secs=3600`, `daily_budget_mb=1` → `TBW HARD`), `< 5%` free space broke through TBW Hard freeze to dehydrate normal files (`0 B`) while keeping `[pin]` and dirty files `100%` hydrated, with byte-exact re-hydration afterward.
+9. **Gate 9 (Hard-Kill `TerminateProcess` Hot + Dirty + `.tmp` Disaster)**: Hard-killed real child `mount` in Hot mode with un-flushed `crash_dirty.sav` and leftover `.tidecache.tmp`; restart rescued `crash_dirty.sav` (SHA-256 exact), self-healed `Hot → Cold`, and isolated `.tmp`.
+
 
