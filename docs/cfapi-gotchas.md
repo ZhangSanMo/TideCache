@@ -9,6 +9,13 @@ Verified findings on Windows 10 Pro (Build 19045) with Rust `x86_64-pc-windows-g
 
 ```powershell
 $user = (Get-CimInstance Win32_ComputerSystem).UserName
+if (-not $user) {
+    $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1
+    if ($exp) {
+        $owner = Invoke-CimMethod -InputObject $exp -MethodName GetOwner
+        if ($owner.User) { $user = if ($owner.Domain) { "$($owner.Domain)\$($owner.User)" } else { $owner.User } }
+    }
+}
 $task = "TideCacheInteractiveTmp"
 $out  = "E:\TideCache\logs\tmp_stdout.txt"; $err = "E:\TideCache\logs\tmp_stderr.txt"
 $act  = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c E:\TideCache\target\release\tidecache-cli.exe bench > `"$out`" 2> `"$err`"" -WorkingDirectory "E:\TideCache"
@@ -63,6 +70,12 @@ Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyCo
 ## Unbuffered direct disk I/O (`FILE_FLAG_NO_BUFFERING`)
 
 - `CreateFileW` with `FILE_FLAG_NO_BUFFERING` fails with `ERROR_INVALID_PARAMETER (0x80070057)` if `FILE_APPEND_DATA` is requested (which is included inside `FILE_GENERIC_WRITE`). Request explicit `FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES` (write) and `FILE_READ_DATA | FILE_READ_ATTRIBUTES` (read), and use `4 KiB`-aligned buffers, offsets, and lengths.
+
+## Entry junction flip & `SetWinEventHook` (`entry.rs`)
+
+- Updating an existing NTFS Directory Junction in place with `FSCTL_SET_REPARSE_POINT` (same `IO_REPARSE_TAG_MOUNT_POINT`, opened with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`) is atomic (`~0.1 ms`), requires no elevation, and leaves pre-existing open handles valid while new opens resolve to the new target.
+- `SetWinEventHook(EVENT_OBJECT_CREATE)` runs under standard-user privileges with `0%` idle CPU via `MsgWaitForMultipleObjects`; normalize both exe paths and roots (strip `\\?\`, lowercase) before containment checks.
+- On `Hot → Cold`, if `DirtyTracker.watcher_overflows` increased since the last transition, run `scan_dirty_placeholders` before checking `pending_len() == 0` so missed `ReadDirectoryChangesW` `NOT_IN_SYNC` files are rescued to `cold_store` prior to flipping Cold.
 
 ## GNU toolchain (`x86_64-pc-windows-gnu`) & Cargo dependencies
 

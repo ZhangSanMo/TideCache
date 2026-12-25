@@ -140,3 +140,17 @@ Core batches 10A–10D and post-10 hardenings (`980f7a2`–`04776b9`) are implem
    - **Optional `10C.1` file-affine worker dispatch**: hash `rel_path` to a preferred worker slot with work-stealing fallback.
    - **Field validation (`F:\Game -> E:\TideCacheRoot`)**: capture a post-upgrade live gaming session `diag-bundle.json` and confirm `reconcile.errors_skipped == 0`, `cold_store_health == "healthy"`, `watcher_overflows == 0`, `wb_errors == 0`, and `fetch_waf <= 1.5x`.
 
+## Phase 11: Cold-Default Entry, Policy Arbitration & Foolproofing (Completed)
+
+Archived design proposal: [`docs/archive/proposal-phase11-cold-default-entry.md`](archive/proposal-phase11-cold-default-entry.md) (supersedes [`docs/archive/proposal-zero-tbw-cold-passthrough.md`](archive/proposal-zero-tbw-cold-passthrough.md) for zero-TBW updates and directory passthrough). Active runtime invariants live in [`docs/architecture.md`](architecture.md).
+
+Verified `cargo test --lib` (**70 passed, 0 failed**, 1 ignored), `cargo test --manifest-path ui/Cargo.toml` (**13 passed, 0 failed**), `cargo build --release` (**0 warnings**), and real CFAPI `tidecache-cli.exe phase11-test` in interactive desktop session (**Gates 1–6 ALL PASS**):
+
+1. **Gate 1 (Atomic Flip & Cross-Volume CFAPI Hydration)**: 20 in-place `FSCTL_SET_REPARSE_POINT` flips across `F:` ↔ `E:` under `70,697` concurrent reads (`0` errors, `262,144 B` hydrated, `passthrough_dirs` bypassed directly to HDD).
+2. **Gate 2 (Dirty-Drain Gate)**: Exclusive-locked dirty file returns `409 Conflict` with concrete filename (`locked_save.sav`) until unlocked, then flushes byte-exact to HDD before flipping `Cold`.
+3. **Gate 3 (Post-Update & Offline-Edit Heat Survival)**: Hot file retained `262,144 B` SSD heat while cold-updated and offline-edited files refreshed as `0 B` placeholders with exact SHA-256 and `0` eager boot scan.
+4. **Gate 4 (Policy Arbitration & Auto-Trigger)**: `ManualCold` blocked auto-hot; `ignore_exes` stayed `Cold`; `SetWinEventHook` flipped `Hot` in `50 ms`; `Auto` returned to `Cold` after cooldown; `ManualHot` resisted auto-cold.
+5. **Gate 5 (Crash/Reboot Recovery & `tidecache-cli launch`)**: Stale `Hot` junction self-healed to `Cold` on restart; `tidecache-cli launch` flipped `Hot` cleanly before spawning child.
+6. **Gate 6 (Cold/Hot Foolproofing E2E)**: Real GUI process (`fake_game.exe`) in `Hot` blocked non-forced `ManualCold` with `409 Conflict` + `entry_active_pid_blocked = true` + exe name; `watcher_overflows` bump triggered fallback `scan_dirty_placeholders` that rescued a missed `NOT_IN_SYNC` file (`overflow_rescue.bin`) to `cold_store` with exact SHA-256 before flipping `Cold`.
+
+

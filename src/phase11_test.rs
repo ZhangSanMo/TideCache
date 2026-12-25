@@ -642,6 +642,130 @@ fn run_gates(cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) -> Result<()> {
     stop_engine(&shutdown3, handle3)?;
     println!("[P11 Gate 5] PASS (stale Hot junction self-healed to Cold; `tidecache-cli launch` flipped Hot cleanly)");
 
+    // =========================================================================
+    // GATE 6: Cold/Hot Foolproofing E2E (Active-Process Soft-Gate + Overflow Dirty Rescue)
+    // =========================================================================
+    println!("[P11 Gate 6] Testing Active-Process Soft-Gate and watcher_overflows fallback dirty rescue...");
+
+    // 6a. Real GUI process running in Hot mode MUST block non-forced ManualCold with 409 + exe name
+    let (shutdown4, _ready4, disc4, handle4) =
+        start_engine(make_test_config(entry_dir, cold_dir, sync_dir))?;
+    let mut game_live = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "3000"])
+        .spawn()?;
+    let mut auto_hot_ok = false;
+    let hot_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < hot_deadline {
+        let s = get_status(&disc4)?;
+        if s.entry_mode == "hot" && s.entry_active_pids >= 1 {
+            auto_hot_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    if !auto_hot_ok {
+        let _ = game_live.kill();
+        let _ = game_live.wait();
+        let _ = stop_engine(&shutdown4, handle4);
+        bail!("Gate 6a FAIL: fake_game.exe did not trigger Hot mode with active_pids >= 1");
+    }
+    let (c_blk, b_blk) =
+        send_ipc_post_json(&disc4, "/api/actions/set-mode", r#"{"policy":"manual_cold","force":false}"#)?;
+    let st_blk = get_status(&disc4)?;
+    let _ = game_live.wait();
+    if c_blk != 409 || !b_blk.contains("active processes running") {
+        let _ = stop_engine(&shutdown4, handle4);
+        bail!(
+            "Gate 6a FAIL: expected 409 active processes running, got HTTP {} {}",
+            c_blk,
+            b_blk
+        );
+    }
+    if st_blk.entry_mode != "hot"
+        || !st_blk.entry_active_pid_blocked
+        || !st_blk
+            .entry_blocked_items
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains("fake_game.exe"))
+    {
+        let _ = stop_engine(&shutdown4, handle4);
+        bail!(
+            "Gate 6a FAIL: status snapshot did not expose active_pid_blocked / fake_game.exe (mode={}, blocked={}, items={:?})",
+            st_blk.entry_mode,
+            st_blk.entry_active_pid_blocked,
+            st_blk.entry_blocked_items
+        );
+    }
+    stop_engine(&shutdown4, handle4)?;
+
+    // 6b. Real CFAPI NOT_IN_SYNC file missed by ReadDirectoryChangesW + watcher_overflows bump:
+    //     ManualCold MUST run scan_dirty_placeholders, flush it to cold_store, and only then flip Cold.
+    let overflow_payload = pattern_bytes(32 * 1024, 0xA7);
+    let overflow_name = "overflow_rescue.bin";
+    if cold_dir.join(overflow_name).exists() {
+        bail!("Gate 6b FAIL: test precondition violated ({} already in cold_dir)", overflow_name);
+    }
+
+    // Use a long writeback debounce so background writeback cannot race our missed-event simulation.
+    let mut cfg5 = make_test_config(entry_dir, cold_dir, sync_dir);
+    cfg5.writeback.debounce_ms = 10_000;
+    let (shutdown5, ready5, disc5, handle5) = start_engine(cfg5)?;
+    let (c_hot5, b_hot5) =
+        send_ipc_post_json(&disc5, "/api/actions/set-mode", r#"{"policy":"manual_hot","force":false}"#)?;
+    if c_hot5 != 200 {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!("Gate 6b FAIL: ManualHot setup failed: HTTP {} {}", c_hot5, b_hot5);
+    }
+    let ctrl5 = ready5
+        .entry_controller
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Gate 6b FAIL: missing entry_controller"))?;
+
+    // Write a real NOT_IN_SYNC file inside sync_dir, wait briefly for the watcher event to land,
+    // then drop it from in-memory dirty_tracker + bump watcher_overflows to simulate a lost event.
+    fs::write(sync_dir.join(overflow_name), &overflow_payload)?;
+    let wait_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < wait_deadline && !ctrl5.dirty_tracker().is_dirty(overflow_name) {
+        thread::sleep(Duration::from_millis(20));
+    }
+    ctrl5.dirty_tracker().forget_dirty_for_test(overflow_name);
+
+    let pending_before = ctrl5.dirty_tracker().pending_len();
+    if pending_before != 0 {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!(
+            "Gate 6b FAIL: expected 0 in-memory dirty_pending before overflow simulation, got {}",
+            pending_before
+        );
+    }
+    if cold_dir.join(overflow_name).exists() {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!("Gate 6b FAIL: {} unexpectedly flushed before overflow rescue", overflow_name);
+    }
+    // Simulate a ReadDirectoryChangesW buffer overflow during Hot mode
+    ctrl5
+        .dirty_tracker()
+        .watcher_overflows
+        .fetch_add(1, Ordering::AcqRel);
+
+    let (c_cold, b_cold) =
+        send_ipc_post_json(&disc5, "/api/actions/set-mode", r#"{"policy":"manual_cold","force":false}"#)?;
+    if c_cold != 200 {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!("Gate 6b FAIL: ManualCold after overflow rescue failed: HTTP {} {}", c_cold, b_cold);
+    }
+    let cold_rescued = cold_dir.join(overflow_name);
+    if !cold_rescued.exists() {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!("Gate 6b FAIL: overflow_rescue.bin was NOT flushed to cold_store before Hot -> Cold!");
+    }
+    if sha256_file(&cold_rescued)? != sha256_bytes(&overflow_payload) {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!("Gate 6b FAIL: overflow_rescue.bin SHA-256 mismatch on cold_store!");
+    }
+    stop_engine(&shutdown5, handle5)?;
+    println!("[P11 Gate 6] PASS (active GUI app blocked ManualCold with 409 + exe name; watcher_overflows fallback rescued real NOT_IN_SYNC file to cold_store SHA-256 exact)");
+
     println!("ALL PHASE 11 GATES PASSED!");
     Ok(())
 }

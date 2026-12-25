@@ -334,6 +334,14 @@ struct StatusSnapshot {
     entry_cooldown_secs: Option<u64>,
     #[serde(default)]
     entry_switching: String,
+    #[serde(default)]
+    entry_active_pid_blocked: bool,
+    #[serde(default)]
+    entry_switch_seq: u64,
+    #[serde(default)]
+    entry_last_switch_error: Option<String>,
+    #[serde(default)]
+    entry_blocked_items: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -555,6 +563,7 @@ struct TideUi {
     transition: ServiceTransition,
     transition_ticks: u32,
     pending_rules_reload_seq: Option<u64>,
+    pending_switch_seq: Option<u64>,
     rules_ed: RulesEditor,
     cfg_ed: ConfigEditor,
 }
@@ -1276,6 +1285,78 @@ fn parse_setup_args() -> (bool, PathBuf) {
     (setup, cfg)
 }
 
+fn norm_win_path_str(p: &str) -> String {
+    let trimmed = p.trim();
+    let stripped = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix(r"\??\"))
+        .unwrap_or(trimmed);
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let na = norm_win_path_str(a);
+    let nb = norm_win_path_str(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb {
+        return true;
+    }
+    (na.starts_with(&nb) && na.as_bytes().get(nb.len()) == Some(&b'\\'))
+        || (nb.starts_with(&na) && nb.as_bytes().get(na.len()) == Some(&b'\\'))
+}
+
+fn is_drive_root_str(p: &str) -> bool {
+    let n = norm_win_path_str(p);
+    let b = n.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+fn validate_three_paths(ed: &ConfigEditor, lang: Lang) -> Result<(), String> {
+    let ep = ed.entry_path.trim();
+    let cs = ed.cold_store.trim();
+    let sr = ed.sync_root.trim();
+    if !cs.is_empty() && !sr.is_empty() && paths_overlap(cs, sr) {
+        return Err(lang
+            .tr(
+                "Cold store and Sync root must not be identical or nested inside each other",
+                "冷盘源目录与缓存挂载目录不能相同或互相包含",
+            )
+            .to_string());
+    }
+    if !ep.is_empty() {
+        if is_drive_root_str(ep) {
+            return Err(lang
+                .tr(
+                    "Entry path cannot be a drive root (e.g. F:\\); specify a subdirectory",
+                    "统一入口路径不能是盘符根目录（如 F:\\），请指定子目录",
+                )
+                .to_string());
+        }
+        if !cs.is_empty() && paths_overlap(ep, cs) {
+            return Err(lang
+                .tr(
+                    "Entry path and Cold store must not be identical or nested inside each other",
+                    "统一入口路径与冷盘源目录不能相同或互相包含（否则会造成目录循环）",
+                )
+                .to_string());
+        }
+        if !sr.is_empty() && paths_overlap(ep, sr) {
+            return Err(lang
+                .tr(
+                    "Entry path and Sync root must not be identical or nested inside each other",
+                    "统一入口路径与缓存挂载目录不能相同或互相包含（否则会造成目录循环）",
+                )
+                .to_string());
+        }
+    }
+    Ok(())
+}
+
 fn validate_setup_paths(ed: &ConfigEditor, lang: Lang) -> Result<(), String> {
     let cs = ed.cold_store.trim();
     let sr = ed.sync_root.trim();
@@ -1306,15 +1387,7 @@ fn validate_setup_paths(ed: &ConfigEditor, lang: Lang) -> Result<(), String> {
             )
             .to_string());
     }
-    if cs.trim_end_matches(['\\', '/']).eq_ignore_ascii_case(sr.trim_end_matches(['\\', '/'])) {
-        return Err(lang
-            .tr(
-                "Cold store and Sync root must be different directories",
-                "冷盘源目录与缓存挂载目录不能相同",
-            )
-            .to_string());
-    }
-    Ok(())
+    validate_three_paths(ed, lang)
 }
 
 fn launch_tray_with_config(config_path: &Path) -> Result<(), String> {
@@ -1370,6 +1443,7 @@ impl TideUi {
             transition: ServiceTransition::None,
             transition_ticks: 0,
             pending_rules_reload_seq: None,
+            pending_switch_seq: None,
             rules_ed: RulesEditor::default(),
             cfg_ed,
         };
@@ -1634,6 +1708,59 @@ impl TideUi {
                             }
                         }
                     }
+                    if let Some(prev_seq) = self.pending_switch_seq {
+                        if s.entry_switch_seq > prev_seq {
+                            self.pending_switch_seq = None;
+                            if let Some(ref err) = s.entry_last_switch_error {
+                                let items_suffix = if s.entry_blocked_items.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" ({})", s.entry_blocked_items.join(", "))
+                                };
+                                let msg = if s.entry_active_pid_blocked {
+                                    match self.lang {
+                                        Lang::En => format!(
+                                            "Lock Cold blocked: active app(s) running{} — close them or click Force Lock Cold",
+                                            items_suffix
+                                        ),
+                                        Lang::Zh => format!(
+                                            "已拦截锁定冷盘：检测到程序运行中{} — 建议先关闭程序，或点击「强制锁定冷盘」",
+                                            items_suffix
+                                        ),
+                                    }
+                                } else if s.entry_dirty_blocked {
+                                    match self.lang {
+                                        Lang::En => format!(
+                                            "Lock Cold blocked: dirty file(s) locked{} — close the app or click Force Lock Cold",
+                                            items_suffix
+                                        ),
+                                        Lang::Zh => format!(
+                                            "无法切回冷盘：脏文件被程序独占锁定{} — 请关闭程序后重试，或点击「强制锁定冷盘」",
+                                            items_suffix
+                                        ),
+                                    }
+                                } else {
+                                    match self.lang {
+                                        Lang::En => format!("Mode switch failed: {}", err),
+                                        Lang::Zh => format!("冷热切换失败：{}", err),
+                                    }
+                                };
+                                self.toast = Some((msg, true));
+                            } else {
+                                let ok_msg = match (self.lang, s.entry_policy.as_str(), s.entry_mode.as_str()) {
+                                    (Lang::Zh, "manual_hot", _) => "已锁定热盘加速 (SSD)",
+                                    (Lang::Zh, "manual_cold", _) => "已锁定冷盘直通 (HDD · 0-TBW)",
+                                    (Lang::Zh, _, "hot") => "已切换为自动托管（当前：热盘）",
+                                    (Lang::Zh, _, _) => "已切换为自动托管（当前：冷盘）",
+                                    (Lang::En, "manual_hot", _) => "Locked to Hot (SSD Cache)",
+                                    (Lang::En, "manual_cold", _) => "Locked to Cold (HDD · 0-TBW)",
+                                    (Lang::En, _, "hot") => "Switched to Auto (Now: Hot)",
+                                    (Lang::En, _, _) => "Switched to Auto (Now: Cold)",
+                                };
+                                self.toast = Some((ok_msg.to_string(), false));
+                            }
+                        }
+                    }
                     self.status = Some(s);
                     self.logs = res.logs;
                     self.series = res.series;
@@ -1727,6 +1854,28 @@ impl TideUi {
                     ));
                     return Task::none();
                 };
+                if self
+                    .status
+                    .as_ref()
+                    .map(|s| !s.entry_switching.is_empty())
+                    .unwrap_or(false)
+                {
+                    self.toast = Some((
+                        lang.tr(
+                            "A Cold/Hot switch is already in progress, please wait",
+                            "已有冷热切换正在执行，请等待当前切换完成",
+                        )
+                        .to_string(),
+                        true,
+                    ));
+                    return Task::none();
+                }
+                let cur_seq = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.entry_switch_seq)
+                    .unwrap_or(0);
+                self.pending_switch_seq = Some(cur_seq);
                 let endpoint = format!(
                     "/api/actions/set-mode?policy={}&force={}&async=true",
                     target_policy, force
@@ -1754,13 +1903,25 @@ impl TideUi {
                                     )
                                     .to_string(),
                             },
-                            Ok((409, _)) => format!(
-                                "ERR: {}",
-                                lang.tr(
-                                    "Cannot switch to Cold: dirty files are locked by an active app",
-                                    "无法切回冷盘：仍有脏文件被程序独占锁定，请关闭相关程序后重试"
-                                )
-                            ),
+                            Ok((409, b)) => {
+                                if b.contains("in progress") {
+                                    format!(
+                                        "ERR: {}",
+                                        lang.tr(
+                                            "Another Cold/Hot switch is already in progress",
+                                            "已有冷热切换正在执行，请等待当前切换完成"
+                                        )
+                                    )
+                                } else {
+                                    format!(
+                                        "ERR: {}",
+                                        lang.tr(
+                                            "Cannot switch to Cold: dirty files or active apps are blocking",
+                                            "无法切回冷盘：存在运行中的程序或被锁定的脏文件"
+                                        )
+                                    )
+                                }
+                            }
                             Ok((c, b)) => format!("ERR: set-mode HTTP {} {}", c, b),
                             Err(e) => format!(
                                 "ERR: {}: {}",
@@ -1776,6 +1937,7 @@ impl TideUi {
                 let is_err = t.starts_with("ERR:");
                 if is_err {
                     self.pending_rules_reload_seq = None;
+                    self.pending_switch_seq = None;
                 }
                 let clean = t.strip_prefix("ERR: ").unwrap_or(&t).to_string();
                 self.toast = Some((clean, is_err));
@@ -2180,12 +2342,15 @@ impl TideUi {
             }
             Message::SaveConfig => {
                 let path = self.active_config_path();
-                if self.setup_mode {
-                    if let Err(e) = validate_setup_paths(&self.cfg_ed, self.lang) {
-                        self.cfg_ed.error = Some(e.clone());
-                        self.toast = Some((e, true));
-                        return Task::none();
-                    }
+                let path_check = if self.setup_mode {
+                    validate_setup_paths(&self.cfg_ed, self.lang)
+                } else {
+                    validate_three_paths(&self.cfg_ed, self.lang)
+                };
+                if let Err(e) = path_check {
+                    self.cfg_ed.error = Some(e.clone());
+                    self.toast = Some((e, true));
+                    return Task::none();
                 }
                 match save_config_toml(&path, &self.cfg_ed) {
                     Ok(()) => {
@@ -2208,6 +2373,11 @@ impl TideUi {
             }
             Message::SaveAndRestartConfig => {
                 let path = self.active_config_path();
+                if let Err(e) = validate_three_paths(&self.cfg_ed, self.lang) {
+                    self.cfg_ed.error = Some(e.clone());
+                    self.toast = Some((e, true));
+                    return Task::none();
+                }
                 if let Err(e) = save_config_toml(&path, &self.cfg_ed) {
                     self.cfg_ed.error = Some(e.clone());
                     self.toast = Some((e, true));
@@ -2869,35 +3039,48 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
             .padding([4, 10])
             .style(badge_style(mode_bg, mode_fg));
 
-        let auto_btn = button(text(lang.tr("Auto", "自动")).size(11))
+        let is_switching = !s.entry_switching.is_empty();
+        let auto_btn_base = button(text(lang.tr("Auto", "自动")).size(11))
             .style(if policy == "auto" {
                 button::primary
             } else {
                 button::secondary
             })
-            .padding([4, 9])
-            .on_press(Message::SetEntryPolicy("auto", false));
-        let hot_btn = button(text(lang.tr("Lock Hot", "锁定热盘")).size(11))
+            .padding([4, 9]);
+        let auto_btn = if is_switching {
+            auto_btn_base
+        } else {
+            auto_btn_base.on_press(Message::SetEntryPolicy("auto", false))
+        };
+        let hot_btn_base = button(text(lang.tr("Lock Hot", "锁定热盘")).size(11))
             .style(if policy == "manual_hot" {
                 button::primary
             } else {
                 button::secondary
             })
-            .padding([4, 9])
-            .on_press(Message::SetEntryPolicy("manual_hot", false));
-        let cold_btn = button(text(lang.tr("Lock Cold", "锁定冷盘")).size(11))
+            .padding([4, 9]);
+        let hot_btn = if is_switching {
+            hot_btn_base
+        } else {
+            hot_btn_base.on_press(Message::SetEntryPolicy("manual_hot", false))
+        };
+        let cold_btn_base = button(text(lang.tr("Lock Cold", "锁定冷盘")).size(11))
             .style(if policy == "manual_cold" {
                 button::primary
             } else {
                 button::secondary
             })
-            .padding([4, 9])
-            .on_press(Message::SetEntryPolicy("manual_cold", false));
+            .padding([4, 9]);
+        let cold_btn = if is_switching {
+            cold_btn_base
+        } else {
+            cold_btn_base.on_press(Message::SetEntryPolicy("manual_cold", false))
+        };
 
         header_row = header_row
             .push(mode_badge)
             .push(row![auto_btn, hot_btn, cold_btn].spacing(4));
-        if s.entry_switching == "to_hot" || s.entry_switching == "to_cold" {
+        if is_switching {
             let sw_txt = if s.entry_switching == "to_hot" {
                 lang.tr("Aligning -> Hot...", "正在对齐切热盘...")
             } else {
@@ -2913,6 +3096,16 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
             header_row = header_row.push(
                 container(
                     text(lang.tr("Dirty locked", "脏文件锁定中"))
+                        .size(11)
+                        .color(ACCENT_AMBER),
+                )
+                .padding([3, 8])
+                .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
+            );
+        } else if s.entry_active_pid_blocked {
+            header_row = header_row.push(
+                container(
+                    text(lang.tr("App running", "程序运行中"))
                         .size(11)
                         .color(ACCENT_AMBER),
                 )
@@ -2947,6 +3140,86 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
         );
 
     let mut meta_col = column![header_row, Space::with_height(4)].spacing(4);
+    if !s.entry_path.is_empty()
+        && (s.entry_dirty_blocked
+            || s.entry_active_pid_blocked
+            || s.entry_last_switch_error.is_some())
+    {
+        let is_switching = !s.entry_switching.is_empty();
+        let items_str = if s.entry_blocked_items.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", s.entry_blocked_items.join(", "))
+        };
+        let (banner_fg, banner_bg, banner_msg, show_force_cold) = if s.entry_active_pid_blocked {
+            (
+                ACCENT_AMBER,
+                Color::from_rgb(0.99, 0.96, 0.89),
+                match lang {
+                    Lang::En => format!(
+                        "Switch to Cold blocked: active app(s) still running{}. Close them first to avoid split Cold/Hot I/O.",
+                        items_str
+                    ),
+                    Lang::Zh => format!(
+                        "已拦截切回冷盘：检测到程序仍在运行{}。建议先退出程序以避免冷热视图分裂。",
+                        items_str
+                    ),
+                },
+                true,
+            )
+        } else if s.entry_dirty_blocked {
+            (
+                ACCENT_AMBER,
+                Color::from_rgb(0.99, 0.96, 0.89),
+                match lang {
+                    Lang::En => format!(
+                        "Switch to Cold blocked: dirty file(s) locked by an active app{}. Close the app to flush safely.",
+                        items_str
+                    ),
+                    Lang::Zh => format!(
+                        "已拦截切回冷盘：脏文件被程序独占锁定{}。关闭程序后即可安全刷盘切冷。",
+                        items_str
+                    ),
+                },
+                true,
+            )
+        } else {
+            let err_txt = s.entry_last_switch_error.as_deref().unwrap_or("");
+            (
+                ACCENT_RED,
+                Color::from_rgb(0.99, 0.92, 0.92),
+                match lang {
+                    Lang::En => format!("Last Cold/Hot switch error: {}", err_txt),
+                    Lang::Zh => format!("最近一次冷热切换失败：{}", err_txt),
+                },
+                false,
+            )
+        };
+        let mut alert_row = row![text(banner_msg).size(12).color(banner_fg)]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
+        if show_force_cold {
+            let force_btn_base = button(
+                text(lang.tr("Force Lock Cold", "强制锁定冷盘")).size(11),
+            )
+            .style(button::danger)
+            .padding([4, 10]);
+            let force_btn = if is_switching {
+                force_btn_base
+            } else {
+                force_btn_base.on_press(Message::SetEntryPolicy("manual_cold", true))
+            };
+            alert_row = alert_row
+                .push(Space::with_width(Length::Fill))
+                .push(force_btn);
+        }
+        meta_col = meta_col.push(
+            container(alert_row)
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(badge_style(banner_bg, banner_fg)),
+        );
+    }
     if !s.entry_path.is_empty() {
         meta_col = meta_col.push(
             text(format!(
@@ -4172,5 +4445,23 @@ paths = ["images/"]
         assert_eq!(fmt_baseline_age(now_ms.saturating_sub(15_000), Lang::Zh), "刚刚校准");
         assert!(fmt_baseline_age(now_ms.saturating_sub(180_000), Lang::Zh).contains("分钟前"));
         assert!(fmt_baseline_age(now_ms.saturating_sub(7_200_000), Lang::En).contains("2h ago"));
+    }
+
+    #[test]
+    fn validates_three_paths_overlap_and_drive_root() {
+        let mut ed = ConfigEditor {
+            entry_path: r"F:\".into(),
+            cold_store: r"F:\Cold".into(),
+            sync_root: r"E:\Sync".into(),
+            ..Default::default()
+        };
+        assert!(validate_three_paths(&ed, Lang::Zh).is_err());
+
+        ed.entry_path = r"F:\Games".into();
+        ed.cold_store = r"F:\Games\Cold".into();
+        assert!(validate_three_paths(&ed, Lang::Zh).is_err());
+
+        ed.cold_store = r"F:\Games_Cold".into();
+        assert!(validate_three_paths(&ed, Lang::Zh).is_ok());
     }
 }

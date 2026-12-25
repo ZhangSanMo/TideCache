@@ -17,8 +17,8 @@ use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING,
+    NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -401,6 +401,33 @@ fn fill_tip(buf: &mut [u16; 128], text: &str) {
     }
 }
 
+fn fill_wide_slice(buf: &mut [u16], text: &str) {
+    buf.fill(0);
+    let max = buf.len().saturating_sub(1);
+    for (dst, src) in buf.iter_mut().take(max).zip(text.encode_utf16()) {
+        *dst = src;
+    }
+}
+
+fn show_tray_warning_balloon(hwnd_raw: isize, title: &str, body: &str) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(hwnd_raw as *mut _),
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_WARNING,
+        ..Default::default()
+    };
+    fill_wide_slice(&mut nid.szInfoTitle, title);
+    fill_wide_slice(&mut nid.szInfo, body);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
 fn format_entry_state_tag(s: &crate::ipc::StatusSnapshot, lang: TrayLang) -> String {
     if s.entry_path.is_empty() {
         return String::new();
@@ -694,6 +721,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                     ec.mode(),
                     ec.active_pid_count(),
                     ec.cooldown_remaining_secs(),
+                    ec.switching_state(),
                 )
             });
             (
@@ -722,8 +750,17 @@ unsafe fn show_context_menu(hwnd: HWND) {
     add(IDM_STATUS, &summary, true, false);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add(IDM_OPEN_UI, lang.tr("Open Dashboard", "打开控制台"), false, false);
-    if let Some((policy, mode, pids, cooldown)) = entry_info {
+    if let Some((policy, mode, pids, cooldown, switching)) = entry_info {
+        let is_switching = !switching.is_empty();
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        if is_switching {
+            let sw_label = if switching == "to_hot" {
+                lang.tr("Switching -> Hot (aligning)...", "正在对齐切热盘，请稍候...")
+            } else {
+                lang.tr("Switching -> Cold (flushing)...", "正在刷盘切冷盘，请稍候...")
+            };
+            add(IDM_STATUS, sw_label, true, false);
+        }
         let auto_label = match (lang, mode) {
             (TrayLang::Zh, crate::entry::EntryMode::Cold) => {
                 "自动托管 (当前：冷盘直通 HDD)".to_string()
@@ -753,7 +790,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
         add(
             IDM_POLICY_AUTO,
             &auto_label,
-            false,
+            is_switching,
             policy == crate::entry::EntryControlPolicy::Auto,
         );
         add(
@@ -762,7 +799,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 "Lock Hot (SSD Cache · No Auto-Cold)",
                 "锁定热盘 (SSD 加速 · 屏蔽自动回冷)",
             ),
-            false,
+            is_switching,
             policy == crate::entry::EntryControlPolicy::ManualHot,
         );
         add(
@@ -771,7 +808,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 "Lock Cold (HDD 0-TBW · No Auto-Hot)",
                 "锁定冷盘 (HDD 0-TBW · 屏蔽自动切热)",
             ),
-            false,
+            is_switching,
             policy == crate::entry::EntryControlPolicy::ManualCold,
         );
     }
@@ -930,20 +967,92 @@ unsafe extern "system" fn tray_wnd_proc(
                         IDM_POLICY_COLD => crate::entry::EntryControlPolicy::ManualCold,
                         _ => crate::entry::EntryControlPolicy::Auto,
                     };
-                    let ctrl_opt = TRAY_STATE.with(|cell| {
-                        cell.borrow()
-                            .as_ref()
-                            .and_then(|st| st.ready.entry_controller.clone())
+                    let (ctrl_opt, lang) = TRAY_STATE.with(|cell| {
+                        let b = cell.borrow();
+                        let ctrl = b.as_ref().and_then(|st| st.ready.entry_controller.clone());
+                        let l = b.as_ref().map(|st| st.lang).unwrap_or(TrayLang::Zh);
+                        (ctrl, l)
                     });
                     if let Some(ctrl) = ctrl_opt {
-                        std::thread::spawn(move || {
-                            if let Err(e) = ctrl.set_policy(target_policy, false) {
+                        let hwnd_raw = hwnd.0 as isize;
+                        std::thread::spawn(move || match ctrl.set_policy(target_policy, false) {
+                            Ok(crate::entry::EntrySwitchOutcome::DirtyBlocked {
+                                dirty_pending,
+                                ..
+                            }) => {
+                                let items = ctrl.blocked_items();
+                                let detail = if items.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(": {}", items.join(", "))
+                                };
+                                let title = lang.tr(
+                                    "TideCache: Switch to Cold Blocked",
+                                    "TideCache：无法切回冷盘",
+                                );
+                                let body = match lang {
+                                    TrayLang::En => format!(
+                                        "{} dirty file(s) are locked by an active app{}. Close the app or open Dashboard to force.",
+                                        dirty_pending, detail
+                                    ),
+                                    TrayLang::Zh => format!(
+                                        "有 {} 个脏文件被程序占用{}。请关闭程序后重试，或在控制台选择强制切换。",
+                                        dirty_pending, detail
+                                    ),
+                                };
+                                show_tray_warning_balloon(hwnd_raw, title, &body);
+                            }
+                            Ok(crate::entry::EntrySwitchOutcome::ActiveProcessBlocked {
+                                active_pids,
+                                sample_exes,
+                                ..
+                            }) => {
+                                let detail = if sample_exes.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(": {}", sample_exes.join(", "))
+                                };
+                                let title = lang.tr(
+                                    "TideCache: Active App Running",
+                                    "TideCache：检测到程序正在运行",
+                                );
+                                let body = match lang {
+                                    TrayLang::En => format!(
+                                        "Blocked Lock Cold: {} app(s) still running{}. Close them first or open Dashboard to force.",
+                                        active_pids, detail
+                                    ),
+                                    TrayLang::Zh => format!(
+                                        "已拦截锁定冷盘：仍有 {} 个程序运行中{}。建议先退出程序，或在控制台强制切换。",
+                                        active_pids, detail
+                                    ),
+                                };
+                                show_tray_warning_balloon(hwnd_raw, title, &body);
+                            }
+                            Ok(crate::entry::EntrySwitchOutcome::Busy { .. }) => {
+                                let title = lang.tr(
+                                    "TideCache: Switch In Progress",
+                                    "TideCache：正在切换中",
+                                );
+                                let body = lang.tr(
+                                    "Another Cold/Hot switch is already running. Please wait a moment.",
+                                    "已有冷热切换正在执行，请等待当前切换完成。",
+                                );
+                                show_tray_warning_balloon(hwnd_raw, title, body);
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
                                 crate::tc_warn!(
                                     "TRAY",
                                     "set entry policy ({}) failed: {:#}",
                                     target_policy.as_str(),
                                     e
                                 );
+                                let title = lang.tr(
+                                    "TideCache: Mode Switch Failed",
+                                    "TideCache：冷热切换失败",
+                                );
+                                let body = format!("{:#}", e);
+                                show_tray_warning_balloon(hwnd_raw, title, &body);
                             }
                         });
                     }

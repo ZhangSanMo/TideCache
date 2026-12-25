@@ -4,7 +4,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 
 ## Hard invariants
 
-- **Interactive desktop session**: Run `tidecache-cli`, `tidecache-tray`, and all CFAPI integration tests/benchmarks in the user's interactive desktop session (never directly in Session 0). When an automation shell runs in `SessionId == 0`, dispatch CFAPI commands directly via a temporary interactive `ScheduledTask` (see `docs/cfapi-gotchas.md#session-0-restriction`) and clean up the task on exit—never hand the command back to the user.
+- **Interactive desktop session**: Run `tidecache-cli`, `tidecache-tray`, and all CFAPI tests/benchmarks in the user's interactive desktop session. When an automation shell runs in `SessionId == 0`, dispatch CFAPI commands directly via a temporary self-cleaning interactive `ScheduledTask` (see `docs/cfapi-gotchas.md#session-0-restriction`) and verify the captured output before replying.
 - **HDD single source of truth**: Preserve cold data on HDD. Flush dirty SSD edits atomically to HDD and confirm `InSync` before any dehydration.
 - **TBW discipline**: Reuse existing `.sandbox*` fixtures instead of regenerating large test files; bound read-ahead proportionally (`<= 2× req_len`, max `256 KiB`) and prefer `4 KiB` / `16 KiB` alignment over `64 KiB` on random reads.
 - **Sandbox boundary**: Confine unattended tests and benchmarks to `.sandbox*` / `.tidecache_bench_sandbox` directories and clean up temporary mounts and registrations on exit.
@@ -14,12 +14,11 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 
 ## Context pointers
 
-- **CFAPI & Win32 gotchas** — read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) for Session 0 interactive `ScheduledTask` dispatch, `CfExecute` sizing/`cf_exec_locks`, `CANCEL_FETCH_DATA` ordering, placeholder attributes, sparse-unit WAF, `ReadDirectoryChangesW` / `ColdStoreWatcher` rules, `FILE_FLAG_NO_BUFFERING`, and `x86_64-pc-windows-gnu` dependency pins.
-- **Cross-module invariants** — read [`docs/architecture.md`](docs/architecture.md) for hydration, `RamReadCache`, targeted invalidation, write-back/`SelfWriteSuppressor`, live reconcile, S3-FIFO/heat-state defaults, tiered TBW throttling, IPC/`reload-rules`, `cold_store_health`, and telemetry (`build_rev`, session snapshots, 3-stage fetch timing).
-- **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase, checking verified acceptance/benchmark baselines, or reviewing test timing caveats.
+- **CFAPI & Win32 gotchas** — read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) for Session 0 interactive `ScheduledTask` dispatch (`explorer.exe` owner fallback), `CfExecute` sizing/`cf_exec_locks`, `CANCEL_FETCH_DATA` ordering, placeholder attributes, sparse-unit WAF, `ReadDirectoryChangesW` / `ColdStoreWatcher` rules, `FSCTL_SET_REPARSE_POINT` / `SetWinEventHook`, `FILE_FLAG_NO_BUFFERING`, and `x86_64-pc-windows-gnu` dependency pins.
+- **Cross-module invariants** — read [`docs/architecture.md`](docs/architecture.md) for Cold-default `EntryController` (three-path validation, policy arbitration, foolproofing gates), hydration/`RamReadCache`, targeted invalidation, write-back/`SelfWriteSuppressor`, live reconcile, S3-FIFO/heat-state defaults, tiered TBW throttling, IPC (`reload-rules`, `set-mode`), `cold_store_health`, and telemetry.
+- **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase, checking verified acceptance/benchmark baselines (Phases 0–11), or locating archived proposals in `docs/archive/`.
 - **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, `tidecache-cli.exe`, `tidecache-tray.exe`, or `tidecache-ui.exe`.
 - **Process attribution** — read [`docs/process-attribution.md`](docs/process-attribution.md) when changing `CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO` callback extraction, `ProcessTracker` / `top_fetch_processes`, or cold-scan defense boundaries.
-- **Zero-TBW cold passthrough (deferred)** — read [`docs/proposal-zero-tbw-cold-passthrough.md`](docs/proposal-zero-tbw-cold-passthrough.md) when evaluating symlink/ETW cold-by-default tiering or `[passthrough]` Junction bypass.
 
 ## Build & verify
 
@@ -37,4 +36,5 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
   - `tidecache-cli phase6-test --sandbox-dir E:\TideCache\.sandbox_poc`
   - `tidecache-cli phase7-test --sandbox-dir E:\TideCache\.sandbox_poc`
   - `tidecache-cli phase8-test --sandbox-dir E:\TideCache\.sandbox_p8`
+  - `tidecache-cli phase11-test`
   - `tidecache-cli bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256`

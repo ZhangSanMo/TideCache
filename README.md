@@ -3,6 +3,7 @@
 基于 Windows 原生 Cloud Files API（`cldapi.dll` + `cldflt.sys`）与 Rust 构建的 **HDD → SSD 冷热分层加速引擎**：
 
 - **零自定义内核驱动、零 UAC 提权**：直接依托原生 `cldflt.sys` 与 NTFS 稀疏占位符，规避驱动签名与反作弊拦截。
+- **默认冷入口（Zero-TBW 更新）与无感切热**：统一三路径模型（`entry_path` 固定 NTFS Junction、`cold_store` 机械盘源目录、`sync_root` SSD 热缓存），日常更新/校验直落 HDD（`0 B` SSD TBW），应用启动时经 `SetWinEventHook` 亚毫秒原子切换至 SSD 热加速，退出冷却后自动回冷并内置脏文件/活跃进程/断盘/并发防呆闸门。
 - **字节区间级局部水合（Partial Hydration）**：大体积资源包（如 10–50 GB `.pak`）仅将实际读取的热区间水合到 SSD，其余区间保持稀疏空洞。
 - **HDD 为唯一真相源 & 保护 SSD TBW**：内置 S3-FIFO（含 Ghost 队列与 `16 MiB` 局部脱水）、热度持久化、`4 KiB` 慢启动 + 等比预读上限、独立 `RamReadCache`（`512 KiB` HDD 分片）、分级 TBW 熔断（70% 软限 / 100% 硬限）、`NOT_CONTENT_INDEXED` 防索引以及脏文件双保险回写。
 
@@ -68,11 +69,13 @@ cargo build --release
 ## 集成验收与基准命令
 
 ```powershell
-# Phase 0 / Phase 1 / Phase 2 / Phase 4 自动化门禁验收（严格限定在 .sandbox 目录内）
+# Phase 0–11 自动化门禁验收（严格限定在 .sandbox 目录内）
 .\target\release\tidecache-cli.exe poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024
 .\target\release\tidecache-cli.exe phase1-test --sandbox-dir E:\TideCache\.sandbox_poc
 .\target\release\tidecache-cli.exe phase2-test --sandbox-dir E:\TideCache\.sandbox_poc
 .\target\release\tidecache-cli.exe phase4-test --sandbox-dir E:\TideCache\.sandbox_poc
+.\target\release\tidecache-cli.exe phase8-test --sandbox-dir E:\TideCache\.sandbox_p8
+.\target\release\tidecache-cli.exe phase11-test
 
 # Phase 3 真实磁盘基准测试（自动清理临时沙盒）
 .\target\release\tidecache-cli.exe bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256

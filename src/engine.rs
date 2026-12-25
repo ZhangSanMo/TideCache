@@ -300,6 +300,25 @@ impl StatusProvider for EngineStatusProvider {
                 .as_ref()
                 .map(|e| e.switching_state().to_string())
                 .unwrap_or_default(),
+            entry_active_pid_blocked: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.active_pid_blocked())
+                .unwrap_or(false),
+            entry_switch_seq: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.switch_seq())
+                .unwrap_or(0),
+            entry_last_switch_error: self
+                .entry_controller
+                .as_ref()
+                .and_then(|e| e.last_switch_error()),
+            entry_blocked_items: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.blocked_items())
+                .unwrap_or_default(),
             entry_auto_hot_count: self
                 .entry_controller
                 .as_ref()

@@ -1,6 +1,6 @@
 # Proposal: Zero-TBW Cold Passthrough Architecture
 
-Status: **Deferred (not implemented)**. Recorded 2026-12-23 as a candidate successor to CFAPI-only caching if telemetry proves one-shot cold reads cause material SSD wear, or if TideCache expands beyond gaming into general cold/hot storage.
+Status: **Archived (Deferred; zero-TBW updates & directory passthrough superseded by Phase 11)**. Recorded 2026-12-23 as historical design context for file-level ETW/symlink inversion; Phase 11 (`docs/archive/proposal-phase11-cold-default-entry.md`) delivers zero-TBW updates and `passthrough_dirs` without elevation or Developer Mode.
 
 ## Problem
 

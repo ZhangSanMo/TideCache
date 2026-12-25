@@ -180,6 +180,14 @@ pub struct StatusSnapshot {
     pub entry_last_trigger: Option<String>,
     #[serde(default)]
     pub entry_switching: String,
+    #[serde(default)]
+    pub entry_active_pid_blocked: bool,
+    #[serde(default)]
+    pub entry_switch_seq: u64,
+    #[serde(default)]
+    pub entry_last_switch_error: Option<String>,
+    #[serde(default)]
+    pub entry_blocked_items: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -796,6 +804,16 @@ fn handle_connection(
                 return;
             };
             if async_mode {
+                let sw_now = ctrl.switching_state();
+                if !sw_now.is_empty() {
+                    let body = format!(
+                        r#"{{"accepted":false,"action":"set-mode","error":"switch already in progress","switching":"{}"}}"#,
+                        sw_now
+                    );
+                    write_json(&mut stream, 409, "Conflict", &body);
+                    return;
+                }
+                let prev_seq = ctrl.switch_seq();
                 let ctrl_bg = Arc::clone(ctrl);
                 let _ = thread::Builder::new()
                     .name("tidecache-entry-switch".to_string())
@@ -810,8 +828,9 @@ fn handle_connection(
                         }
                     });
                 let body = format!(
-                    r#"{{"accepted":true,"action":"set-mode","async":true,"policy":"{}"}}"#,
-                    target_policy.as_str()
+                    r#"{{"accepted":true,"action":"set-mode","async":true,"policy":"{}","prev_seq":{}}}"#,
+                    target_policy.as_str(),
+                    prev_seq
                 );
                 write_json(&mut stream, 202, "Accepted", &body);
                 return;
@@ -834,11 +853,49 @@ fn handle_connection(
                     dirty_pending,
                     policy,
                 }) => {
-                    let body = format!(
-                        r#"{{"accepted":false,"action":"set-mode","error":"dirty files locked","dirty_pending":{},"mode":"hot","policy":"{}"}}"#,
-                        dirty_pending,
-                        policy.as_str()
-                    );
+                    let body = serde_json::json!({
+                        "accepted": false,
+                        "action": "set-mode",
+                        "error": "dirty files locked",
+                        "dirty_pending": dirty_pending,
+                        "blocked_items": ctrl.blocked_items(),
+                        "mode": "hot",
+                        "policy": policy.as_str(),
+                    })
+                    .to_string();
+                    write_json(&mut stream, 409, "Conflict", &body);
+                }
+                Ok(EntrySwitchOutcome::ActiveProcessBlocked {
+                    active_pids,
+                    sample_exes,
+                    policy,
+                }) => {
+                    let body = serde_json::json!({
+                        "accepted": false,
+                        "action": "set-mode",
+                        "error": "active processes running",
+                        "active_pids": active_pids,
+                        "blocked_items": sample_exes,
+                        "mode": "hot",
+                        "policy": policy.as_str(),
+                    })
+                    .to_string();
+                    write_json(&mut stream, 409, "Conflict", &body);
+                }
+                Ok(EntrySwitchOutcome::Busy {
+                    switching,
+                    mode,
+                    policy,
+                }) => {
+                    let body = serde_json::json!({
+                        "accepted": false,
+                        "action": "set-mode",
+                        "error": "switch already in progress",
+                        "switching": switching,
+                        "mode": mode.as_str(),
+                        "policy": policy.as_str(),
+                    })
+                    .to_string();
                     write_json(&mut stream, 409, "Conflict", &body);
                 }
                 Ok(EntrySwitchOutcome::AbortedByActivity { mode, policy }) => {
@@ -1125,6 +1182,10 @@ mod tests {
                 entry_last_switch_ms: 0,
                 entry_last_trigger: None,
                 entry_switching: String::new(),
+                entry_active_pid_blocked: false,
+                entry_switch_seq: 0,
+                entry_last_switch_error: None,
+                entry_blocked_items: vec![],
             }
         }
     }
@@ -1323,6 +1384,156 @@ mod tests {
         assert_eq!(c_pid, 200);
         assert!(b_pid.contains("\"tracked\":true"));
         assert_eq!(ctrl.active_pid_count(), 1);
+
+        srv.stop();
+        let _ = std::fs::remove_dir(&entry_dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ipc_async_set_mode_foolproofing_closed_loop() {
+        struct LiveEntryProvider {
+            ctrl: Arc<EntryController>,
+        }
+        impl StatusProvider for LiveEntryProvider {
+            fn snapshot(&self) -> StatusSnapshot {
+                let mut snap = DummyProvider.snapshot();
+                snap.entry_path = self.ctrl.entry_path().display().to_string();
+                snap.entry_mode = self.ctrl.mode().as_str().to_string();
+                snap.entry_policy = self.ctrl.policy().as_str().to_string();
+                snap.entry_active_pids = self.ctrl.active_pid_count();
+                snap.entry_dirty_blocked = self.ctrl.dirty_blocked();
+                snap.entry_active_pid_blocked = self.ctrl.active_pid_blocked();
+                snap.entry_switch_seq = self.ctrl.switch_seq();
+                snap.entry_last_switch_error = self.ctrl.last_switch_error();
+                snap.entry_blocked_items = self.ctrl.blocked_items();
+                snap.entry_switching = self.ctrl.switching_state().to_string();
+                snap
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_ipc_foolproof_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        std::fs::create_dir_all(&cold_dir).unwrap();
+        std::fs::create_dir_all(&sync_dir).unwrap();
+
+        let dirty = crate::writeback::DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = crate::fetch_engine::FetchEngine::new(
+            cold_dir.clone(),
+            1,
+            0,
+            access,
+            rules,
+            tbw,
+            false,
+        );
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            crate::config::EntrySection::default(),
+            Arc::clone(&dirty),
+            fetch,
+            Arc::clone(&metrics),
+            None,
+            None,
+        );
+        ctrl.init_on_startup().unwrap();
+
+        let srv = IpcServer::start_with_entry(
+            sync_dir.clone(),
+            cold_dir.clone(),
+            Arc::clone(&metrics),
+            None,
+            Arc::new(LiveEntryProvider {
+                ctrl: Arc::clone(&ctrl),
+            }),
+            Some(Arc::clone(&ctrl)),
+            false,
+        )
+        .unwrap();
+
+        let poll_seq = |disc: &InstanceDiscovery, prev: u64| -> StatusSnapshot {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let (c, b) = send_ipc_request(disc, "GET", "/api/status").unwrap();
+                assert_eq!(c, 200);
+                let s: StatusSnapshot = serde_json::from_str(&b).unwrap();
+                if s.entry_switch_seq > prev || std::time::Instant::now() >= deadline {
+                    return s;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // 1. Async switch to ManualHot -> prev_seq returned, status converges to Hot with no error.
+        let (c1, b1) = send_ipc_request(
+            &srv.discovery,
+            "POST",
+            "/api/actions/set-mode?policy=manual_hot&async=true",
+        )
+        .unwrap();
+        assert_eq!(c1, 202);
+        let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+        let seq1 = v1["prev_seq"].as_u64().unwrap();
+        let st1 = poll_seq(&srv.discovery, seq1);
+        assert!(st1.entry_switch_seq > seq1);
+        assert_eq!(st1.entry_mode, "hot");
+        assert_eq!(st1.entry_policy, "manual_hot");
+        assert!(st1.entry_last_switch_error.is_none());
+
+        // 2. Register alive PID, then async ManualCold -> blocked via status snapshot (no silent failure!).
+        let pid_url = format!("/api/actions/track-pid?pid={}", std::process::id());
+        let (cp, _) = send_ipc_request(&srv.discovery, "POST", &pid_url).unwrap();
+        assert_eq!(cp, 200);
+
+        let (c2, b2) = send_ipc_request(
+            &srv.discovery,
+            "POST",
+            "/api/actions/set-mode?policy=manual_cold&async=true",
+        )
+        .unwrap();
+        assert_eq!(c2, 202);
+        let v2: serde_json::Value = serde_json::from_str(&b2).unwrap();
+        let seq2 = v2["prev_seq"].as_u64().unwrap();
+        let st2 = poll_seq(&srv.discovery, seq2);
+        assert!(st2.entry_switch_seq > seq2);
+        assert_eq!(st2.entry_mode, "hot");
+        assert!(st2.entry_active_pid_blocked);
+        assert!(st2.entry_last_switch_error.is_some());
+        assert!(!st2.entry_blocked_items.is_empty());
+
+        // 3. Async ManualCold with force=true bypasses both active PID & dirty file and clears errors.
+        dirty.mark_dirty("saves\\autosave.sav");
+        let (c3, b3) = send_ipc_request(
+            &srv.discovery,
+            "POST",
+            "/api/actions/set-mode?policy=manual_cold&force=true&async=true",
+        )
+        .unwrap();
+        assert_eq!(c3, 202);
+        let v3: serde_json::Value = serde_json::from_str(&b3).unwrap();
+        let seq3 = v3["prev_seq"].as_u64().unwrap();
+        let st3 = poll_seq(&srv.discovery, seq3);
+        assert!(st3.entry_switch_seq > seq3);
+        assert_eq!(st3.entry_mode, "cold");
+        assert_eq!(st3.entry_policy, "manual_cold");
+        assert!(!st3.entry_active_pid_blocked);
+        assert!(!st3.entry_dirty_blocked);
+        assert!(st3.entry_last_switch_error.is_none());
+        assert!(st3.entry_blocked_items.is_empty());
 
         srv.stop();
         let _ = std::fs::remove_dir(&entry_dir);

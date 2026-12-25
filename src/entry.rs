@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    CreateFileW, GetVolumeInformationW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
@@ -128,6 +128,16 @@ pub enum EntrySwitchOutcome {
         dirty_pending: usize,
         policy: EntryControlPolicy,
     },
+    ActiveProcessBlocked {
+        active_pids: usize,
+        sample_exes: Vec<String>,
+        policy: EntryControlPolicy,
+    },
+    Busy {
+        switching: String,
+        mode: EntryMode,
+        policy: EntryControlPolicy,
+    },
     AbortedByActivity {
         mode: EntryMode,
         policy: EntryControlPolicy,
@@ -188,6 +198,82 @@ pub fn is_path_inside(child: &Path, parent: &Path) -> bool {
         return true;
     }
     c.starts_with(&p) && c.as_bytes().get(p.len()) == Some(&b'\\')
+}
+
+fn is_drive_root_path(p: &Path) -> bool {
+    let norm = normalize_win_path(p);
+    let bytes = norm.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn query_volume_filesystem(p: &Path) -> Option<String> {
+    let norm = clean_abs_path(p).ok()?;
+    let bytes = norm.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    let root = format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+    let wide = to_wide_path(Path::new(&root));
+    let mut fs_buf = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            None,
+            None,
+            Some(&mut fs_buf),
+        )
+        .is_ok()
+    };
+    if !ok {
+        return None;
+    }
+    let nul = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+    Some(String::from_utf16_lossy(&fs_buf[..nul]))
+}
+
+/// Validate the three-path model (`entry_path`, `cold_store`, `sync_root`) to prevent
+/// junction loops, nested overlaps, drive-root junctions, or non-NTFS entry volumes.
+pub fn validate_entry_paths(entry_path: &Path, cold_store: &Path, sync_root: &Path) -> Result<()> {
+    let ep = normalize_win_path(entry_path);
+    let cs = normalize_win_path(cold_store);
+    let sr = normalize_win_path(sync_root);
+    if ep.is_empty() || cs.is_empty() || sr.is_empty() {
+        bail!("entry_path, cold_store, and sync_root must all be non-empty paths");
+    }
+    if is_drive_root_path(entry_path) {
+        bail!(
+            "entry_path {} cannot be a drive root (NTFS directory junctions require a subdirectory)",
+            entry_path.display()
+        );
+    }
+    let pairs: [(&str, &Path, &str, &Path); 3] = [
+        ("entry_path", entry_path, "cold_store", cold_store),
+        ("entry_path", entry_path, "sync_root", sync_root),
+        ("cold_store", cold_store, "sync_root", sync_root),
+    ];
+    for (name_a, path_a, name_b, path_b) in pairs {
+        if is_path_inside(path_a, path_b) || is_path_inside(path_b, path_a) {
+            bail!(
+                "{} ({}) and {} ({}) must not be identical or nested inside each other",
+                name_a,
+                path_a.display(),
+                name_b,
+                path_b.display()
+            );
+        }
+    }
+    if let Some(fs_name) = query_volume_filesystem(entry_path) {
+        if !fs_name.eq_ignore_ascii_case("NTFS") {
+            bail!(
+                "entry_path {} is on a {} volume; NTFS is required for atomic directory junctions",
+                entry_path.display(),
+                fs_name
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Zero-dependency case-insensitive glob matcher supporting `*` and `?` wildcards.
@@ -736,8 +822,11 @@ pub struct EntryController {
     policy_atomic: AtomicU8,
     switching_to: AtomicU8,
     dirty_blocked: AtomicBool,
+    active_pid_blocked: AtomicBool,
     needs_startup_reconcile: AtomicBool,
     cold_changes_pending: AtomicBool,
+    last_watcher_overflows: AtomicU64,
+    switch_seq: AtomicU64,
     defer_cold_watcher: Arc<AtomicBool>,
     arb: Mutex<EntryArbState>,
     transition_lock: Mutex<()>,
@@ -754,6 +843,8 @@ pub struct EntryController {
     ignored_exe_hits: AtomicU64,
     last_switch_ms: AtomicU64,
     last_trigger: Mutex<Option<String>>,
+    last_switch_error: Mutex<Option<String>>,
+    blocked_items: Mutex<Vec<String>>,
     on_transition: Mutex<Option<EntryTransitionCallback>>,
 }
 
@@ -772,6 +863,7 @@ impl EntryController {
     ) -> Arc<Self> {
         let initial_mode = EntryMode::parse(&entry_cfg.default_mode).unwrap_or(EntryMode::Cold);
         let defer = Arc::new(AtomicBool::new(initial_mode == EntryMode::Cold));
+        let init_ov = dirty_tracker.watcher_overflows.load(Ordering::Acquire);
         Arc::new(Self {
             entry_path,
             cold_store,
@@ -781,8 +873,11 @@ impl EntryController {
             policy_atomic: AtomicU8::new(EntryControlPolicy::Auto as u8),
             switching_to: AtomicU8::new(0),
             dirty_blocked: AtomicBool::new(false),
+            active_pid_blocked: AtomicBool::new(false),
             needs_startup_reconcile: AtomicBool::new(initial_mode == EntryMode::Cold),
             cold_changes_pending: AtomicBool::new(false),
+            last_watcher_overflows: AtomicU64::new(init_ov),
+            switch_seq: AtomicU64::new(0),
             defer_cold_watcher: defer,
             arb: Mutex::new(EntryArbState {
                 policy: EntryControlPolicy::Auto,
@@ -804,6 +899,8 @@ impl EntryController {
             ignored_exe_hits: AtomicU64::new(0),
             last_switch_ms: AtomicU64::new(0),
             last_trigger: Mutex::new(None),
+            last_switch_error: Mutex::new(None),
+            blocked_items: Mutex::new(Vec::new()),
             on_transition: Mutex::new(None),
         })
     }
@@ -875,6 +972,10 @@ impl EntryController {
         &self.sync_root
     }
 
+    pub fn dirty_tracker(&self) -> &Arc<DirtyTracker> {
+        &self.dirty_tracker
+    }
+
     pub fn mode(&self) -> EntryMode {
         EntryMode::from_u8(self.mode.load(Ordering::Acquire))
     }
@@ -894,6 +995,131 @@ impl EntryController {
 
     pub fn dirty_blocked(&self) -> bool {
         self.dirty_blocked.load(Ordering::Acquire)
+    }
+
+    pub fn active_pid_blocked(&self) -> bool {
+        self.active_pid_blocked.load(Ordering::Acquire)
+    }
+
+    pub fn switch_seq(&self) -> u64 {
+        self.switch_seq.load(Ordering::Acquire)
+    }
+
+    pub fn last_switch_error(&self) -> Option<String> {
+        self.last_switch_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn blocked_items(&self) -> Vec<String> {
+        self.blocked_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn clear_switch_block_state(&self) {
+        self.dirty_blocked.store(false, Ordering::Release);
+        self.active_pid_blocked.store(false, Ordering::Release);
+        *self
+            .last_switch_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        self.blocked_items
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn record_switch_block_state(
+        &self,
+        err: String,
+        items: Vec<String>,
+        dirty_blocked: bool,
+        active_blocked: bool,
+    ) {
+        self.dirty_blocked.store(dirty_blocked, Ordering::Release);
+        self.active_pid_blocked
+            .store(active_blocked, Ordering::Release);
+        *self
+            .last_switch_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(err);
+        *self.blocked_items.lock().unwrap_or_else(|e| e.into_inner()) = items;
+    }
+
+    fn bump_switch_seq(&self) {
+        self.switch_seq.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn sample_active_exes(&self, pids: &[u32], limit: usize) -> Vec<String> {
+        let mut out = Vec::with_capacity(limit.min(pids.len()));
+        for &pid in pids.iter().take(limit) {
+            let label = query_process_exe_path(pid)
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .unwrap_or_else(|| format!("PID {}", pid));
+            out.push(format!("{} (PID {})", label, pid));
+        }
+        out
+    }
+
+    /// Detect external junction tampering/drift before executing a switch and reconcile
+    /// in-memory `mode` to match the real NTFS junction target on disk.
+    fn sync_physical_mode_locked(&self) {
+        let Ok(Some(target)) = get_junction_target(&self.entry_path) else {
+            return;
+        };
+        let norm_tgt = normalize_win_path(&target);
+        let norm_hot = normalize_win_path(&self.sync_root);
+        let norm_cold = normalize_win_path(&self.cold_store);
+        let mem_mode = self.mode();
+        if norm_tgt == norm_cold && mem_mode != EntryMode::Cold {
+            crate::tc_warn!(
+                "ENTRY",
+                "detected external junction drift: {} physically points to Cold ({}) while memory was Hot; syncing state",
+                self.entry_path.display(),
+                target.display()
+            );
+            self.mode.store(EntryMode::Cold as u8, Ordering::Release);
+            self.defer_cold_watcher.store(true, Ordering::Release);
+            self.cold_changes_pending.store(true, Ordering::Release);
+        } else if norm_tgt == norm_hot && mem_mode != EntryMode::Hot {
+            crate::tc_warn!(
+                "ENTRY",
+                "detected external junction drift: {} physically points to Hot ({}) while memory was Cold; syncing state",
+                self.entry_path.display(),
+                target.display()
+            );
+            self.mode.store(EntryMode::Hot as u8, Ordering::Release);
+            self.defer_cold_watcher.store(false, Ordering::Release);
+        }
+    }
+
+    /// If `ReadDirectoryChangesW` experienced buffer overflows while in Hot mode,
+    /// run a fallback placeholder scan before `Hot -> Cold` so no `NOT_IN_SYNC` file
+    /// is ever left behind on SSD.
+    fn ensure_overflow_dirty_scan_locked(&self) {
+        let cur_ov = self.dirty_tracker.watcher_overflows.load(Ordering::Acquire);
+        let prev_ov = self.last_watcher_overflows.load(Ordering::Acquire);
+        if cur_ov > prev_ov {
+            crate::tc_warn!(
+                "ENTRY",
+                "watcher overflow detected ({} -> {}); running fallback dirty placeholder scan before Hot -> Cold",
+                prev_ov,
+                cur_ov
+            );
+            let found =
+                crate::writeback::scan_dirty_placeholders(&self.sync_root, &self.dirty_tracker);
+            if found > 0 {
+                crate::tc_info!(
+                    "ENTRY",
+                    "fallback dirty scan recovered {} pending dirty file(s) before Hot -> Cold",
+                    found
+                );
+            }
+            self.last_watcher_overflows.store(cur_ov, Ordering::Release);
+        }
     }
 
     pub fn active_pid_count(&self) -> usize {
@@ -947,6 +1173,7 @@ impl EntryController {
     /// (following config `default_mode`) and performing crash/reboot self-healing if
     /// `entry_path` was left pointing to `sync_root` while `default_mode == "cold"`.
     pub fn init_on_startup(&self) -> Result<()> {
+        validate_entry_paths(&self.entry_path, &self.cold_store, &self.sync_root)?;
         let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
@@ -956,6 +1183,11 @@ impl EntryController {
         }
         self.policy_atomic
             .store(EntryControlPolicy::Auto as u8, Ordering::Release);
+        self.last_watcher_overflows.store(
+            self.dirty_tracker.watcher_overflows.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.clear_switch_block_state();
 
         let cfg = self.config_snapshot();
         let default_mode = EntryMode::parse(&cfg.default_mode).unwrap_or(EntryMode::Cold);
@@ -1043,7 +1275,7 @@ impl EntryController {
                 );
             }
             EntryMode::Hot => {
-                self.run_alignment_reconcile_locked(&cfg);
+                self.run_alignment_reconcile_locked(&cfg)?;
                 set_junction_target(&self.entry_path, &self.sync_root)?;
                 self.mode.store(EntryMode::Hot as u8, Ordering::Release);
                 self.defer_cold_watcher.store(false, Ordering::Release);
@@ -1060,12 +1292,30 @@ impl EntryController {
         Ok(())
     }
 
-    fn run_alignment_reconcile_locked(&self, cfg: &EntrySection) {
+    /// Run pre-Hot alignment reconcile. Returns `Ok(has_skipped_errors)`:
+    /// - `Err(e)` if cold_store could not be reconciled at all (caller MUST abort `Cold -> Hot`
+    ///   and keep `needs_startup_reconcile` / `cold_changes_pending` set).
+    /// - `Ok(true)` if reconcile finished with partial skipped errors (caller may proceed,
+    ///   but keeps `cold_changes_pending = true` so next switch retries).
+    fn run_alignment_reconcile_locked(&self, cfg: &EntrySection) -> Result<bool> {
+        // Pre-flight liveness check: if cold_store root itself is offline/unreadable,
+        // abort Cold -> Hot immediately instead of entering a stale Hot view.
+        if let Err(e) = fs::read_dir(&self.cold_store) {
+            let os_code = e.raw_os_error();
+            let msg = format!(
+                "cold_store {} is unreachable before Cold -> Hot: {}",
+                self.cold_store.display(),
+                e
+            );
+            self.metrics.record_cold_io_err(os_code, msg.clone());
+            crate::tc_warn!("ENTRY", "{}", msg);
+            bail!("{}", msg);
+        }
         if cfg.use_usn_sync {
             if let Some(ref usn_path) = self.usn_state_file {
                 if let Some(true) = check_usn_journal_no_changes(&self.cold_store, usn_path) {
                     crate::tc_info!("ENTRY", "USN Journal confirmed 0 HDD changes; skipped reconcile");
-                    return;
+                    return Ok(false);
                 }
             }
         }
@@ -1082,6 +1332,12 @@ impl EntryController {
                     .set_last_reconcile(ReconcileSummary::from_stats(&st));
                 if st.errors_skipped == 0 {
                     self.metrics.record_cold_io_ok();
+                } else {
+                    crate::tc_warn!(
+                        "ENTRY",
+                        "pre-Hot alignment finished with {} skipped error(s); will re-check on next switch",
+                        st.errors_skipped
+                    );
                 }
                 if st.dirs_added > 0
                     || st.files_added > 0
@@ -1098,9 +1354,11 @@ impl EntryController {
                         st.conflicts_preserved
                     );
                 }
+                Ok(st.errors_skipped > 0)
             }
             Err(e) => {
-                crate::tc_warn!("ENTRY", "pre-Hot alignment reconcile failed: {:#}", e);
+                crate::tc_warn!("ENTRY", "pre-Hot alignment reconcile failed (aborting Cold -> Hot): {:#}", e);
+                Err(e).context("pre-Hot alignment reconcile failed")
             }
         }
     }
@@ -1115,14 +1373,19 @@ impl EntryController {
                 "ENTRY",
                 "switching Cold -> Hot: running pre-Hot alignment reconcile..."
             );
-            self.run_alignment_reconcile_locked(cfg);
+            let has_skipped_errors = self.run_alignment_reconcile_locked(cfg)?;
             self.needs_startup_reconcile.store(false, Ordering::Release);
-            self.cold_changes_pending.store(false, Ordering::Release);
+            self.cold_changes_pending
+                .store(has_skipped_errors, Ordering::Release);
         }
         set_junction_target(&self.entry_path, &self.sync_root)?;
         self.defer_cold_watcher.store(false, Ordering::Release);
         self.mode.store(EntryMode::Hot as u8, Ordering::Release);
-        self.dirty_blocked.store(false, Ordering::Release);
+        self.last_watcher_overflows.store(
+            self.dirty_tracker.watcher_overflows.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.clear_switch_block_state();
         Ok(())
     }
 
@@ -1162,16 +1425,20 @@ impl EntryController {
         self.defer_cold_watcher.store(true, Ordering::Release);
         set_junction_target(&self.entry_path, &self.cold_store)?;
         self.mode.store(EntryMode::Cold as u8, Ordering::Release);
-        self.dirty_blocked.store(false, Ordering::Release);
+        self.clear_switch_block_state();
         Ok(())
     }
 
     /// Set the explicit control policy (`Auto`, `ManualCold`, or `ManualHot`).
     ///
-    /// - `ManualHot`: switches to `Hot` (if needed) and disables automatic `Hot -> Cold`.
-    /// - `ManualCold`: enforces the Dirty-Drain Gate (unless `force == true`), switches to `Cold`,
-    ///   and disables automatic `Cold -> Hot`. If blocked by locked dirty files, the previous
-    ///   policy is preserved so `ManualCold` never reports an inconsistent `Hot` physical state.
+    /// - Uses non-blocking `try_lock` on `transition_lock` so rapid repeated clicks return
+    ///   `EntrySwitchOutcome::Busy` instead of queuing out-of-order flips.
+    /// - Reconciles external NTFS junction drift before switching.
+    /// - `ManualHot`: switches to `Hot` (if needed, aborting if pre-Hot alignment fails)
+    ///   and disables automatic `Hot -> Cold`.
+    /// - `ManualCold`: enforces both Active-Process Soft-Gate and Dirty-Drain Gate
+    ///   (with `watcher_overflows` fallback scan) unless `force == true`, switches to `Cold`,
+    ///   and disables automatic `Cold -> Hot`.
     /// - `Auto`: restores automatic management and immediately converges to `Hot` if any tracked
     ///   process is alive (or `default_mode == Hot`), or starts exit cooldown if idle in `Hot`.
     pub fn set_policy(
@@ -1179,7 +1446,25 @@ impl EntryController {
         target_policy: EntryControlPolicy,
         force: bool,
     ) -> Result<EntrySwitchOutcome> {
-        let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = match self.transition_lock.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let sw = self.switching_state().to_string();
+                crate::tc_info!(
+                    "ENTRY",
+                    "rejected concurrent set_policy({}) while switch is in progress (switching={})",
+                    target_policy.as_str(),
+                    sw
+                );
+                return Ok(EntrySwitchOutcome::Busy {
+                    switching: sw,
+                    mode: self.mode(),
+                    policy: self.policy(),
+                });
+            }
+        };
+        self.sync_physical_mode_locked();
         let current_mode = self.mode();
         let prev_policy = self.policy();
         let cfg = self.config_snapshot();
@@ -1189,10 +1474,15 @@ impl EntryController {
                 let mut mode_changed = false;
                 let t0 = Instant::now();
                 if current_mode != EntryMode::Hot {
-                    self.flip_to_hot_locked(&cfg)?;
+                    if let Err(e) = self.flip_to_hot_locked(&cfg) {
+                        let msg = format!("Cold -> Hot failed: {:#}", e);
+                        self.record_switch_block_state(msg, Vec::new(), false, false);
+                        self.bump_switch_seq();
+                        return Err(e);
+                    }
                     mode_changed = true;
                 } else {
-                    self.dirty_blocked.store(false, Ordering::Release);
+                    self.clear_switch_block_state();
                 }
                 {
                     let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
@@ -1202,6 +1492,7 @@ impl EntryController {
                 }
                 self.policy_atomic
                     .store(EntryControlPolicy::ManualHot as u8, Ordering::Release);
+                self.bump_switch_seq();
                 let changed = mode_changed || prev_policy != EntryControlPolicy::ManualHot;
                 if mode_changed {
                     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1227,39 +1518,93 @@ impl EntryController {
                 let mut mode_changed = false;
                 let t0 = Instant::now();
                 if current_mode != EntryMode::Cold {
+                    // Guard 1: Active-Process Soft-Gate (unless force == true).
+                    let active_list: Vec<u32> = {
+                        let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+                        st.active_pids.retain(|&pid| is_pid_alive(pid));
+                        let mut v: Vec<u32> = st.active_pids.iter().copied().collect();
+                        v.sort_unstable();
+                        v
+                    };
+                    if !active_list.is_empty() && !force {
+                        let sample_exes = self.sample_active_exes(&active_list, 5);
+                        let msg = format!(
+                            "active_process_blocked: {} active process(es): {}",
+                            active_list.len(),
+                            sample_exes.join(", ")
+                        );
+                        self.record_switch_block_state(msg, sample_exes.clone(), false, true);
+                        self.bump_switch_seq();
+                        crate::logging::record_event(
+                            "entry_active_pid_blocked",
+                            serde_json::json!({
+                                "trigger": "manual_cold",
+                                "active_pids": active_list.len(),
+                                "sample_exes": &sample_exes,
+                            }),
+                        );
+                        crate::tc_warn!(
+                            "ENTRY",
+                            "manual_cold blocked by {} active process(es): {:?}",
+                            active_list.len(),
+                            sample_exes
+                        );
+                        return Ok(EntrySwitchOutcome::ActiveProcessBlocked {
+                            active_pids: active_list.len(),
+                            sample_exes,
+                            policy: prev_policy,
+                        });
+                    }
+
                     let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Cold);
                     crate::tc_info!(
                         "ENTRY",
                         "switching Hot -> Cold (manual_cold): draining dirty writes..."
                     );
+                    // Guard 2: Fallback placeholder scan if watcher ever overflowed.
+                    self.ensure_overflow_dirty_scan_locked();
                     if let Some(ref wb) = self.wb_flush {
                         wb.flush_now_sync(Duration::from_secs(10));
                     }
                     let pending = self.dirty_tracker.pending_len();
                     if pending > 0 && !force {
-                        self.dirty_blocked.store(true, Ordering::Release);
+                        let sample_paths = self.dirty_tracker.sample_pending_paths(5);
+                        let msg = format!(
+                            "dirty_blocked: {} locked dirty file(s): {}",
+                            pending,
+                            sample_paths.join(", ")
+                        );
+                        self.record_switch_block_state(msg, sample_paths.clone(), true, false);
+                        self.bump_switch_seq();
                         self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
                         crate::logging::record_event(
                             "entry_dirty_blocked",
                             serde_json::json!({
                                 "trigger": "manual_cold",
                                 "dirty_pending": pending,
+                                "sample_paths": &sample_paths,
                             }),
                         );
                         crate::tc_warn!(
                             "ENTRY",
-                            "manual_cold blocked by {} pending/locked dirty file(s)",
-                            pending
+                            "manual_cold blocked by {} pending/locked dirty file(s): {:?}",
+                            pending,
+                            sample_paths
                         );
                         return Ok(EntrySwitchOutcome::DirtyBlocked {
                             dirty_pending: pending,
                             policy: prev_policy,
                         });
                     }
-                    self.flip_to_cold_locked()?;
+                    if let Err(e) = self.flip_to_cold_locked() {
+                        let msg = format!("Hot -> Cold failed: {:#}", e);
+                        self.record_switch_block_state(msg, Vec::new(), false, false);
+                        self.bump_switch_seq();
+                        return Err(e);
+                    }
                     mode_changed = true;
                 } else {
-                    self.dirty_blocked.store(false, Ordering::Release);
+                    self.clear_switch_block_state();
                 }
                 {
                     let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
@@ -1269,6 +1614,7 @@ impl EntryController {
                 }
                 self.policy_atomic
                     .store(EntryControlPolicy::ManualCold as u8, Ordering::Release);
+                self.bump_switch_seq();
                 let changed = mode_changed || prev_policy != EntryControlPolicy::ManualCold;
                 if mode_changed {
                     let elapsed_ms = t0.elapsed().as_millis() as u64;
@@ -1322,10 +1668,18 @@ impl EntryController {
                 if current_mode == EntryMode::Cold
                     && ((has_active && cfg.auto_hot_on_launch) || default_mode == EntryMode::Hot)
                 {
-                    self.flip_to_hot_locked(&cfg)?;
+                    if let Err(e) = self.flip_to_hot_locked(&cfg) {
+                        let msg = format!("Auto Cold -> Hot failed: {:#}", e);
+                        self.record_switch_block_state(msg, Vec::new(), false, false);
+                        self.bump_switch_seq();
+                        return Err(e);
+                    }
                     final_mode = EntryMode::Hot;
                     mode_changed = true;
+                } else {
+                    self.clear_switch_block_state();
                 }
+                self.bump_switch_seq();
                 let changed = mode_changed || prev_policy != EntryControlPolicy::Auto;
                 if changed {
                     crate::tc_info!(
@@ -1395,6 +1749,7 @@ impl EntryController {
         }
 
         let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sync_physical_mode_locked();
         // Re-verify under transition_lock in case user switched to ManualCold while queued.
         let policy_now = self.policy();
         if policy_now != EntryControlPolicy::Auto {
@@ -1411,13 +1766,22 @@ impl EntryController {
             });
         }
 
+        let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Hot);
         let t0 = Instant::now();
         let need_align = self.needs_startup_reconcile.load(Ordering::Acquire)
             || self.cold_changes_pending.load(Ordering::Acquire);
         if need_align {
-            self.run_alignment_reconcile_locked(&cfg);
+            let has_skipped_errors = match self.run_alignment_reconcile_locked(&cfg) {
+                Ok(skipped) => skipped,
+                Err(e) => {
+                    let msg = format!("auto_hot alignment failed: {:#}", e);
+                    self.record_switch_block_state(msg, Vec::new(), false, false);
+                    return Err(e);
+                }
+            };
             self.needs_startup_reconcile.store(false, Ordering::Release);
-            self.cold_changes_pending.store(false, Ordering::Release);
+            self.cold_changes_pending
+                .store(has_skipped_errors, Ordering::Release);
         }
 
         // Second check after potentially slow reconcile: respect any ManualCold issued mid-reconcile.
@@ -1432,7 +1796,11 @@ impl EntryController {
         set_junction_target(&self.entry_path, &self.sync_root)?;
         self.defer_cold_watcher.store(false, Ordering::Release);
         self.mode.store(EntryMode::Hot as u8, Ordering::Release);
-        self.dirty_blocked.store(false, Ordering::Release);
+        self.last_watcher_overflows.store(
+            self.dirty_tracker.watcher_overflows.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.clear_switch_block_state();
         {
             let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
             st.last_all_exited = None;
@@ -1481,20 +1849,29 @@ impl EntryController {
             }
         }
 
+        let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Cold);
         let t0 = Instant::now();
+        self.ensure_overflow_dirty_scan_locked();
         // Flush dirty files without holding `arb` so new PIDs / manual commands never block.
         if let Some(ref wb) = self.wb_flush {
             wb.flush_now_sync(Duration::from_secs(10));
         }
         let pending = self.dirty_tracker.pending_len();
         if pending > 0 {
-            self.dirty_blocked.store(true, Ordering::Release);
+            let sample_paths = self.dirty_tracker.sample_pending_paths(5);
+            let msg = format!(
+                "dirty_blocked: {} locked dirty file(s): {}",
+                pending,
+                sample_paths.join(", ")
+            );
+            self.record_switch_block_state(msg, sample_paths.clone(), true, false);
             self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
             crate::logging::record_event(
                 "entry_dirty_blocked",
                 serde_json::json!({
                     "trigger": "auto_cold_cooldown",
                     "dirty_pending": pending,
+                    "sample_paths": &sample_paths,
                 }),
             );
             return Ok(EntrySwitchOutcome::DirtyBlocked {
@@ -1600,6 +1977,8 @@ impl EntryController {
                     );
                 }
                 Ok(EntrySwitchOutcome::AbortedByActivity { .. })
+                | Ok(EntrySwitchOutcome::ActiveProcessBlocked { .. })
+                | Ok(EntrySwitchOutcome::Busy { .. })
                 | Ok(EntrySwitchOutcome::Switched { changed: false, .. }) => {}
                 Err(e) => {
                     crate::tc_warn!("ENTRY", "auto-cold switch failed: {:#}", e);
@@ -2150,6 +2529,173 @@ mod tests {
 
         // Cleanup junction before remove_dir_all
         let _ = fs::remove_dir(&entry);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_validate_entry_paths_rejects_overlap_and_drive_root() {
+        // Drive root rejected
+        assert!(validate_entry_paths(
+            Path::new(r"F:\"),
+            Path::new(r"F:\Cold"),
+            Path::new(r"E:\Sync")
+        )
+        .is_err());
+        // Identical paths rejected
+        assert!(validate_entry_paths(
+            Path::new(r"F:\Games\A"),
+            Path::new(r"F:\Games\A"),
+            Path::new(r"E:\Sync")
+        )
+        .is_err());
+        // Nested child/parent rejected
+        assert!(validate_entry_paths(
+            Path::new(r"F:\Games\A"),
+            Path::new(r"F:\Games\A\Cold"),
+            Path::new(r"E:\Sync")
+        )
+        .is_err());
+        assert!(validate_entry_paths(
+            Path::new(r"F:\Games\A\Entry"),
+            Path::new(r"F:\Games\A"),
+            Path::new(r"E:\Sync")
+        )
+        .is_err());
+        // Sibling prefix with similar name MUST be allowed
+        assert!(validate_entry_paths(
+            Path::new(r"E:\TideCache\.test_entry"),
+            Path::new(r"E:\TideCache\.test_entry_cold"),
+            Path::new(r"E:\TideCache\.test_entry_sync")
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn test_foolproofing_active_pid_gate_busy_drift_and_align_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_entry_foolproof_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        fs::create_dir_all(&cold_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut cfg = EntrySection::default();
+        cfg.default_mode = "cold".to_string();
+
+        let dirty = DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            cfg,
+            Arc::clone(&dirty),
+            fetch,
+            metrics,
+            None,
+            None,
+        );
+        ctrl.init_on_startup().unwrap();
+
+        // 1. Switch to Hot, track alive PID (self), then ManualCold without force MUST be blocked.
+        ctrl.set_policy(EntryControlPolicy::ManualHot, false)
+            .unwrap();
+        let seq_before = ctrl.switch_seq();
+        ctrl.track_pid(std::process::id());
+        let res = ctrl.set_policy(EntryControlPolicy::ManualCold, false).unwrap();
+        match res {
+            EntrySwitchOutcome::ActiveProcessBlocked {
+                active_pids,
+                sample_exes,
+                policy,
+            } => {
+                assert_eq!(active_pids, 1);
+                assert!(!sample_exes.is_empty());
+                assert_eq!(policy, EntryControlPolicy::ManualHot);
+            }
+            other => panic!("expected ActiveProcessBlocked, got {:?}", other),
+        }
+        assert!(ctrl.active_pid_blocked());
+        assert!(ctrl.last_switch_error().is_some());
+        assert!(!ctrl.blocked_items().is_empty());
+        assert!(ctrl.switch_seq() > seq_before);
+        assert_eq!(ctrl.mode(), EntryMode::Hot);
+
+        // 2. ManualCold with force=true bypasses ActiveProcessBlocked and clears error state.
+        let forced = ctrl.set_policy(EntryControlPolicy::ManualCold, true).unwrap();
+        assert_eq!(
+            forced,
+            EntrySwitchOutcome::Switched {
+                mode: EntryMode::Cold,
+                policy: EntryControlPolicy::ManualCold,
+                changed: true,
+            }
+        );
+        assert!(!ctrl.active_pid_blocked());
+        assert!(ctrl.last_switch_error().is_none());
+        assert!(ctrl.blocked_items().is_empty());
+
+        // 3. External junction drift detection: flip junction externally to sync_root while
+        //    memory thinks it is Cold, then ManualHot must detect drift without error.
+        set_junction_target(&entry_dir, &sync_dir).unwrap();
+        assert_eq!(ctrl.mode(), EntryMode::Cold);
+        let drift_res = ctrl.set_policy(EntryControlPolicy::ManualHot, false).unwrap();
+        assert_eq!(
+            drift_res,
+            EntrySwitchOutcome::Switched {
+                mode: EntryMode::Hot,
+                policy: EntryControlPolicy::ManualHot,
+                changed: true,
+            }
+        );
+        assert_eq!(ctrl.mode(), EntryMode::Hot);
+
+        // 4. Busy rejection when transition_lock is held concurrently.
+        {
+            let _held = ctrl.transition_lock.lock().unwrap();
+            let busy = ctrl.set_policy(EntryControlPolicy::Auto, false).unwrap();
+            assert!(matches!(busy, EntrySwitchOutcome::Busy { .. }));
+        }
+
+        // 5. DirtyBlocked populates concrete sample paths.
+        ctrl.arb.lock().unwrap().active_pids.clear();
+        dirty.mark_dirty("saves\\slot1.sav");
+        let dirty_res = ctrl.set_policy(EntryControlPolicy::ManualCold, false).unwrap();
+        assert!(matches!(
+            dirty_res,
+            EntrySwitchOutcome::DirtyBlocked {
+                dirty_pending: 1,
+                ..
+            }
+        ));
+        assert!(ctrl.dirty_blocked());
+        assert_eq!(ctrl.blocked_items(), vec!["saves\\slot1.sav".to_string()]);
+
+        // 6. Pre-Hot alignment failure aborts Cold -> Hot and preserves cold_changes_pending.
+        ctrl.set_policy(EntryControlPolicy::ManualCold, true).unwrap();
+        ctrl.mark_cold_activity();
+        fs::remove_dir_all(&cold_dir).unwrap(); // Simulate cold_store offline/missing
+        let align_err = ctrl.set_policy(EntryControlPolicy::ManualHot, false);
+        assert!(
+            align_err.is_err(),
+            "Cold -> Hot must abort when pre-Hot alignment fails"
+        );
+        assert_eq!(ctrl.mode(), EntryMode::Cold);
+        assert!(ctrl.cold_changes_pending.load(Ordering::Acquire));
+        assert!(ctrl.last_switch_error().is_some());
+
+        let _ = fs::remove_dir(&entry_dir);
         let _ = fs::remove_dir_all(&base);
     }
 }

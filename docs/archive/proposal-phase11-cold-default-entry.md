@@ -1,6 +1,6 @@
 # Phase 11 Proposal: Cold-Default Entry & Config-Driven Zero-TBW Updates
 
-Status: **Implemented & Verified** (2026-12-25, Phases 11A + 11B + 11C).
+Status: **Implemented, Verified & Archived** (2026-12-25, Phases 11A + 11B + 11C + Cold/Hot Foolproofing Hardening). Active runtime invariants now live in [`../architecture.md`](../architecture.md) and [`../roadmap.md`](../roadmap.md).
 
 ## Problem & Design Goal
 
@@ -112,7 +112,8 @@ All tests run in isolated `.sandbox*` fixtures (unit tests = `0 B` disk wear; li
 - [x] **Gate 3 (Post-Update & Offline-Edit Heat Survival)**: Hydrate file A (`hot`) and file B (`hot`); flip to `Cold`, modify file B and add file C directly through `entry_path` (`0 B` SSD writes); also stop `run_mount_engine`, modify file D offline in `cold_store`, restart in `Cold` (assert zero eager HDD scan on idle boot), then flip `Cold → Hot` and assert file A retains 100% of its hydrated SSD bytes (`262,144 B`) while files B, C, and D appear as `0 B` dehydrated placeholders and read back byte-exact.
 - [x] **Gate 4 (Auto-Hot, `ignore_exes` & Auto-Cold)**: Launch a dummy GUI binary inside `entry_path` → assert `entry_mode` flips to `"hot"` via `SetWinEventHook` within `< 100 ms` (`50 ms` measured); launch a binary matching `ignore_exes` → assert `entry_mode` remains `"cold"`; exit GUI binary → assert automatic return to `"cold"` after `auto_cold_delay_secs`.
 - [x] **Gate 5 (Crash/Reboot Recovery & `tidecache-cli launch`)**: Leave `entry_path` pointing to `sync_root` with no active process and restart `run_mount_engine` → assert automatic recovery to `default_mode = "cold"`. Verify `tidecache-cli launch` flips `Hot` prior to child start (`0 ms` race) and exits cleanly.
-- [x] **Regression**: Existing `cargo test` (`61 passed`), `ui` tests (`12 passed`), and `phase8-test` (`ALL 5 GATES PASS`) pass with `0` warnings and `0` regressions.
+- [x] **Gate 6 (Cold/Hot Foolproofing E2E)**: Real GUI process (`fake_game.exe`) in `Hot` blocks non-forced `ManualCold` with `409 Conflict` + `entry_active_pid_blocked = true` + exe name in `entry_blocked_items`; `watcher_overflows` bump triggers fallback `scan_dirty_placeholders` that rescues a missed `NOT_IN_SYNC` file (`overflow_rescue.bin`) to `cold_store` with exact SHA-256 before flipping `Cold`.
+- [x] **Regression**: `cargo test --lib` (`70 passed`, 1 ignored), `cargo test --manifest-path ui/Cargo.toml` (`13 passed`), and `tidecache-cli phase11-test` (`Gates 1–6 PASS`) pass with `0` warnings and `0` regressions.
 
 ## Appendix: Migration Guide from Phase 10 (Zero Cache Wipe, ~10 Seconds)
 

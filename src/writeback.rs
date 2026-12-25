@@ -200,6 +200,14 @@ impl DirtyTracker {
         guard.contains_key(&key)
     }
 
+    /// Remove a path from the in-memory dirty map without touching disk.
+    /// Used by integration tests to simulate a `ReadDirectoryChangesW` missed event.
+    pub fn forget_dirty_for_test(&self, rel_path: &str) {
+        let key = Self::normalize(rel_path);
+        let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&key);
+    }
+
     /// Record a cold-store mutation initiated by `WritebackService` so `ColdStoreWatcher`
     /// suppresses its own echo events for a short window (`SELF_WRITE_SUPPRESS_TTL`).
     pub fn record_self_cold_write(&self, rel_path: &str) {
@@ -239,6 +247,53 @@ impl DirtyTracker {
             .unwrap_or_else(|e| e.into_inner())
             .len();
         d + del + ren
+    }
+
+    /// Return up to `limit` sample relative paths currently pending writeback/delete/rename,
+    /// for actionable user feedback when a `Hot -> Cold` switch is blocked.
+    pub fn sample_pending_paths(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(limit);
+        {
+            let guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let mut items: Vec<&str> = guard.values().map(|e| e.orig_rel.as_str()).collect();
+            items.sort_unstable();
+            for p in items {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(p.to_string());
+            }
+        }
+        {
+            let del = self
+                .pending_deletes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut items: Vec<&str> = del.values().map(|(orig, _)| orig.as_str()).collect();
+            items.sort_unstable();
+            for p in items {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(format!("[del] {}", p));
+            }
+        }
+        {
+            let ren = self
+                .pending_renames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (old_rel, new_rel, _) in ren.iter() {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(format!("[ren] {} -> {}", old_rel, new_rel));
+            }
+        }
+        out
     }
 
     /// Remap any tracked dirty entries under `old_prefix\` to `new_prefix\` when a
