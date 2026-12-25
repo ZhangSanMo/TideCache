@@ -35,8 +35,21 @@ mod win32 {
     const STILL_ACTIVE: Dword = 259;
     const SW_RESTORE: i32 = 9;
 
+    #[repr(C)]
+    struct SystemTime {
+        w_year: u16,
+        w_month: u16,
+        w_day_of_week: u16,
+        w_day: u16,
+        w_hour: u16,
+        w_minute: u16,
+        w_second: u16,
+        w_milliseconds: u16,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTime);
         fn CreateMutexW(
             lp_mutex_attributes: *const c_void,
             b_initial_owner: Bool,
@@ -186,6 +199,26 @@ mod win32 {
             }
         }
     }
+
+    pub fn local_timestamp_compact() -> String {
+        let mut st = SystemTime {
+            w_year: 0,
+            w_month: 0,
+            w_day_of_week: 0,
+            w_day: 0,
+            w_hour: 0,
+            w_minute: 0,
+            w_second: 0,
+            w_milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute, st.w_second
+        )
+    }
 }
 
 #[cfg(not(windows))]
@@ -196,6 +229,27 @@ mod win32 {
     }
     pub fn is_pid_alive(pid: u32) -> bool {
         pid != 0
+    }
+    pub fn local_timestamp_compact() -> String {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs().to_string())
+            .unwrap_or_else(|_| "0".to_string())
+    }
+}
+
+fn resolve_unique_diag_bundle_path(dir: &Path, ts: &str) -> PathBuf {
+    let base = dir.join(format!("diag-bundle-{}.json", ts));
+    if !base.exists() {
+        return base;
+    }
+    let mut seq = 2u32;
+    loop {
+        let candidate = dir.join(format!("diag-bundle-{}-{}.json", ts, seq));
+        if !candidate.exists() {
+            return candidate;
+        }
+        seq = seq.saturating_add(1);
     }
 }
 
@@ -2082,15 +2136,16 @@ impl TideUi {
                     async move {
                         match http_req(&disc, "GET", "/api/diag-bundle") {
                             Ok((200, body)) => {
-                                let out = std::env::var_os("LOCALAPPDATA")
+                                let dir = std::env::var_os("LOCALAPPDATA")
                                     .map(PathBuf::from)
                                     .unwrap_or_else(std::env::temp_dir)
                                     .join("TideCache")
-                                    .join("logs")
-                                    .join("diag-bundle.json");
-                                if let Some(parent) = out.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
+                                    .join("logs");
+                                let _ = std::fs::create_dir_all(&dir);
+                                let out = resolve_unique_diag_bundle_path(
+                                    &dir,
+                                    &win32::local_timestamp_compact(),
+                                );
                                 match std::fs::write(&out, body) {
                                     Ok(()) => format!(
                                         "{}: {}",
@@ -4431,6 +4486,33 @@ paths = ["images/"]
         );
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn diag_bundle_path_uses_timestamp_and_avoids_overwrite() {
+        let ts = win32::local_timestamp_compact();
+        assert_eq!(ts.len(), 15, "expected YYYYMMDD_HHMMSS, got {}", ts);
+        assert_eq!(ts.as_bytes()[8], b'_');
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tidecache_ui_diag_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let p1 = resolve_unique_diag_bundle_path(&tmp_dir, "20261224_233500");
+        assert_eq!(p1.file_name().unwrap(), "diag-bundle-20261224_233500.json");
+        std::fs::write(&p1, b"{}").unwrap();
+
+        let p2 = resolve_unique_diag_bundle_path(&tmp_dir, "20261224_233500");
+        assert_eq!(p2.file_name().unwrap(), "diag-bundle-20261224_233500-2.json");
+        std::fs::write(&p2, b"{}").unwrap();
+
+        let p3 = resolve_unique_diag_bundle_path(&tmp_dir, "20261224_233500");
+        assert_eq!(p3.file_name().unwrap(), "diag-bundle-20261224_233500-3.json");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
