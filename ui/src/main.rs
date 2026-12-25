@@ -3502,6 +3502,128 @@ fn view_trends(series: &[TimeSeriesPoint], lang: Lang) -> Element<'_, Message> {
     scrollable(content).height(Length::Fill).into()
 }
 
+/// Workaround for `iced_tiny_skia` 0.13 ignoring `Text::Paragraph.clip_bounds`
+/// (`clip_bounds: _, // TODO` in `iced_tiny_skia/src/engine.rs`).
+/// Wrapping `text_input` in `with_layer` forces a real `tiny_skia::Mask` clip so
+/// long input text never bleeds outside the input box into adjacent widgets.
+struct ClipLayer<'a, Message> {
+    content: Element<'a, Message>,
+}
+
+fn clip_layer<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    Element::new(ClipLayer {
+        content: content.into(),
+    })
+}
+
+impl<'a, Message> iced::advanced::Widget<Message, Theme, Renderer> for ClipLayer<'a, Message> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content.as_widget().layout(tree, renderer, limits)
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        if let Some(clipped) = layout.bounds().intersection(viewport) {
+            renderer.with_layer(clipped, |renderer| {
+                self.content.as_widget().draw(
+                    tree, renderer, theme, style, layout, cursor, &clipped,
+                );
+            });
+        }
+    }
+
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn operate(
+        &self,
+        state: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.content
+            .as_widget()
+            .operate(state, layout, renderer, operation);
+    }
+
+    fn on_event(
+        &mut self,
+        state: &mut iced::advanced::widget::Tree,
+        event: iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> iced::event::Status {
+        self.content.as_widget_mut().on_event(
+            state, event, layout, cursor, renderer, clipboard, shell, viewport,
+        )
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(state, layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        state: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &Renderer,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(state, layout, renderer, translation)
+    }
+}
+
 fn field_row<'a>(
     label: &'a str,
     placeholder: &'a str,
@@ -3510,10 +3632,12 @@ fn field_row<'a>(
 ) -> Element<'a, Message> {
     column![
         text(label).size(12).color(TEXT_SECONDARY),
-        text_input(placeholder, value)
-            .on_input(on_change)
-            .size(13)
-            .padding(7),
+        clip_layer(
+            text_input(placeholder, value)
+                .on_input(on_change)
+                .size(13)
+                .padding(7),
+        ),
     ]
     .spacing(4)
     .width(Length::FillPortion(1))
@@ -3728,21 +3852,18 @@ fn view_config<'a>(
             ),
         ]
         .spacing(12),
-        row![
-            field_row(
-                lang.tr("Auto-hot ignore_exes (globs, comma-separated)", "自动热切换忽略程序 (ignore_exes，逗号分隔)"),
-                "*updater*.exe, *patch*.exe, *setup*.exe",
-                &cfg_ed.ignore_exes,
-                Message::CfgIgnoreExesChanged,
-            ),
-            field_row(
-                lang.tr("Pure-cold passthrough_dirs (relative, comma-separated)", "纯冷盘直通子目录 (passthrough_dirs，逗号分隔)"),
-                "Logs, Replays",
-                &cfg_ed.passthrough_dirs,
-                Message::CfgPassthroughDirsChanged,
-            ),
-        ]
-        .spacing(12),
+        field_row(
+            lang.tr("Auto-hot ignore_exes (globs, comma-separated)", "自动热切换忽略程序 (ignore_exes，逗号分隔)"),
+            "*updater*.exe, *patch*.exe, *setup*.exe",
+            &cfg_ed.ignore_exes,
+            Message::CfgIgnoreExesChanged,
+        ),
+        field_row(
+            lang.tr("Pure-cold passthrough_dirs (globs, comma-separated)", "纯冷盘直通子目录 (passthrough_dirs，逗号分隔)"),
+            "Logs, **/Game/Logs, Replays",
+            &cfg_ed.passthrough_dirs,
+            Message::CfgPassthroughDirsChanged,
+        ),
         text(lang.tr(
             "Watermarks (70/85/95%), SSD free-space guard (<10 GB emergency reclaim), churn damping, and scan cadence are managed automatically (advanced overrides remain supported in config.toml).",
             "水位滞回 (70/85/95%)、SSD 物理剩余空间红线 (<10 GB 紧急回收)、回流防抖驻留及扫描周期均由引擎自动管理（高级参数仍可在 config.toml 中覆写）。"
@@ -3793,11 +3914,13 @@ fn view_logs<'a>(
         lvl_btn("WARN", level),
         lvl_btn("INFO", level),
         lvl_btn("DEBUG", level),
-        text_input(lang.tr("Search logs...", "搜索日志..."), query)
-            .on_input(Message::LogSearchChanged)
-            .size(13)
-            .padding(6)
-            .width(Length::Fixed(190.0)),
+        clip_layer(
+            text_input(lang.tr("Search logs...", "搜索日志..."), query)
+                .on_input(Message::LogSearchChanged)
+                .size(13)
+                .padding(6)
+                .width(Length::Fixed(190.0)),
+        ),
         Space::with_width(Length::Fill),
         dbg_btn,
         button(text(lang.tr("Export Diag Bundle", "导出诊断包")).size(12))
@@ -4055,11 +4178,13 @@ fn view_setup<'a>(
         ))
         .size(13)
         .color(TEXT_PRIMARY),
-        text_input(r"e.g. F:\Games", &cfg_ed.entry_path)
-            .on_input(Message::CfgEntryPathChanged)
-            .style(setup_input_style)
-            .padding([9, 11])
-            .size(13),
+        clip_layer(
+            text_input(r"e.g. F:\Games", &cfg_ed.entry_path)
+                .on_input(Message::CfgEntryPathChanged)
+                .style(setup_input_style)
+                .padding([9, 11])
+                .size(13),
+        ),
         Space::with_height(4),
         row![
             text(lang.tr("Cold store directory (HDD)", "冷盘源目录（HDD 完整数据）"))
@@ -4069,11 +4194,13 @@ fn view_setup<'a>(
             cs_badge,
         ]
         .align_y(iced::Alignment::Center),
-        text_input(r"e.g. D:\Data or F:\Games", &cfg_ed.cold_store)
-            .on_input(Message::CfgColdStoreChanged)
-            .style(setup_input_style)
-            .padding([9, 11])
-            .size(13),
+        clip_layer(
+            text_input(r"e.g. D:\Data or F:\Games", &cfg_ed.cold_store)
+                .on_input(Message::CfgColdStoreChanged)
+                .style(setup_input_style)
+                .padding([9, 11])
+                .size(13),
+        ),
         Space::with_height(4),
         text(lang.tr(
             "Sync root mount directory (SSD — created & registered automatically)",
@@ -4081,11 +4208,13 @@ fn view_setup<'a>(
         ))
         .size(13)
         .color(TEXT_PRIMARY),
-        text_input(r"e.g. E:\TideCacheRoot", &cfg_ed.sync_root)
-            .on_input(Message::CfgSyncRootChanged)
-            .style(setup_input_style)
-            .padding([9, 11])
-            .size(13),
+        clip_layer(
+            text_input(r"e.g. E:\TideCacheRoot", &cfg_ed.sync_root)
+                .on_input(Message::CfgSyncRootChanged)
+                .style(setup_input_style)
+                .padding([9, 11])
+                .size(13),
+        ),
         Space::with_height(4),
         setup_prof_row,
         row![
@@ -4097,11 +4226,13 @@ fn view_setup<'a>(
                     Space::with_width(Length::Fill),
                     text(cache_hint).size(11).color(TEXT_MUTED),
                 ],
-                text_input("50", &cfg_ed.max_cache_gb)
-                    .on_input(Message::CfgMaxCacheGbChanged)
-                    .style(setup_input_style)
-                    .padding([8, 11])
-                    .size(13),
+                clip_layer(
+                    text_input("50", &cfg_ed.max_cache_gb)
+                        .on_input(Message::CfgMaxCacheGbChanged)
+                        .style(setup_input_style)
+                        .padding([8, 11])
+                        .size(13),
+                ),
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -4113,11 +4244,13 @@ fn view_setup<'a>(
                     Space::with_width(Length::Fill),
                     text(tbw_hint).size(11).color(TEXT_MUTED),
                 ],
-                text_input("20", &cfg_ed.daily_budget_gb)
-                    .on_input(Message::CfgTbwBudgetGbChanged)
-                    .style(setup_input_style)
-                    .padding([8, 11])
-                    .size(13),
+                clip_layer(
+                    text_input("20", &cfg_ed.daily_budget_gb)
+                        .on_input(Message::CfgTbwBudgetGbChanged)
+                        .style(setup_input_style)
+                        .padding([8, 11])
+                        .size(13),
+                ),
             ]
             .spacing(4)
             .width(Length::Fill),

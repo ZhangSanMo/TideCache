@@ -627,8 +627,135 @@ fn find_first_dirty_file_in_dir(dir: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+fn has_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[') || s.contains('{')
+}
+
+/// Expand `passthrough_dirs` entries into concrete relative Windows paths (`\`-separated)
+/// under `cold_store`.
+///
+/// - Literal entries (no `*`, `?`, `[`, `{`) are returned verbatim (so non-existent dirs can
+///   still be pre-created as passthrough junctions, preserving backward compatibility).
+/// - Glob entries (e.g. `**/Game/Logs`, `**/Logs`, `WeGameApps/**/tgppatches`) are matched
+///   case-insensitively against existing directories under `cold_store` using path-aware
+///   `globset` semantics (`*` single segment, `**` recursive, symlinks/junctions skipped).
+/// - Overlapping ancestor/descendant matches are pruned so we never create a nested junction
+///   inside an already-junctioned passthrough directory.
+pub fn resolve_passthrough_dirs(cold_store: &Path, passthrough_dirs: &[String]) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut glob_builder = GlobSetBuilder::new();
+    let mut glob_count = 0usize;
+
+    for raw in passthrough_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let slash_norm = trimmed.replace('\\', "/");
+        if slash_norm.split('/').any(|seg| seg == "..")
+            || slash_norm.starts_with("//")
+            || (slash_norm.len() >= 2 && slash_norm.as_bytes()[1] == b':')
+        {
+            crate::tc_warn!("ENTRY", "skipping invalid passthrough_dirs entry: {:?}", raw);
+            continue;
+        }
+        if has_glob_meta(&slash_norm) {
+            let pat = normalize_glob_pattern(trimmed);
+            let pat = pat.trim_matches('/').to_string();
+            if pat.is_empty() {
+                continue;
+            }
+            match GlobBuilder::new(&pat)
+                .case_insensitive(true)
+                .literal_separator(true)
+                .build()
+            {
+                Ok(glob) => {
+                    glob_builder.add(glob);
+                    glob_count += 1;
+                }
+                Err(e) => {
+                    crate::tc_warn!(
+                        "ENTRY",
+                        "skipping invalid passthrough_dirs glob pattern {:?}: {}",
+                        raw,
+                        e
+                    );
+                }
+            }
+        } else {
+            let rel = trimmed.replace('/', "\\");
+            let rel = rel.trim_matches('\\');
+            if rel.is_empty() || Path::new(rel).is_absolute() {
+                crate::tc_warn!("ENTRY", "skipping invalid passthrough_dirs entry: {:?}", raw);
+                continue;
+            }
+            candidates.push(rel.to_string());
+        }
+    }
+
+    if glob_count > 0 && cold_store.is_dir() {
+        if let Ok(glob_set) = glob_builder.build() {
+            let mut stack: Vec<(PathBuf, String)> = vec![(cold_store.to_path_buf(), String::new())];
+            while let Some((cur_dir, rel_prefix)) = stack.pop() {
+                let Ok(rd) = fs::read_dir(&cur_dir) else {
+                    continue;
+                };
+                for entry in rd.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_dir() || ft.is_symlink() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let rel_fwd = if rel_prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{}/{}", rel_prefix, name)
+                    };
+                    if glob_set.is_match(&rel_fwd) {
+                        candidates.push(rel_fwd.replace('/', "\\"));
+                        // Do not descend into an already-matched passthrough directory.
+                        continue;
+                    }
+                    stack.push((entry.path(), rel_fwd));
+                }
+            }
+        }
+    }
+
+    // Sort shallowest first so ancestors always precede descendants, then prune duplicates
+    // and any descendant whose ancestor is already a passthrough junction.
+    candidates.sort_by(|a, b| {
+        let da = a.matches('\\').count();
+        let db = b.matches('\\').count();
+        da.cmp(&db)
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+    });
+
+    let mut kept: Vec<String> = Vec::new();
+    let mut kept_lower: Vec<String> = Vec::new();
+    for rel in candidates {
+        let lower = rel.to_ascii_lowercase();
+        let covered = kept_lower.iter().any(|anc| {
+            lower == *anc
+                || (lower.starts_with(anc.as_str())
+                    && lower.as_bytes().get(anc.len()) == Some(&b'\\'))
+        });
+        if !covered {
+            kept.push(rel);
+            kept_lower.push(lower);
+        }
+    }
+    kept
+}
+
 /// Ensure configured `passthrough_dirs` exist as NTFS Junctions inside `sync_root`
 /// pointing directly to `cold_store\<rel>` (always 0 B SSD TBW even in Hot mode).
+///
+/// Supports both exact relative paths (e.g. `Logs`, `Replays/Temp`) and path-aware globs
+/// (e.g. `**/Game/Logs`, `**/tgppatches`) matched against existing directories in `cold_store`.
 ///
 /// If `sync_root\<rel>` already exists as a regular/CFAPI placeholder directory (e.g. the user
 /// added an existing directory to `passthrough_dirs` after initial mount), verifies that ZERO
@@ -639,14 +766,9 @@ pub fn ensure_passthrough_junctions(
     sync_root: &Path,
     passthrough_dirs: &[String],
 ) -> Result<usize> {
+    let resolved = resolve_passthrough_dirs(cold_store, passthrough_dirs);
     let mut configured = 0usize;
-    for raw in passthrough_dirs {
-        let rel = raw.trim().replace('/', "\\");
-        let rel = rel.trim_matches('\\');
-        if rel.is_empty() || rel.contains("..") || Path::new(rel).is_absolute() {
-            crate::tc_warn!("ENTRY", "skipping invalid passthrough_dirs entry: {:?}", raw);
-            continue;
-        }
+    for rel in &resolved {
         let cold_sub = cold_store.join(rel);
         let sync_sub = sync_root.join(rel);
         fs::create_dir_all(&cold_sub).with_context(|| {
@@ -3660,6 +3782,71 @@ mod tests {
                 .unwrap_or(None)
                 .is_none(),
             "sync_dir\\Logs must remain a normal directory when refused"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_passthrough_dirs_glob_expansion_and_dedup() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_passthrough_glob_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        fs::create_dir_all(
+            cold_dir.join(r"WeGameApps\rail_apps\英雄联盟(26)\Game\Logs\GameLogs"),
+        )
+        .unwrap();
+        fs::create_dir_all(cold_dir.join(r"Game\Logs")).unwrap();
+        fs::create_dir_all(cold_dir.join(r"OtherGame\game\logs\sub")).unwrap();
+        fs::create_dir_all(cold_dir.join(r"OtherGame\Data")).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let patterns = vec![
+            "**/Game/Logs".to_string(),
+            "**/Game/Logs/GameLogs".to_string(), // descendant of **/Game/Logs -> must be pruned
+            "Replays".to_string(),               // literal non-existent dir -> still preserved
+            "../escape".to_string(),             // invalid -> skipped
+            r"C:\abs\*".to_string(),             // invalid -> skipped
+        ];
+        let resolved = resolve_passthrough_dirs(&cold_dir, &patterns);
+        let lower: Vec<String> = resolved.iter().map(|s| s.to_ascii_lowercase()).collect();
+        assert!(lower.contains(&"replays".to_string()), "got: {:?}", resolved);
+        assert!(
+            lower.contains(&r"game\logs".to_string()),
+            "root-level Game/Logs must match **/Game/Logs, got: {:?}",
+            resolved
+        );
+        assert!(
+            lower.contains(&r"othergame\game\logs".to_string()),
+            "case-insensitive match must work, got: {:?}",
+            resolved
+        );
+        assert!(
+            lower.contains(&r"wegameapps\rail_apps\英雄联盟(26)\game\logs".to_string()),
+            "deep Unicode path must match **/Game/Logs, got: {:?}",
+            resolved
+        );
+        assert!(
+            !lower.iter().any(|p| p.ends_with("gamelogs")),
+            "descendant under an already-matched passthrough dir must be pruned: {:?}",
+            resolved
+        );
+        assert_eq!(resolved.len(), 4, "got: {:?}", resolved);
+
+        // End-to-end: ensure_passthrough_junctions creates real NTFS junctions for all 4 dirs.
+        let configured =
+            ensure_passthrough_junctions(&cold_dir, &sync_dir, &patterns).unwrap();
+        assert_eq!(configured, 4);
+        let lol_logs_sync = sync_dir.join(r"WeGameApps\rail_apps\英雄联盟(26)\Game\Logs");
+        let lol_logs_cold = cold_dir.join(r"WeGameApps\rail_apps\英雄联盟(26)\Game\Logs");
+        let target = get_junction_target(&lol_logs_sync).unwrap().unwrap();
+        assert_eq!(
+            normalize_win_path(&target),
+            normalize_win_path(&lol_logs_cold)
         );
 
         let _ = fs::remove_dir_all(&base);

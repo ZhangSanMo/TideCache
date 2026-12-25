@@ -5,7 +5,7 @@ edition = "2021"
 description = "TideCache native desktop stats & control UI (iced, isolated IPC client)"
 
 [dependencies]
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "canvas", "tokio"] }
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "canvas", "tokio", "advanced"] }
 # Pin softbuffer below 0.4.8 to avoid pulling windows-sys 0.61.2 (requires dlltool.exe on gnu target)
 softbuffer = "=0.4.6"
 serde = { version = "1.0", features = ["derive"] }

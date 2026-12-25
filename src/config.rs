@@ -202,7 +202,8 @@ pub struct EntrySection {
     pub ignore_exes: Vec<String>,
     /// Seconds after all tracked in-directory processes exit before auto-returning Hot -> Cold (0 disables).
     pub auto_cold_delay_secs: u64,
-    /// Relative subdirectories permanently bypassed to HDD via NTFS Junctions inside `sync_root`.
+    /// Relative subdirectories or path-aware globs (`*`, `**`, `?`, case-insensitive, e.g.
+    /// `Logs`, `**/Game/Logs`) permanently bypassed to HDD via NTFS Junctions inside `sync_root`.
     pub passthrough_dirs: Vec<String>,
     /// Optional (requires Administrator): use NTFS USN Journal to accelerate post-update placeholder sync.
     pub use_usn_sync: bool,
@@ -459,7 +460,7 @@ auto_hot_on_launch = true
 ignore_exes = ["*updater*.exe", "*patch*.exe", "*setup*.exe", "*unins*.exe", "*crash*.exe"]
 # Seconds after all tracked in-directory processes exit before auto-returning Hot -> Cold (0 disables)
 auto_cold_delay_secs = 30
-# Relative subdirectories permanently bypassed to HDD via NTFS Junctions inside sync_root
+# Relative subdirectories or path-aware globs (*, **, ?, e.g. "**/Game/Logs") permanently bypassed to HDD via NTFS Junctions inside sync_root
 passthrough_dirs = []
 # Optional (requires Administrator): use NTFS USN Journal to accelerate post-update sync
 use_usn_sync = false
