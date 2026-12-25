@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -127,17 +128,6 @@ fn is_lock_anyhow_err(err: &anyhow::Error) -> bool {
     false
 }
 
-fn strip_extended_prefix(p: &Path) -> std::path::PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        std::path::PathBuf::from(format!(r"\\{}", rest))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        std::path::PathBuf::from(rest)
-    } else {
-        p.to_path_buf()
-    }
-}
-
 fn ensure_long_prefix(p: &Path) -> std::path::PathBuf {
     let s = p.to_string_lossy();
     if s.len() < 240 || s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
@@ -147,6 +137,24 @@ fn ensure_long_prefix(p: &Path) -> std::path::PathBuf {
     } else {
         std::path::PathBuf::from(format!(r"\\?\{}", s))
     }
+}
+
+const DEFAULT_RECONCILE_WORKERS: usize = 4;
+
+struct SyncDirEntry {
+    file_name: OsString,
+    is_dir: bool,
+    is_file: bool,
+    is_symlink: bool,
+    len: u64,
+    last_write_time: u64,
+}
+
+struct DirWorkItem {
+    cur_cold: PathBuf,
+    cur_sync: PathBuf,
+    rel_prefix: String,
+    sync_known_empty: bool,
 }
 
 /// Incrementally synchronize HDD cold_store -> SSD sync_root placeholders.
@@ -168,30 +176,132 @@ pub fn reconcile_cold_to_sync_cancellable(
     on_cold_change: Option<&dyn Fn()>,
     stop_flag: Option<&AtomicBool>,
 ) -> Result<ReconcileStats> {
-    let mut stats = ReconcileStats::default();
-    let mut cold_rel_paths: HashSet<String> = HashSet::new();
-
-    reconcile_forward(
-        cold_store,
+    reconcile_cold_to_sync_with_workers(
         cold_store,
         sync_root,
         dirty,
-        &mut cold_rel_paths,
-        &mut stats,
+        on_cold_change,
         stop_flag,
-    );
+        DEFAULT_RECONCILE_WORKERS,
+    )
+}
 
-    let stopped = stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false);
-    // Fail-safe: never run deletion sweep if forward scan encountered any error or was cancelled.
-    if !stopped && stats.errors_skipped == 0 {
-        reconcile_deletions(
-            sync_root,
-            sync_root,
-            &cold_rel_paths,
-            dirty,
-            &mut stats,
-            stop_flag,
-        );
+/// Paired single-pass full reconcile with bounded worker threads.
+/// Enumerates `cur_cold` and `cur_sync` once per directory (`WIN32_FIND_DATAW` metadata in RAM,
+/// eliminating per-file `exists`/`metadata` syscalls and the second full deletion-sweep walk).
+pub fn reconcile_cold_to_sync_with_workers(
+    cold_store: &Path,
+    sync_root: &Path,
+    dirty: Option<&DirtyTracker>,
+    on_cold_change: Option<&dyn Fn()>,
+    stop_flag: Option<&AtomicBool>,
+    workers: usize,
+) -> Result<ReconcileStats> {
+    let worker_count = workers.clamp(1, 8);
+    let mut stats = ReconcileStats::default();
+
+    if worker_count == 1 {
+        let mut queue = VecDeque::new();
+        queue.push_back(DirWorkItem {
+            cur_cold: ensure_long_prefix(cold_store),
+            cur_sync: ensure_long_prefix(sync_root),
+            rel_prefix: String::new(),
+            sync_known_empty: false,
+        });
+        while let Some(item) = queue.pop_front() {
+            if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                break;
+            }
+            let mut subdirs = Vec::new();
+            reconcile_dir_paired(
+                &item,
+                dirty,
+                &mut stats,
+                stop_flag,
+                &mut subdirs,
+            );
+            for sd in subdirs {
+                queue.push_back(sd);
+            }
+        }
+    } else {
+        let work_queue: (Mutex<VecDeque<DirWorkItem>>, Condvar) =
+            (Mutex::new(VecDeque::new()), Condvar::new());
+        {
+            let mut q = work_queue.0.lock().unwrap_or_else(|e| e.into_inner());
+            q.push_back(DirWorkItem {
+                cur_cold: ensure_long_prefix(cold_store),
+                cur_sync: ensure_long_prefix(sync_root),
+                rel_prefix: String::new(),
+                sync_known_empty: false,
+            });
+        }
+        let active_workers = AtomicUsize::new(0);
+        let done = AtomicBool::new(false);
+        let merged_stats = Mutex::new(ReconcileStats::default());
+
+        thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    let mut local_stats = ReconcileStats::default();
+                    let mut subdirs = Vec::new();
+                    loop {
+                        let item = {
+                            let mut q = work_queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
+                                    || done.load(Ordering::Acquire)
+                                {
+                                    break None;
+                                }
+                                if let Some(it) = q.pop_front() {
+                                    active_workers.fetch_add(1, Ordering::AcqRel);
+                                    break Some(it);
+                                }
+                                if active_workers.load(Ordering::Acquire) == 0 {
+                                    done.store(true, Ordering::Release);
+                                    work_queue.1.notify_all();
+                                    break None;
+                                }
+                                q = work_queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+
+                        let Some(item) = item else {
+                            break;
+                        };
+
+                        subdirs.clear();
+                        reconcile_dir_paired(
+                            &item,
+                            dirty,
+                            &mut local_stats,
+                            stop_flag,
+                            &mut subdirs,
+                        );
+
+                        {
+                            let mut q = work_queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                            let pushed = !subdirs.is_empty();
+                            for sd in subdirs.drain(..) {
+                                q.push_back(sd);
+                            }
+                            let prev_active = active_workers.fetch_sub(1, Ordering::AcqRel);
+                            if pushed {
+                                work_queue.1.notify_all();
+                            } else if prev_active == 1 && q.is_empty() {
+                                done.store(true, Ordering::Release);
+                                work_queue.1.notify_all();
+                            }
+                        }
+                    }
+                    let mut global = merged_stats.lock().unwrap_or_else(|e| e.into_inner());
+                    global.merge_from(&local_stats);
+                });
+            }
+        });
+
+        stats = merged_stats.into_inner().unwrap_or_else(|e| e.into_inner());
     }
 
     if stats.files_updated > 0 || stats.files_deleted > 0 {
@@ -211,33 +321,167 @@ fn is_dirty_entry(sync_path: &Path, rel_str: &str, dirty: Option<&DirtyTracker>)
     !is_placeholder_in_sync(sync_path).unwrap_or(false)
 }
 
-fn reconcile_forward(
-    cold_root: &Path,
-    cur_cold: &Path,
+fn join_rel(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        let mut s = String::with_capacity(prefix.len() + 1 + name.len());
+        s.push_str(prefix);
+        s.push('\\');
+        s.push_str(name);
+        s
+    }
+}
+
+/// Recursively remove an orphaned directory tree under `sync_root` whose cold counterpart
+/// disappeared, preserving any dirty files as conflicts and never following junctions/symlinks.
+/// Returns `true` if any item inside could not be removed (so ancestors must be preserved).
+fn remove_orphan_sync_dir(
     cur_sync: &Path,
+    rel_prefix: &str,
     dirty: Option<&DirtyTracker>,
-    cold_rel_paths: &mut HashSet<String>,
     stats: &mut ReconcileStats,
     stop_flag: Option<&AtomicBool>,
-) {
+) -> bool {
     if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-        return;
+        return true;
     }
-    let Ok(rd) = fs::read_dir(cur_cold) else {
+    let Ok(rd) = fs::read_dir(cur_sync) else {
         stats.errors_skipped += 1;
-        return;
+        return true;
     };
-
-    for entry in rd {
+    let mut had_preserved = false;
+    for entry_res in rd {
         if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-            return;
+            return true;
         }
-        let Ok(entry) = entry else {
+        let Ok(entry) = entry_res else {
             stats.errors_skipped += 1;
+            had_preserved = true;
             continue;
         };
         let Ok(ft) = entry.file_type() else {
             stats.errors_skipped += 1;
+            had_preserved = true;
+            continue;
+        };
+        if ft.is_symlink() {
+            had_preserved = true;
+            continue;
+        }
+        let name = entry.file_name();
+        let rel_str = join_rel(rel_prefix, &name.to_string_lossy());
+        let child_path = ensure_long_prefix(&cur_sync.join(&name));
+        if ft.is_dir() {
+            if remove_orphan_sync_dir(&child_path, &rel_str, dirty, stats, stop_flag) {
+                had_preserved = true;
+            }
+        } else if ft.is_file() {
+            if is_dirty_entry(&child_path, &rel_str, dirty) {
+                stats.record_conflict(&rel_str);
+                had_preserved = true;
+            } else {
+                match fs::remove_file(&child_path) {
+                    Ok(()) => stats.files_deleted += 1,
+                    Err(e) if is_lock_io_err(&e) => {
+                        stats.record_locked(&rel_str);
+                        had_preserved = true;
+                    }
+                    Err(_) => {
+                        stats.errors_skipped += 1;
+                        had_preserved = true;
+                    }
+                }
+            }
+        }
+    }
+    if !had_preserved && fs::remove_dir(cur_sync).is_err() {
+        had_preserved = true;
+    }
+    had_preserved
+}
+
+fn reconcile_dir_paired(
+    item: &DirWorkItem,
+    dirty: Option<&DirtyTracker>,
+    stats: &mut ReconcileStats,
+    stop_flag: Option<&AtomicBool>,
+    out_subdirs: &mut Vec<DirWorkItem>,
+) {
+    if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+        return;
+    }
+
+    let Ok(cold_rd) = fs::read_dir(&item.cur_cold) else {
+        stats.errors_skipped += 1;
+        return;
+    };
+
+    // Single batched enumeration of `cur_sync`: extracts (file_type, len, mtime) straight from
+    // WIN32_FIND_DATAW with zero per-file Win32/cldflt syscalls.
+    let mut sync_map: HashMap<String, SyncDirEntry> = HashMap::new();
+    let mut sync_read_ok = true;
+    if !item.sync_known_empty {
+        match fs::read_dir(&item.cur_sync) {
+            Ok(sync_rd) => {
+                for entry_res in sync_rd {
+                    let Ok(entry) = entry_res else {
+                        stats.errors_skipped += 1;
+                        sync_read_ok = false;
+                        continue;
+                    };
+                    let Ok(ft) = entry.file_type() else {
+                        stats.errors_skipped += 1;
+                        sync_read_ok = false;
+                        continue;
+                    };
+                    let file_name = entry.file_name();
+                    let key = file_name.to_string_lossy().to_lowercase();
+                    let (len, mtime) = if ft.is_file() && !ft.is_symlink() {
+                        match entry.metadata() {
+                            Ok(m) => (m.len(), m.last_write_time()),
+                            Err(_) => {
+                                stats.errors_skipped += 1;
+                                sync_read_ok = false;
+                                continue;
+                            }
+                        }
+                    } else {
+                        (0, 0)
+                    };
+                    sync_map.insert(
+                        key,
+                        SyncDirEntry {
+                            file_name,
+                            is_dir: ft.is_dir(),
+                            is_file: ft.is_file(),
+                            is_symlink: ft.is_symlink(),
+                            len,
+                            last_write_time: mtime,
+                        },
+                    );
+                }
+            }
+            Err(_) => {
+                stats.errors_skipped += 1;
+                sync_read_ok = false;
+            }
+        }
+    }
+
+    let mut dir_cold_errors = 0usize;
+    for entry_res in cold_rd {
+        if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            return;
+        }
+        let Ok(entry) = entry_res else {
+            stats.errors_skipped += 1;
+            dir_cold_errors += 1;
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            stats.errors_skipped += 1;
+            dir_cold_errors += 1;
             continue;
         };
         // Never follow symlinks / NTFS junctions (prevents loops and escaping cold_store)
@@ -245,7 +489,6 @@ fn reconcile_forward(
             continue;
         }
 
-        let cold_path = ensure_long_prefix(&entry.path());
         let file_name = entry.file_name();
         let name_str = file_name.to_string_lossy();
         if name_str.ends_with(".tidecache.tmp") {
@@ -254,157 +497,168 @@ fn reconcile_forward(
 
         let Ok(cold_meta) = entry.metadata() else {
             stats.errors_skipped += 1;
+            dir_cold_errors += 1;
             continue;
         };
-        let raw_cold_path = strip_extended_prefix(&entry.path());
-        let clean_cold_root = strip_extended_prefix(cold_root);
-        let Ok(rel_path) = raw_cold_path.strip_prefix(&clean_cold_root) else {
-            stats.errors_skipped += 1;
-            continue;
-        };
-        let rel_str = rel_path.to_string_lossy().replace('/', "\\");
-        cold_rel_paths.insert(rel_str.to_lowercase());
 
-        let sync_target = ensure_long_prefix(&cur_sync.join(&file_name));
+        let name_lower = name_str.to_lowercase();
+        let existing_sync = sync_map.remove(&name_lower);
+        let rel_str = join_rel(&item.rel_prefix, &name_str);
+        let cold_path = ensure_long_prefix(&item.cur_cold.join(&file_name));
+        let sync_target = ensure_long_prefix(&item.cur_sync.join(&file_name));
 
         if ft.is_dir() {
-            if sync_target.exists() && sync_target.is_file() {
-                if is_dirty_entry(&sync_target, &rel_str, dirty) {
-                    stats.record_conflict(&rel_str);
+            match existing_sync {
+                Some(se) if se.is_symlink => {
+                    // Passthrough NTFS Junction inside sync_root — leave bypassed to HDD.
                     continue;
                 }
-                if let Err(e) = fs::remove_file(&sync_target) {
-                    if is_lock_io_err(&e) {
-                        stats.record_locked(&rel_str);
-                    } else {
-                        stats.errors_skipped += 1;
-                    }
-                    continue;
+                Some(se) if se.is_dir => {
+                    out_subdirs.push(DirWorkItem {
+                        cur_cold: cold_path,
+                        cur_sync: sync_target,
+                        rel_prefix: rel_str,
+                        sync_known_empty: false,
+                    });
                 }
-            }
-            if !sync_target.exists() {
-                if let Err(e) = create_dir_placeholder(cur_sync, &file_name, &cold_meta, &rel_str) {
-                    crate::tc_log_dedup!(
-                        crate::logging::LogLevel::Error,
-                        "RECONCILE",
-                        &format!("dir_err:{}", rel_str),
-                        "dir placeholder failed {}: {:#}",
-                        rel_str,
-                        e
-                    );
-                    stats.errors_skipped += 1;
-                    continue;
-                }
-                stats.dirs_added += 1;
-            }
-            if fs::symlink_metadata(&sync_target)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                // Passthrough NTFS Junction inside sync_root — leave bypassed to HDD.
-                continue;
-            }
-            reconcile_forward(
-                cold_root,
-                &cold_path,
-                &sync_target,
-                dirty,
-                cold_rel_paths,
-                stats,
-                stop_flag,
-            );
-        } else if ft.is_file() {
-            if sync_target.exists() && sync_target.is_dir() {
-                if fs::remove_dir(&sync_target).is_err() {
-                    stats.errors_skipped += 1;
-                    continue;
-                }
-            }
-            if !sync_target.exists() {
-                if let Err(e) = create_file_placeholder(cur_sync, &file_name, &cold_meta, &rel_str) {
-                    crate::tc_log_dedup!(
-                        crate::logging::LogLevel::Error,
-                        "RECONCILE",
-                        &format!("file_err:{}", rel_str),
-                        "file placeholder failed {}: {:#}",
-                        rel_str,
-                        e
-                    );
-                    stats.errors_skipped += 1;
-                } else {
-                    stats.files_added += 1;
-                }
-            } else {
-                let Ok(sync_meta) = fs::metadata(&sync_target) else {
-                    stats.errors_skipped += 1;
-                    continue;
-                };
-                let changed = sync_meta.len() != cold_meta.len()
-                    || sync_meta.last_write_time() != cold_meta.last_write_time();
-                if changed {
+                Some(se) if se.is_file => {
                     if is_dirty_entry(&sync_target, &rel_str, dirty) {
-                        // Conflict: preserve SSD dirty data, never silently overwrite!
                         stats.record_conflict(&rel_str);
-                    } else {
-                        match update_placeholder_from_cold(&cold_path, &sync_target, &rel_str) {
-                            Ok(()) => stats.files_updated += 1,
-                            Err(e) if is_lock_anyhow_err(&e) => stats.record_locked(&rel_str),
-                            Err(_) => stats.errors_skipped += 1,
+                        continue;
+                    }
+                    if let Err(e) = fs::remove_file(&sync_target) {
+                        if is_lock_io_err(&e) {
+                            stats.record_locked(&rel_str);
+                        } else {
+                            stats.errors_skipped += 1;
+                        }
+                        continue;
+                    }
+                    if let Err(e) =
+                        create_dir_placeholder(&item.cur_sync, &file_name, &cold_meta, &rel_str)
+                    {
+                        crate::tc_log_dedup!(
+                            crate::logging::LogLevel::Error,
+                            "RECONCILE",
+                            &format!("dir_err:{}", rel_str),
+                            "dir placeholder failed {}: {:#}",
+                            rel_str,
+                            e
+                        );
+                        stats.errors_skipped += 1;
+                        continue;
+                    }
+                    stats.dirs_added += 1;
+                    out_subdirs.push(DirWorkItem {
+                        cur_cold: cold_path,
+                        cur_sync: sync_target,
+                        rel_prefix: rel_str,
+                        sync_known_empty: true,
+                    });
+                }
+                _ => {
+                    if let Err(e) =
+                        create_dir_placeholder(&item.cur_sync, &file_name, &cold_meta, &rel_str)
+                    {
+                        crate::tc_log_dedup!(
+                            crate::logging::LogLevel::Error,
+                            "RECONCILE",
+                            &format!("dir_err:{}", rel_str),
+                            "dir placeholder failed {}: {:#}",
+                            rel_str,
+                            e
+                        );
+                        stats.errors_skipped += 1;
+                        continue;
+                    }
+                    stats.dirs_added += 1;
+                    out_subdirs.push(DirWorkItem {
+                        cur_cold: cold_path,
+                        cur_sync: sync_target,
+                        rel_prefix: rel_str,
+                        sync_known_empty: true,
+                    });
+                }
+            }
+        } else if ft.is_file() {
+            match existing_sync {
+                Some(se) if se.is_file && !se.is_symlink => {
+                    // Pure in-RAM comparison from WIN32_FIND_DATAW: 0 syscalls for unchanged files!
+                    let changed = se.len != cold_meta.len()
+                        || se.last_write_time != cold_meta.last_write_time();
+                    if changed {
+                        if is_dirty_entry(&sync_target, &rel_str, dirty) {
+                            stats.record_conflict(&rel_str);
+                        } else {
+                            match update_placeholder_from_cold(&cold_path, &sync_target, &rel_str) {
+                                Ok(()) => stats.files_updated += 1,
+                                Err(e) if is_lock_anyhow_err(&e) => stats.record_locked(&rel_str),
+                                Err(_) => stats.errors_skipped += 1,
+                            }
                         }
                     }
                 }
+                Some(se) if se.is_dir && !se.is_symlink => {
+                    if fs::remove_dir(&sync_target).is_err() {
+                        stats.errors_skipped += 1;
+                        continue;
+                    }
+                    if let Err(e) =
+                        create_file_placeholder(&item.cur_sync, &file_name, &cold_meta, &rel_str)
+                    {
+                        crate::tc_log_dedup!(
+                            crate::logging::LogLevel::Error,
+                            "RECONCILE",
+                            &format!("file_err:{}", rel_str),
+                            "file placeholder failed {}: {:#}",
+                            rel_str,
+                            e
+                        );
+                        stats.errors_skipped += 1;
+                    } else {
+                        stats.files_added += 1;
+                    }
+                }
+                Some(_) => {
+                    // Symlink/junction in sync_root where cold has a file: leave untouched.
+                }
+                None => {
+                    if let Err(e) =
+                        create_file_placeholder(&item.cur_sync, &file_name, &cold_meta, &rel_str)
+                    {
+                        crate::tc_log_dedup!(
+                            crate::logging::LogLevel::Error,
+                            "RECONCILE",
+                            &format!("file_err:{}", rel_str),
+                            "file placeholder failed {}: {:#}",
+                            rel_str,
+                            e
+                        );
+                        stats.errors_skipped += 1;
+                    } else {
+                        stats.files_added += 1;
+                    }
+                }
             }
         }
     }
-}
 
-fn reconcile_deletions(
-    sync_root: &Path,
-    cur_sync: &Path,
-    cold_rel_paths: &HashSet<String>,
-    dirty: Option<&DirtyTracker>,
-    stats: &mut ReconcileStats,
-    stop_flag: Option<&AtomicBool>,
-) {
-    if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-        return;
-    }
-    if !cur_sync.exists() {
-        return;
-    }
-    let Ok(rd) = fs::read_dir(cur_sync) else {
-        stats.errors_skipped += 1;
-        return;
-    };
-    for entry in rd {
-        if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-            return;
-        }
-        let Ok(entry) = entry else {
-            stats.errors_skipped += 1;
-            continue;
-        };
-        let Ok(ft) = entry.file_type() else {
-            stats.errors_skipped += 1;
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let sync_path = entry.path();
-        let Ok(rel_path) = sync_path.strip_prefix(sync_root) else {
-            stats.errors_skipped += 1;
-            continue;
-        };
-        let rel_str = rel_path.to_string_lossy().replace('/', "\\");
-
-        if ft.is_dir() {
-            reconcile_deletions(sync_root, &sync_path, cold_rel_paths, dirty, stats, stop_flag);
-            if !cold_rel_paths.contains(&rel_str.to_lowercase()) {
-                let _ = fs::remove_dir(&sync_path);
+    // Fail-safe deletion pass for entries remaining in `sync_map`: only delete when this
+    // directory's cold enumeration completed cleanly without cancellation or read errors.
+    let stopped = stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false);
+    if !stopped && dir_cold_errors == 0 && sync_read_ok && !sync_map.is_empty() {
+        for (_, se) in sync_map {
+            if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                break;
             }
-        } else if ft.is_file() {
-            if !cold_rel_paths.contains(&rel_str.to_lowercase()) {
+            if se.is_symlink {
+                continue;
+            }
+            let rel_str = join_rel(&item.rel_prefix, &se.file_name.to_string_lossy());
+            let sync_path = ensure_long_prefix(&item.cur_sync.join(&se.file_name));
+            if se.is_dir {
+                remove_orphan_sync_dir(&sync_path, &rel_str, dirty, stats, stop_flag);
+            } else if se.is_file {
                 if is_dirty_entry(&sync_path, &rel_str, dirty) {
                     stats.record_conflict(&rel_str);
                 } else {
@@ -415,6 +669,30 @@ fn reconcile_deletions(
                     }
                 }
             }
+        }
+    }
+}
+
+/// Synchronize a single cold directory subtree into `sync_root` (used by `reconcile_single_path`).
+fn reconcile_subtree_from_dir(
+    cur_cold: &Path,
+    cur_sync: &Path,
+    rel_prefix: &str,
+    dirty: Option<&DirtyTracker>,
+    stats: &mut ReconcileStats,
+) {
+    let mut queue = VecDeque::new();
+    queue.push_back(DirWorkItem {
+        cur_cold: ensure_long_prefix(cur_cold),
+        cur_sync: ensure_long_prefix(cur_sync),
+        rel_prefix: rel_prefix.to_string(),
+        sync_known_empty: false,
+    });
+    while let Some(item) = queue.pop_front() {
+        let mut subdirs = Vec::new();
+        reconcile_dir_paired(&item, dirty, stats, None, &mut subdirs);
+        for sd in subdirs {
+            queue.push_back(sd);
         }
     }
 }
@@ -457,8 +735,8 @@ fn ensure_parent_dir_placeholders(
     true
 }
 
-/// Targeted incremental reconciliation for a single relative path reported by `ColdStoreWatcher`.
-/// Skips self-writes from `WritebackService` in O(1) when `(len, mtime)` already match.
+/// Targeted incremental reconciliation for a single relative path reported by `ColdStoreWatcher`
+/// or USN Journal replay. Skips self-writes from `WritebackService` in O(1) when `(len, mtime)` already match.
 pub fn reconcile_single_path(
     cold_store: &Path,
     sync_root: &Path,
@@ -467,6 +745,27 @@ pub fn reconcile_single_path(
     on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
 ) -> ReconcileStats {
     reconcile_single_path_inner(cold_store, sync_root, rel_raw, dirty, on_cold_change, true)
+}
+
+/// Targeted incremental reconciliation with explicit control over whether an already-existing
+/// directory should be walked recursively (`allow_existing_dir_walk = true` for structural
+/// create/rename events; `false` for non-structural parent `FILE_ACTION_MODIFIED` events).
+pub fn reconcile_single_path_with_dir_walk(
+    cold_store: &Path,
+    sync_root: &Path,
+    rel_raw: &str,
+    dirty: Option<&DirtyTracker>,
+    on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
+    allow_existing_dir_walk: bool,
+) -> ReconcileStats {
+    reconcile_single_path_inner(
+        cold_store,
+        sync_root,
+        rel_raw,
+        dirty,
+        on_cold_change,
+        allow_existing_dir_walk,
+    )
 }
 
 fn reconcile_single_path_inner(
@@ -511,16 +810,14 @@ fn reconcile_single_path_inner(
                     }
                 }
             }
-            let mut seen = HashSet::new();
-            reconcile_forward(
-                cold_store,
-                &cold_path,
-                &sync_target,
-                dirty,
-                &mut seen,
-                &mut stats,
-                None,
-            );
+            if fs::symlink_metadata(&sync_target)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                // Passthrough NTFS Junction inside sync_root — leave bypassed to HDD.
+                return stats;
+            }
+            reconcile_subtree_from_dir(&cold_path, &sync_target, &rel_str, dirty, &mut stats);
         } else if sym_meta.is_file() {
             if !ensure_parent_dir_placeholders(cold_store, sync_root, &rel_str, &mut stats) {
                 return stats;
@@ -565,9 +862,9 @@ fn reconcile_single_path_inner(
                         Err(_) => stats.errors_skipped += 1,
                     }
                 }
-            } else if sync_meta.is_dir() {
+            } else if sync_meta.is_dir() && !sync_meta.file_type().is_symlink() {
                 is_dir_change = true;
-                let _ = fs::remove_dir(&sync_target);
+                remove_orphan_sync_dir(&sync_target, &rel_str, dirty, &mut stats, None);
             }
         }
     }
@@ -642,6 +939,10 @@ pub struct ColdStoreWatcher {
     worker_thread: Option<JoinHandle<()>>,
 }
 
+/// Callback fired while `defer_sync == true` (Cold mode) to record exact changed relative paths
+/// `(rel_path, is_structural)` or `overflowed == true` without touching SSD placeholders.
+pub type DeferredColdEventsCallback = Arc<dyn Fn(Vec<(String, bool)>, bool) + Send + Sync>;
+
 impl ColdStoreWatcher {
     pub fn start(
         cold_store: PathBuf,
@@ -672,7 +973,7 @@ impl ColdStoreWatcher {
         on_overflow: Option<Arc<dyn Fn() + Send + Sync>>,
         access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
         defer_sync: Option<Arc<AtomicBool>>,
-        on_cold_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_cold_events: Option<DeferredColdEventsCallback>,
     ) -> Result<Self> {
         let cold_wide = to_wide_path(&cold_store);
         let handle = unsafe {
@@ -702,7 +1003,7 @@ impl ColdStoreWatcher {
         let w_done = Arc::clone(&watcher_done);
         let w_queue = Arc::clone(&queue);
         let w_defer = defer_sync.clone();
-        let w_on_cold_activity = on_cold_activity.clone();
+        let w_on_cold_events = on_cold_events.clone();
         let watcher_thread = thread::Builder::new()
             .name("tidecache-cold-watcher".to_string())
             .spawn(move || {
@@ -712,7 +1013,7 @@ impl ColdStoreWatcher {
                     w_stop,
                     COLD_WATCH_BUF_BYTES,
                     w_defer,
-                    w_on_cold_activity,
+                    w_on_cold_events,
                 );
                 w_done.store(true, Ordering::Release);
             })?;
@@ -732,7 +1033,7 @@ impl ColdStoreWatcher {
                     on_overflow,
                     access_tracker,
                     defer_sync,
-                    on_cold_activity,
+                    on_cold_events,
                 )
             })?;
 
@@ -788,7 +1089,7 @@ fn cold_watcher_loop(
     stop_flag: Arc<AtomicBool>,
     buf_bytes: usize,
     defer_sync: Option<Arc<AtomicBool>>,
-    on_cold_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_cold_events: Option<DeferredColdEventsCallback>,
 ) {
     // 256 KiB kernel buffer (matching WritebackWatcher) absorbs bulk file bursts
     // without triggering ERROR_NOTIFY_ENUM_DIR full-tree fallback walks.
@@ -823,10 +1124,9 @@ fn cold_watcher_loop(
                 break;
             }
             if deferred {
-                // Immediately mark cold activity without waiting for the 500ms debounce window
-                // so a rapid Cold -> Hot transition never misses an overflowed cold change.
-                if let Some(ref cb) = on_cold_activity {
-                    cb();
+                // Immediately mark overflow so Cold -> Hot falls back cleanly to full reconcile.
+                if let Some(ref cb) = on_cold_events {
+                    cb(Vec::new(), true);
                 }
             } else {
                 {
@@ -859,11 +1159,11 @@ fn cold_watcher_loop(
 
         if !events.is_empty() {
             if deferred {
-                // While entry_path is in Cold mode, signal cold_changes_pending immediately
-                // (zero debounce lag) so an immediate Cold -> Hot flip always runs alignment,
-                // without queuing stale per-file events into ColdWatchQueue.
-                if let Some(ref cb) = on_cold_activity {
-                    cb();
+                // While entry_path is in Cold mode, record the exact changed paths into
+                // EntryController's deferred incremental queue (0 B SSD writes during Cold,
+                // O(changed_paths) millisecond replay on Cold -> Hot).
+                if let Some(ref cb) = on_cold_events {
+                    cb(events, false);
                 }
             } else {
                 {
@@ -887,7 +1187,7 @@ fn cold_sync_loop(
     on_overflow: Option<Arc<dyn Fn() + Send + Sync>>,
     access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
     defer_sync: Option<Arc<AtomicBool>>,
-    on_cold_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_cold_events: Option<DeferredColdEventsCallback>,
 ) {
     let debounce = Duration::from_millis(500);
     let inv_ref = on_cold_change
@@ -932,8 +1232,8 @@ fn cold_sync_loop(
 
         if overflowed {
             if deferred {
-                if let Some(ref cb) = on_cold_activity {
-                    cb();
+                if let Some(ref cb) = on_cold_events {
+                    cb(Vec::new(), true);
                 }
             } else {
                 crate::tc_warn!(
@@ -948,11 +1248,10 @@ fn cold_sync_loop(
 
         if !ready.is_empty() {
             if deferred {
-                // While entry_path is in Cold mode, record HDD activity without touching SSD
-                // placeholders (0 B SSD data & metadata writes during updates); a single
-                // incremental sync runs upon the next Cold -> Hot transition.
-                if let Some(ref cb) = on_cold_activity {
-                    cb();
+                // Preserve any in-flight events caught across a Hot -> Cold flip without touching
+                // SSD placeholders; they will be replayed incrementally on the next Cold -> Hot.
+                if let Some(ref cb) = on_cold_events {
+                    cb(ready, false);
                 }
                 continue;
             }
@@ -1337,5 +1636,153 @@ mod tests {
         assert_eq!(n256, 1500, "256 KiB buffer should capture all 1500 files");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_paired_reconcile_zero_change_and_orphan_dir_cleanup() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_paired_reconcile_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold = base.join("cold");
+        let sync = base.join("sync");
+        fs::create_dir_all(cold.join("SubA")).unwrap();
+        fs::create_dir_all(sync.join("SubA")).unwrap();
+        fs::create_dir_all(sync.join("OrphanDir\\Nested")).unwrap();
+
+        let p_cold = cold.join("SubA\\same.bin");
+        let p_sync = sync.join("SubA\\same.bin");
+        fs::write(&p_cold, b"identical-content").unwrap();
+        fs::copy(&p_cold, &p_sync).unwrap();
+        let mt = fs::metadata(&p_cold).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&p_sync)
+            .unwrap()
+            .set_modified(mt)
+            .unwrap();
+
+        // Plain file inside OrphanDir is NOT a CFAPI placeholder, so is_dirty_entry treats it as
+        // dirty conflict (must be preserved, never deleted).
+        fs::write(sync.join("OrphanDir\\Nested\\dirty.sav"), b"unsynced").unwrap();
+
+        for workers in [1usize, 2] {
+            let st = reconcile_cold_to_sync_with_workers(&cold, &sync, None, None, None, workers)
+                .unwrap();
+            assert_eq!(st.files_added, 0);
+            assert_eq!(st.files_updated, 0);
+            assert_eq!(st.files_deleted, 0);
+            assert_eq!(st.conflicts_preserved, 1);
+            assert_eq!(st.errors_skipped, 0);
+            assert!(sync.join("OrphanDir\\Nested\\dirty.sav").exists());
+        }
+
+        // Removing the dirty file leaves an empty orphan directory tree -> paired reconcile removes it.
+        fs::remove_file(sync.join("OrphanDir\\Nested\\dirty.sav")).unwrap();
+        let st2 = reconcile_cold_to_sync_with_workers(&cold, &sync, None, None, None, 2).unwrap();
+        assert_eq!(st2.errors_skipped, 0);
+        assert!(
+            !sync.join("OrphanDir").exists(),
+            "empty orphan directory tree must be removed"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_paired_reconcile_perf() {
+        // 1. Synthetic A/B benchmark: 5,000 files across 100 directories
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_reconcile_perf_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold = base.join("cold");
+        let sync = base.join("sync");
+        for d in 0..100usize {
+            let cd = cold.join(format!("dir_{:03}", d));
+            let sd = sync.join(format!("dir_{:03}", d));
+            fs::create_dir_all(&cd).unwrap();
+            fs::create_dir_all(&sd).unwrap();
+            for f in 0..50usize {
+                let name = format!("f_{:03}.pak", f);
+                let pc = cd.join(&name);
+                let ps = sd.join(&name);
+                fs::write(&pc, b"0123456789abcdef").unwrap();
+                fs::copy(&pc, &ps).unwrap();
+                let mt = fs::metadata(&pc).unwrap().modified().unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&ps)
+                    .unwrap()
+                    .set_modified(mt)
+                    .unwrap();
+            }
+        }
+
+        // Legacy-style simulation (per-file exists + is_dir + exists + metadata + second read_dir)
+        let t_old = Instant::now();
+        let mut legacy_count = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        for d in 0..100usize {
+            let cd = cold.join(format!("dir_{:03}", d));
+            let sd = sync.join(format!("dir_{:03}", d));
+            for e in fs::read_dir(&cd).unwrap().flatten() {
+                let cm = e.metadata().unwrap();
+                let name = e.file_name();
+                seen.insert(format!("dir_{:03}\\{}", d, name.to_string_lossy()).to_lowercase());
+                let stgt = sd.join(&name);
+                if stgt.exists() && !stgt.is_dir() && stgt.exists() {
+                    let sm = fs::metadata(&stgt).unwrap();
+                    if sm.len() == cm.len() && sm.last_write_time() == cm.last_write_time() {
+                        legacy_count += 1;
+                    }
+                }
+            }
+        }
+        for d in 0..100usize {
+            let sd = sync.join(format!("dir_{:03}", d));
+            for e in fs::read_dir(&sd).unwrap().flatten() {
+                let k = format!("dir_{:03}\\{}", d, e.file_name().to_string_lossy()).to_lowercase();
+                let _ = seen.contains(&k);
+            }
+        }
+        let old_ms = t_old.elapsed().as_millis();
+
+        for w in [1usize, 2, 4] {
+            let t = Instant::now();
+            let st = reconcile_cold_to_sync_with_workers(&cold, &sync, None, None, None, w).unwrap();
+            let ms = t.elapsed().as_millis();
+            println!(
+                "[PERF-SYNTH] 5000 files (100 dirs): legacy={} ms (matched={}) | paired(w={})={} ms ({:.2}x faster, err={})",
+                old_ms,
+                legacy_count,
+                w,
+                ms,
+                (old_ms as f64) / (ms.max(1) as f64),
+                st.errors_skipped
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+
+        // 2. Real-world read-only 0-change benchmark on user's mount if present
+        let real_cold = Path::new(r"F:\TideCacheCold\Game");
+        let real_sync = Path::new(r"E:\TideCacheRoot");
+        if real_cold.exists() && real_sync.exists() {
+            for w in [1usize, 2, 4] {
+                let t = Instant::now();
+                let st = reconcile_cold_to_sync_with_workers(
+                    real_cold, real_sync, None, None, None, w,
+                )
+                .unwrap();
+                let ms = t.elapsed().as_millis();
+                println!(
+                    "[PERF-REAL] F:\\TideCacheCold\\Game <-> E:\\TideCacheRoot paired(w={}): {} ms (added={} upd={} del={} err={})",
+                    w, ms, st.files_added, st.files_updated, st.files_deleted, st.errors_skipped
+                );
+            }
+        }
     }
 }

@@ -466,11 +466,8 @@ fn run_gates(cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) -> Result<()> {
     if st_boot.entry_mode != "cold" {
         bail!("Gate 3 FAIL: expected Cold on restart");
     }
-    if st_boot.last_reconcile.is_some() {
-        bail!("Gate 3 FAIL: idle Cold boot ran eager HDD reconcile!");
-    }
 
-    // Flip Cold -> Hot: triggers lazy alignment reconcile
+    // Flip Cold -> Hot (background pre-reconcile may already have aligned offline edits while staying in Cold)
     let (c, b) = send_ipc_post_json(&disc2, "/api/actions/set-mode", r#"{"mode":"hot","force":false}"#)?;
     if c != 200 {
         bail!("Gate 3 FAIL: Cold -> Hot after offline edit failed (HTTP {}): {}", c, b);

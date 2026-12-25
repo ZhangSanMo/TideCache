@@ -359,6 +359,16 @@ impl StatusProvider for EngineStatusProvider {
                 .as_ref()
                 .map(|e| e.telemetry_snapshot().usn_fast_skip_count)
                 .unwrap_or(0),
+            entry_usn_incremental_count: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().usn_incremental_count)
+                .unwrap_or(0),
+            entry_cold_incremental_count: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().cold_incremental_count)
+                .unwrap_or(0),
             entry_last_switch_ms: self
                 .entry_controller
                 .as_ref()
@@ -611,10 +621,12 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         let defer_flag = entry_controller
             .as_ref()
             .map(|c| c.defer_cold_watcher_flag());
-        let on_cold_act: Option<Arc<dyn Fn() + Send + Sync>> = entry_controller.as_ref().map(|c| {
-            let ec = Arc::clone(c);
-            Arc::new(move || ec.mark_cold_activity()) as Arc<dyn Fn() + Send + Sync>
-        });
+        let on_cold_events: Option<crate::reconcile::DeferredColdEventsCallback> =
+            entry_controller.as_ref().map(|c| {
+                let ec = Arc::clone(c);
+                Arc::new(move |events, overflowed| ec.record_cold_events(events, overflowed))
+                    as crate::reconcile::DeferredColdEventsCallback
+            });
         match ColdStoreWatcher::start_with_defer(
             cold_store.clone(),
             sync_root.clone(),
@@ -623,7 +635,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             Some(on_overflow),
             Some(Arc::clone(&access_tracker)),
             defer_flag,
-            on_cold_act,
+            on_cold_events,
         ) {
             Ok(w) => {
                 crate::tc_info!(

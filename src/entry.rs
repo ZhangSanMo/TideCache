@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -11,14 +11,19 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, GetVolumeInformationW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FileIdType, GetFinalPathNameByHandleW, GetVolumeInformationW, OpenFileById,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
+    FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::Ioctl::{
     FSCTL_GET_REPARSE_POINT, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
     FSCTL_SET_REPARSE_POINT, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
+    USN_REASON_BASIC_INFO_CHANGE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
+    USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
+    USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
+    USN_REASON_REPARSE_POINT_CHANGE, USN_RECORD_V2,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, SetEvent,
@@ -34,7 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::EntrySection;
 use crate::fetch_engine::FetchEngine;
 use crate::metrics::{ReconcileSummary, RuntimeMetrics};
-use crate::reconcile::reconcile_cold_to_sync_cancellable;
+use crate::reconcile::{
+    reconcile_cold_to_sync_cancellable, reconcile_single_path_with_dir_walk, ReconcileStats,
+};
 use crate::sync_root::to_wide_path;
 use crate::writeback::{DirtyTracker, WritebackFlushHandle};
 
@@ -802,13 +809,128 @@ fn drive_volume_device_path(p: &Path) -> Option<String> {
     }
 }
 
-/// Best-effort elevated NTFS USN Journal check: queries current `NextUsn` and, when a valid
-/// prior cursor exists, checks whether zero USN records were written since last sync (instant
-/// O(1) skip) or falls back cleanly to incremental `reconcile` if unprivileged/wrapped/changed.
-fn check_usn_journal_no_changes(cold_store: &Path, state_file: &Path) -> Option<bool> {
-    let vol_path = drive_volume_device_path(cold_store)?;
+const MAX_USN_RECORDS_SCAN: usize = 100_000;
+const MAX_USN_INCREMENTAL_PATHS: usize = 4_096;
+const MAX_DEFERRED_COLD_PATHS: usize = 8_192;
+
+const USN_RELEVANT_REASON_MASK: u32 = USN_REASON_DATA_OVERWRITE
+    | USN_REASON_DATA_EXTEND
+    | USN_REASON_DATA_TRUNCATION
+    | USN_REASON_FILE_CREATE
+    | USN_REASON_FILE_DELETE
+    | USN_REASON_RENAME_OLD_NAME
+    | USN_REASON_RENAME_NEW_NAME
+    | USN_REASON_BASIC_INFO_CHANGE
+    | USN_REASON_REPARSE_POINT_CHANGE
+    | USN_REASON_HARD_LINK_CHANGE;
+
+const USN_STRUCTURAL_REASON_MASK: u32 = USN_REASON_FILE_CREATE
+    | USN_REASON_FILE_DELETE
+    | USN_REASON_RENAME_OLD_NAME
+    | USN_REASON_RENAME_NEW_NAME;
+
+#[derive(Debug)]
+enum UsnReplayPlan {
+    /// Volume handle unavailable (e.g. non-elevated user or non-NTFS volume).
+    Unavailable,
+    /// Confirmed 0 relevant changes inside `cold_store` since last cursor.
+    NoChanges(UsnCursor),
+    /// Exact changed relative paths inside `cold_store` to replay incrementally.
+    Incremental {
+        cursor: UsnCursor,
+        paths: Vec<(String, bool)>,
+    },
+    /// Must run full reconcile (missing/wrapped cursor, deleted parent FRN, or exceeded cap).
+    FallbackFull(UsnCursor),
+}
+
+#[derive(Clone)]
+enum ResolvedParent {
+    Outside,
+    Inside(String),
+    Unresolvable,
+}
+
+fn resolve_parent_frn(
+    vol_handle: HANDLE,
+    parent_frn: u64,
+    norm_cold_store: &str,
+    cache: &mut HashMap<u64, ResolvedParent>,
+) -> ResolvedParent {
+    if let Some(hit) = cache.get(&parent_frn) {
+        return hit.clone();
+    }
+    let desc = FILE_ID_DESCRIPTOR {
+        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: parent_frn as i64,
+        },
+    };
+    let h = unsafe {
+        OpenFileById(
+            vol_handle,
+            &desc,
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            FILE_FLAG_BACKUP_SEMANTICS,
+        )
+    };
+    let Ok(dir_handle) = h else {
+        cache.insert(parent_frn, ResolvedParent::Unresolvable);
+        return ResolvedParent::Unresolvable;
+    };
+
+    let mut path_buf = vec![0u16; 1024];
+    let len = unsafe { GetFinalPathNameByHandleW(dir_handle, &mut path_buf, FILE_NAME_NORMALIZED) };
+    unsafe {
+        let _ = CloseHandle(dir_handle);
+    }
+    if len == 0 || (len as usize) >= path_buf.len() {
+        cache.insert(parent_frn, ResolvedParent::Unresolvable);
+        return ResolvedParent::Unresolvable;
+    }
+
+    let raw = String::from_utf16_lossy(&path_buf[..len as usize]);
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    let clean = stripped.replace('/', "\\");
+    let clean = clean.trim_end_matches('\\');
+    let norm = clean.to_ascii_lowercase();
+
+    let resolved = if norm == norm_cold_store {
+        ResolvedParent::Inside(String::new())
+    } else if norm.starts_with(norm_cold_store)
+        && norm.as_bytes().get(norm_cold_store.len()) == Some(&b'\\')
+    {
+        ResolvedParent::Inside(clean[norm_cold_store.len() + 1..].to_string())
+    } else {
+        ResolvedParent::Outside
+    };
+    cache.insert(parent_frn, resolved.clone());
+    resolved
+}
+
+/// Elevated NTFS USN Journal incremental scanner:
+/// - Returns `NoChanges` when zero relevant changes occurred inside `cold_store` (even if
+///   unrelated directories on the same volume had activity).
+/// - Returns `Incremental` with the exact relative paths changed inside `cold_store` while
+///   TideCache was closed or in Cold mode.
+/// - Returns `FallbackFull` safely if cursor is missing/wrapped, a deleted parent FRN cannot be
+///   resolved, or the change volume exceeds caps.
+/// - Never advances the persisted cursor on disk until the caller completes reconciliation.
+fn query_usn_journal_changes(cold_store: &Path, state_file: &Path) -> UsnReplayPlan {
+    let Some(vol_path) = drive_volume_device_path(cold_store) else {
+        return UsnReplayPlan::Unavailable;
+    };
     let wide = to_wide_path(Path::new(&vol_path));
-    let handle = unsafe {
+    let Ok(handle) = (unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
             FILE_GENERIC_READ.0,
@@ -818,7 +940,8 @@ fn check_usn_journal_no_changes(cold_store: &Path, state_file: &Path) -> Option<
             Default::default(),
             None,
         )
-        .ok()?
+    }) else {
+        return UsnReplayPlan::Unavailable;
     };
 
     let mut jd = USN_JOURNAL_DATA_V0::default();
@@ -840,58 +963,183 @@ fn check_usn_journal_no_changes(cold_store: &Path, state_file: &Path) -> Option<
         unsafe {
             let _ = CloseHandle(handle);
         }
-        return None;
+        return UsnReplayPlan::Unavailable;
     }
 
-    let prev = load_usn_cursor(state_file);
-    let mut no_changes = false;
-    if let Some(prev_cur) = prev {
-        if prev_cur.journal_id == jd.UsnJournalID && prev_cur.next_usn >= jd.FirstUsn {
-            if prev_cur.next_usn == jd.NextUsn {
-                no_changes = true;
-            } else {
-                // Probe FSCTL_READ_USN_JOURNAL to confirm whether any records exist.
-                let read_data = READ_USN_JOURNAL_DATA_V0 {
-                    StartUsn: prev_cur.next_usn,
-                    ReasonMask: 0xFFFF_FFFF,
-                    ReturnOnlyOnClose: 0,
-                    Timeout: 0,
-                    BytesToWaitFor: 0,
-                    UsnJournalID: jd.UsnJournalID,
-                };
-                let mut out_buf = vec![0u8; 4096];
-                let mut out_ret = 0u32;
-                let r_ok = unsafe {
-                    DeviceIoControl(
-                        handle,
-                        FSCTL_READ_USN_JOURNAL,
-                        Some(&read_data as *const _ as *const _),
-                        std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
-                        Some(out_buf.as_mut_ptr() as *mut _),
-                        out_buf.len() as u32,
-                        Some(&mut out_ret),
-                        None,
-                    )
-                    .is_ok()
-                };
-                if r_ok && out_ret <= 8 {
-                    no_changes = true;
+    let new_cursor = UsnCursor {
+        journal_id: jd.UsnJournalID,
+        next_usn: jd.NextUsn,
+    };
+
+    let Some(prev_cur) = load_usn_cursor(state_file) else {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return UsnReplayPlan::FallbackFull(new_cursor);
+    };
+
+    if prev_cur.journal_id != jd.UsnJournalID
+        || prev_cur.next_usn < jd.FirstUsn
+        || prev_cur.next_usn > jd.NextUsn
+    {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return UsnReplayPlan::FallbackFull(new_cursor);
+    }
+
+    if prev_cur.next_usn == jd.NextUsn {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return UsnReplayPlan::NoChanges(new_cursor);
+    }
+
+    let norm_cold = normalize_win_path(cold_store);
+    let mut parent_cache: HashMap<u64, ResolvedParent> = HashMap::new();
+    let mut matched: HashMap<String, (String, bool)> = HashMap::new();
+    let mut out_buf = vec![0u8; 64 * 1024];
+    let mut cur_usn = prev_cur.next_usn;
+    let mut records_scanned = 0usize;
+    let mut fallback_full = false;
+
+    while cur_usn < jd.NextUsn {
+        let read_data = READ_USN_JOURNAL_DATA_V0 {
+            StartUsn: cur_usn,
+            ReasonMask: 0xFFFF_FFFF,
+            ReturnOnlyOnClose: 0,
+            Timeout: 0,
+            BytesToWaitFor: 0,
+            UsnJournalID: jd.UsnJournalID,
+        };
+        let mut out_ret = 0u32;
+        let r_ok = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_READ_USN_JOURNAL,
+                Some(&read_data as *const _ as *const _),
+                std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                Some(out_buf.as_mut_ptr() as *mut _),
+                out_buf.len() as u32,
+                Some(&mut out_ret),
+                None,
+            )
+            .is_ok()
+        };
+        if !r_ok {
+            fallback_full = true;
+            break;
+        }
+        let out_len = out_ret as usize;
+        if out_len < 8 {
+            break;
+        }
+        let next_batch_usn = i64::from_le_bytes([
+            out_buf[0], out_buf[1], out_buf[2], out_buf[3], out_buf[4], out_buf[5], out_buf[6],
+            out_buf[7],
+        ]);
+        if out_len == 8 {
+            break;
+        }
+
+        let mut offset = 8usize;
+        while offset + 8 <= out_len {
+            let rec_len = u32::from_le_bytes([
+                out_buf[offset],
+                out_buf[offset + 1],
+                out_buf[offset + 2],
+                out_buf[offset + 3],
+            ]) as usize;
+            if rec_len < std::mem::size_of::<USN_RECORD_V2>() || offset + rec_len > out_len {
+                fallback_full = true;
+                break;
+            }
+            let rec = unsafe { &*(out_buf.as_ptr().add(offset) as *const USN_RECORD_V2) };
+            offset += rec_len;
+            records_scanned += 1;
+            if records_scanned > MAX_USN_RECORDS_SCAN {
+                fallback_full = true;
+                break;
+            }
+            if rec.MajorVersion != 2 {
+                fallback_full = true;
+                break;
+            }
+            if (rec.Reason & USN_RELEVANT_REASON_MASK) == 0 {
+                continue;
+            }
+
+            let name_off = rec.FileNameOffset as usize;
+            let name_bytes = rec.FileNameLength as usize;
+            if name_off + name_bytes > rec_len || name_bytes % 2 != 0 || name_bytes == 0 {
+                continue;
+            }
+            let rec_start = offset - rec_len;
+            let name_u16: Vec<u16> = out_buf[rec_start + name_off..rec_start + name_off + name_bytes]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let file_name = String::from_utf16_lossy(&name_u16);
+            if file_name.is_empty() || file_name.ends_with(".tidecache.tmp") {
+                continue;
+            }
+
+            match resolve_parent_frn(
+                handle,
+                rec.ParentFileReferenceNumber,
+                &norm_cold,
+                &mut parent_cache,
+            ) {
+                ResolvedParent::Outside => continue,
+                ResolvedParent::Unresolvable => {
+                    // A parent directory was deleted offline; fall back to full reconcile
+                    // so we never miss a deleted subtree inside cold_store.
+                    fallback_full = true;
+                    break;
+                }
+                ResolvedParent::Inside(rel_dir) => {
+                    let rel_path = if rel_dir.is_empty() {
+                        file_name
+                    } else {
+                        format!("{}\\{}", rel_dir, file_name)
+                    };
+                    let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                    let is_structural = is_dir && (rec.Reason & USN_STRUCTURAL_REASON_MASK) != 0;
+                    let key = rel_path.to_ascii_lowercase();
+                    if let Some(entry) = matched.get_mut(&key) {
+                        entry.0 = rel_path;
+                        entry.1 |= is_structural;
+                    } else {
+                        if matched.len() >= MAX_USN_INCREMENTAL_PATHS {
+                            fallback_full = true;
+                            break;
+                        }
+                        matched.insert(key, (rel_path, is_structural));
+                    }
                 }
             }
         }
+
+        if fallback_full || next_batch_usn <= cur_usn {
+            break;
+        }
+        cur_usn = next_batch_usn;
     }
 
     unsafe {
         let _ = CloseHandle(handle);
     }
-    save_usn_cursor(
-        state_file,
-        UsnCursor {
-            journal_id: jd.UsnJournalID,
-            next_usn: jd.NextUsn,
-        },
-    );
-    Some(no_changes)
+
+    if fallback_full {
+        UsnReplayPlan::FallbackFull(new_cursor)
+    } else if matched.is_empty() {
+        UsnReplayPlan::NoChanges(new_cursor)
+    } else {
+        UsnReplayPlan::Incremental {
+            cursor: new_cursor,
+            paths: matched.into_values().collect(),
+        }
+    }
 }
 
 /// Snapshot the current volume `NextUsn` into `state_file` without running a diff.
@@ -955,6 +1203,19 @@ struct EntryArbState {
     epoch: u64,
 }
 
+const IDLE_PRE_RECONCILE_DEBOUNCE: Duration = Duration::from_secs(10);
+
+/// Deferred Cold-mode change accumulator: records exact relative paths reported by
+/// `ColdStoreWatcher` while `entry_path` points to Cold (0 B SSD writes), falling back to
+/// `need_full_reconcile = true` only on overflow, cap breach, or external drift.
+#[derive(Default)]
+struct DeferredColdChanges {
+    need_full_reconcile: bool,
+    /// `normalized_lower -> (orig_rel, allow_existing_dir_walk)`
+    paths: HashMap<String, (String, bool)>,
+    last_event_at: Option<Instant>,
+}
+
 /// Cumulative telemetry snapshot for Phase 11 Cold/Hot entry transitions.
 #[derive(Debug, Clone, Default)]
 pub struct EntryTelemetrySnapshot {
@@ -966,6 +1227,8 @@ pub struct EntryTelemetrySnapshot {
     pub ignored_exe_hits: u64,
     pub usn_checked_count: u64,
     pub usn_fast_skip_count: u64,
+    pub usn_incremental_count: u64,
+    pub cold_incremental_count: u64,
     pub last_switch_ms: u64,
     pub last_trigger: Option<String>,
 }
@@ -1006,6 +1269,7 @@ pub struct EntryController {
     active_pid_blocked: AtomicBool,
     needs_startup_reconcile: AtomicBool,
     cold_changes_pending: AtomicBool,
+    deferred_cold: Mutex<DeferredColdChanges>,
     last_watcher_overflows: AtomicU64,
     switch_seq: AtomicU64,
     defer_cold_watcher: Arc<AtomicBool>,
@@ -1024,6 +1288,8 @@ pub struct EntryController {
     ignored_exe_hits: AtomicU64,
     usn_checked_count: AtomicU64,
     usn_fast_skip_count: AtomicU64,
+    usn_incremental_count: AtomicU64,
+    cold_incremental_count: AtomicU64,
     last_switch_ms: AtomicU64,
     last_trigger: Mutex<Option<String>>,
     last_switch_error: Mutex<Option<String>>,
@@ -1061,6 +1327,7 @@ impl EntryController {
             active_pid_blocked: AtomicBool::new(false),
             needs_startup_reconcile: AtomicBool::new(initial_mode == EntryMode::Cold),
             cold_changes_pending: AtomicBool::new(false),
+            deferred_cold: Mutex::new(DeferredColdChanges::default()),
             last_watcher_overflows: AtomicU64::new(init_ov),
             switch_seq: AtomicU64::new(0),
             defer_cold_watcher: defer,
@@ -1084,6 +1351,8 @@ impl EntryController {
             ignored_exe_hits: AtomicU64::new(0),
             usn_checked_count: AtomicU64::new(0),
             usn_fast_skip_count: AtomicU64::new(0),
+            usn_incremental_count: AtomicU64::new(0),
+            cold_incremental_count: AtomicU64::new(0),
             last_switch_ms: AtomicU64::new(0),
             last_trigger: Mutex::new(None),
             last_switch_error: Mutex::new(None),
@@ -1106,6 +1375,8 @@ impl EntryController {
             ignored_exe_hits: self.ignored_exe_hits.load(Ordering::Relaxed),
             usn_checked_count: self.usn_checked_count.load(Ordering::Relaxed),
             usn_fast_skip_count: self.usn_fast_skip_count.load(Ordering::Relaxed),
+            usn_incremental_count: self.usn_incremental_count.load(Ordering::Relaxed),
+            cold_incremental_count: self.cold_incremental_count.load(Ordering::Relaxed),
             last_switch_ms: self.last_switch_ms.load(Ordering::Relaxed),
             last_trigger: self
                 .last_trigger
@@ -1272,7 +1543,7 @@ impl EntryController {
             );
             self.mode.store(EntryMode::Cold as u8, Ordering::Release);
             self.defer_cold_watcher.store(true, Ordering::Release);
-            self.cold_changes_pending.store(true, Ordering::Release);
+            self.mark_cold_activity();
         } else if norm_tgt == norm_hot && mem_mode != EntryMode::Hot {
             crate::tc_warn!(
                 "ENTRY",
@@ -1342,8 +1613,105 @@ impl EntryController {
         Arc::clone(&self.defer_cold_watcher)
     }
 
+    /// Mark coarse Cold-mode activity requiring full reconciliation on next alignment.
     pub fn mark_cold_activity(&self) {
+        {
+            let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+            dc.need_full_reconcile = true;
+            dc.paths.clear();
+            dc.last_event_at = Some(Instant::now());
+        }
         self.cold_changes_pending.store(true, Ordering::Release);
+    }
+
+    /// Record exact Cold-mode `ReadDirectoryChangesW` events `(rel_path, is_structural)` into
+    /// the bounded incremental queue (0 B SSD writes during Cold mode). Falls back cleanly to
+    /// `need_full_reconcile = true` on overflow or if the cap is exceeded.
+    pub fn record_cold_events(&self, events: Vec<(String, bool)>, overflowed: bool) {
+        if !overflowed && events.is_empty() {
+            return;
+        }
+        {
+            let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+            dc.last_event_at = Some(Instant::now());
+            if overflowed || dc.need_full_reconcile {
+                dc.need_full_reconcile = true;
+                dc.paths.clear();
+            } else {
+                for (rel, is_structural) in events {
+                    let trimmed = rel.trim_matches(['\\', '/']).replace('/', "\\");
+                    if trimmed.is_empty() || trimmed.ends_with(".tidecache.tmp") {
+                        continue;
+                    }
+                    let key = trimmed.to_ascii_lowercase();
+                    if let Some(entry) = dc.paths.get_mut(&key) {
+                        entry.0 = trimmed;
+                        entry.1 |= is_structural;
+                    } else if dc.paths.len() >= MAX_DEFERRED_COLD_PATHS {
+                        dc.need_full_reconcile = true;
+                        dc.paths.clear();
+                        break;
+                    } else {
+                        dc.paths.insert(key, (trimmed, is_structural));
+                    }
+                }
+            }
+        }
+        self.cold_changes_pending.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when Cold mode has pending startup or idle-settled changes that should
+    /// be pre-reconciled in the background so the next `Cold -> Hot` switch is instant (0 ms).
+    pub fn should_background_pre_reconcile(&self) -> bool {
+        if self.mode() != EntryMode::Cold {
+            return false;
+        }
+        if self.needs_startup_reconcile.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.cold_changes_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+        if !dc.need_full_reconcile && dc.paths.is_empty() {
+            return false;
+        }
+        match dc.last_event_at {
+            None => true,
+            Some(t) => t.elapsed() >= IDLE_PRE_RECONCILE_DEBOUNCE,
+        }
+    }
+
+    /// Run startup/idle background pre-reconcile while staying in Cold mode.
+    /// Uses non-blocking `try_lock` so foreground manual/auto switches are never stalled.
+    pub fn try_background_pre_reconcile(&self) -> Result<bool> {
+        if !self.should_background_pre_reconcile() {
+            return Ok(false);
+        }
+        let Ok(_guard) = self.transition_lock.try_lock() else {
+            return Ok(false);
+        };
+        if !self.should_background_pre_reconcile() {
+            return Ok(false);
+        }
+        let cfg = self.config_snapshot();
+        let t0 = Instant::now();
+        let has_skipped_errors = self.run_alignment_reconcile_locked(&cfg)?;
+        self.needs_startup_reconcile.store(false, Ordering::Release);
+        let still_pending = has_skipped_errors || {
+            let dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+            dc.need_full_reconcile || !dc.paths.is_empty()
+        };
+        self.cold_changes_pending
+            .store(still_pending, Ordering::Release);
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        crate::tc_info!(
+            "ENTRY",
+            "background pre-reconcile completed in {} ms (cold mode active; skipped_errors={})",
+            elapsed_ms,
+            has_skipped_errors
+        );
+        Ok(true)
     }
 
     pub fn config_snapshot(&self) -> EntrySection {
@@ -1495,7 +1863,60 @@ impl EntryController {
         Ok(())
     }
 
-    /// Run pre-Hot alignment reconcile. Returns `Ok(has_skipped_errors)`:
+    /// Replay a list of relative paths incrementally via `reconcile_single_path_with_dir_walk`.
+    fn replay_incremental_paths_locked(
+        &self,
+        mut paths: Vec<(String, bool)>,
+        source_label: &str,
+    ) -> ReconcileStats {
+        // Sort shorter paths first so parent directories are created before child files.
+        paths.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+        let fe = Arc::clone(&self.fetch_engine);
+        let inv_fn = |rel: Option<&str>| match rel {
+            Some(p) => fe.invalidate_path(p),
+            None => fe.invalidate_all(),
+        };
+        let mut agg = ReconcileStats::default();
+        let total_paths = paths.len();
+        for (rel, allow_dir_walk) in paths {
+            let st = reconcile_single_path_with_dir_walk(
+                &self.cold_store,
+                &self.sync_root,
+                &rel,
+                Some(&self.dirty_tracker),
+                Some(&inv_fn),
+                allow_dir_walk,
+            );
+            agg.merge_from(&st);
+        }
+        self.metrics
+            .set_last_reconcile(ReconcileSummary::from_stats(&agg));
+        if agg.errors_skipped == 0 {
+            self.metrics.record_cold_io_ok();
+        } else {
+            crate::tc_warn!(
+                "ENTRY",
+                "{} incremental alignment ({} paths) finished with {} skipped error(s); will run full reconcile next",
+                source_label,
+                total_paths,
+                agg.errors_skipped
+            );
+        }
+        crate::tc_info!(
+            "ENTRY",
+            "{} incremental alignment ({} paths): dirs={} added={} updated={} deleted={} conflicts={}",
+            source_label,
+            total_paths,
+            agg.dirs_added,
+            agg.files_added,
+            agg.files_updated,
+            agg.files_deleted,
+            agg.conflicts_preserved
+        );
+        agg
+    }
+
+    /// Run pre-Hot alignment reconcile (or background pre-reconcile). Returns `Ok(has_skipped_errors)`:
     /// - `Err(e)` if cold_store could not be reconciled at all (caller MUST abort `Cold -> Hot`
     ///   and keep `needs_startup_reconcile` / `cold_changes_pending` set).
     /// - `Ok(true)` if reconcile finished with partial skipped errors (caller may proceed,
@@ -1514,18 +1935,75 @@ impl EntryController {
             crate::tc_warn!("ENTRY", "{}", msg);
             bail!("{}", msg);
         }
+
+        let need_startup = self.needs_startup_reconcile.load(Ordering::Acquire);
+        let (need_full, deferred_paths) = {
+            let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+            let full = dc.need_full_reconcile;
+            let paths: Vec<(String, bool)> = dc.paths.drain().map(|(_, v)| v).collect();
+            dc.need_full_reconcile = false;
+            dc.last_event_at = None;
+            (full, paths)
+        };
+
+        // Fast path 1: Running Cold-mode incremental path queue (no startup/overflow full walk).
+        if !need_startup && !need_full {
+            if deferred_paths.is_empty() {
+                return Ok(false);
+            }
+            let agg = self.replay_incremental_paths_locked(deferred_paths, "cold-watcher");
+            self.cold_incremental_count.fetch_add(1, Ordering::Relaxed);
+            if agg.errors_skipped > 0 {
+                let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+                dc.need_full_reconcile = true;
+                return Ok(true);
+            }
+            if cfg.use_usn_sync {
+                if let Some(ref usn_path) = self.usn_state_file {
+                    snapshot_usn_cursor(&self.cold_store, usn_path);
+                }
+            }
+            return Ok(false);
+        }
+
+        // Fast path 2: Elevated NTFS USN Journal check & incremental offline replay.
+        let mut cursor_to_save: Option<UsnCursor> = None;
         if cfg.use_usn_sync {
             if let Some(ref usn_path) = self.usn_state_file {
-                if let Some(no_changes) = check_usn_journal_no_changes(&self.cold_store, usn_path) {
-                    self.usn_checked_count.fetch_add(1, Ordering::Relaxed);
-                    if no_changes {
+                match query_usn_journal_changes(&self.cold_store, usn_path) {
+                    UsnReplayPlan::Unavailable => {}
+                    UsnReplayPlan::NoChanges(cur) => {
+                        self.usn_checked_count.fetch_add(1, Ordering::Relaxed);
                         self.usn_fast_skip_count.fetch_add(1, Ordering::Relaxed);
-                        crate::tc_info!("ENTRY", "USN Journal confirmed 0 HDD changes; skipped reconcile");
+                        save_usn_cursor(usn_path, cur);
+                        crate::tc_info!(
+                            "ENTRY",
+                            "USN Journal confirmed 0 cold_store changes; skipped reconcile"
+                        );
                         return Ok(false);
+                    }
+                    UsnReplayPlan::Incremental { cursor, paths } => {
+                        self.usn_checked_count.fetch_add(1, Ordering::Relaxed);
+                        self.usn_incremental_count.fetch_add(1, Ordering::Relaxed);
+                        let agg = self.replay_incremental_paths_locked(paths, "usn-journal");
+                        if agg.errors_skipped > 0 {
+                            let mut dc =
+                                self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+                            dc.need_full_reconcile = true;
+                            return Ok(true);
+                        }
+                        save_usn_cursor(usn_path, cursor);
+                        return Ok(false);
+                    }
+                    UsnReplayPlan::FallbackFull(cur) => {
+                        self.usn_checked_count.fetch_add(1, Ordering::Relaxed);
+                        cursor_to_save = Some(cur);
                     }
                 }
             }
         }
+
+        // Fallback: Paired single-pass full reconcile.
         let inv_fn = || self.fetch_engine.invalidate_handles();
         match reconcile_cold_to_sync_cancellable(
             &self.cold_store,
@@ -1539,7 +2017,14 @@ impl EntryController {
                     .set_last_reconcile(ReconcileSummary::from_stats(&st));
                 if st.errors_skipped == 0 {
                     self.metrics.record_cold_io_ok();
+                    if let (Some(cur), Some(ref usn_path)) =
+                        (cursor_to_save, &self.usn_state_file)
+                    {
+                        save_usn_cursor(usn_path, cur);
+                    }
                 } else {
+                    let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+                    dc.need_full_reconcile = true;
                     crate::tc_warn!(
                         "ENTRY",
                         "pre-Hot alignment finished with {} skipped error(s); will re-check on next switch",
@@ -1564,7 +2049,13 @@ impl EntryController {
                 Ok(st.errors_skipped > 0)
             }
             Err(e) => {
-                crate::tc_warn!("ENTRY", "pre-Hot alignment reconcile failed (aborting Cold -> Hot): {:#}", e);
+                let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+                dc.need_full_reconcile = true;
+                crate::tc_warn!(
+                    "ENTRY",
+                    "pre-Hot alignment reconcile failed (aborting Cold -> Hot): {:#}",
+                    e
+                );
                 Err(e).context("pre-Hot alignment reconcile failed")
             }
         }
@@ -2203,9 +2694,14 @@ impl EntryController {
     }
 }
 
+enum EntryWorkerMsg {
+    AutoHot(u32),
+    BackgroundPreReconcile,
+}
+
 struct HookThreadState {
     controller: Arc<EntryController>,
-    worker_tx: mpsc::Sender<u32>,
+    worker_tx: mpsc::Sender<EntryWorkerMsg>,
     seen_pids: HashSet<u32>,
 }
 
@@ -2274,12 +2770,13 @@ unsafe extern "system" fn entry_win_event_proc(
                 pid,
                 exe_path.display()
             );
-            let _ = st.worker_tx.send(pid);
+            let _ = st.worker_tx.send(EntryWorkerMsg::AutoHot(pid));
         }
     });
 }
 
-/// Standard-user, 0%-idle-CPU `SetWinEventHook` + async switch worker + 2s exit-cooldown watcher.
+/// Standard-user, 0%-idle-CPU `SetWinEventHook` + async switch worker + 2s exit-cooldown watcher
+/// + startup/idle background pre-reconcile scheduler.
 pub struct EntryAutoWatcher {
     stop_flag: Arc<AtomicBool>,
     stop_event_raw: isize,
@@ -2294,25 +2791,52 @@ impl EntryAutoWatcher {
         let ev_raw = ev.0 as isize;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
-        let (worker_tx, worker_rx) = mpsc::channel::<u32>();
+        let (worker_tx, worker_rx) = mpsc::channel::<EntryWorkerMsg>();
+        let pre_reconcile_queued = Arc::new(AtomicBool::new(false));
+
+        // Immediately trigger startup background pre-reconcile when initialized in Cold mode
+        // so the very first game launch or ManualHot switch flips in 0 ms.
+        if controller.should_background_pre_reconcile() {
+            pre_reconcile_queued.store(true, Ordering::Release);
+            let _ = worker_tx.send(EntryWorkerMsg::BackgroundPreReconcile);
+        }
 
         let ctrl_worker = Arc::clone(&controller);
+        let pre_queued_worker = Arc::clone(&pre_reconcile_queued);
         let worker_thread = thread::Builder::new()
             .name("tidecache-entry-worker".to_string())
             .spawn(move || {
-                while let Ok(pid) = worker_rx.recv() {
-                    // Drain any burst of queued PIDs (all already tracked in `active_pids`).
-                    let mut latest_pid = pid;
-                    while let Ok(next_pid) = worker_rx.try_recv() {
-                        latest_pid = next_pid;
+                while let Ok(first_msg) = worker_rx.recv() {
+                    let mut auto_hot_pid: Option<u32> = None;
+                    let mut want_pre_reconcile = false;
+                    match first_msg {
+                        EntryWorkerMsg::AutoHot(pid) => auto_hot_pid = Some(pid),
+                        EntryWorkerMsg::BackgroundPreReconcile => want_pre_reconcile = true,
                     }
-                    if let Err(e) = ctrl_worker.try_auto_hot(latest_pid, false) {
-                        crate::tc_warn!("ENTRY", "auto-hot switch failed: {:#}", e);
+                    // Coalesce burst messages; foreground AutoHot takes precedence over background pre-reconcile.
+                    while let Ok(next_msg) = worker_rx.try_recv() {
+                        match next_msg {
+                            EntryWorkerMsg::AutoHot(pid) => auto_hot_pid = Some(pid),
+                            EntryWorkerMsg::BackgroundPreReconcile => want_pre_reconcile = true,
+                        }
+                    }
+                    if want_pre_reconcile {
+                        pre_queued_worker.store(false, Ordering::Release);
+                    }
+                    if let Some(pid) = auto_hot_pid {
+                        if let Err(e) = ctrl_worker.try_auto_hot(pid, false) {
+                            crate::tc_warn!("ENTRY", "auto-hot switch failed: {:#}", e);
+                        }
+                    } else if want_pre_reconcile {
+                        if let Err(e) = ctrl_worker.try_background_pre_reconcile() {
+                            crate::tc_warn!("ENTRY", "background pre-reconcile failed: {:#}", e);
+                        }
                     }
                 }
             })
             .context("failed to spawn EntryAutoWatcher worker thread")?;
 
+        let pre_queued_hook = Arc::clone(&pre_reconcile_queued);
         let hook_thread = thread::Builder::new()
             .name("tidecache-entry-hook".to_string())
             .spawn(move || {
@@ -2359,6 +2883,17 @@ impl EntryAutoWatcher {
                     if last_poll.elapsed() >= Duration::from_secs(2) {
                         last_poll = Instant::now();
                         controller.poll_exit_cooldown();
+                        if controller.should_background_pre_reconcile()
+                            && !pre_queued_hook.swap(true, Ordering::AcqRel)
+                        {
+                            HOOK_STATE.with(|cell| {
+                                if let Some(ref st) = *cell.borrow() {
+                                    let _ = st
+                                        .worker_tx
+                                        .send(EntryWorkerMsg::BackgroundPreReconcile);
+                                }
+                            });
+                        }
                         // Periodically drop exited PIDs from the hook dedup cache.
                         HOOK_STATE.with(|cell| {
                             if let Some(ref mut st) = *cell.borrow_mut() {
@@ -3021,6 +3556,108 @@ mod tests {
         assert_eq!(loaded.journal_id, cur.journal_id);
         assert_eq!(loaded.next_usn, cur.next_usn);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cold_deferred_events_incremental_and_background_pre_reconcile() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_entry_cold_incr_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        fs::create_dir_all(&cold_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut cfg = EntrySection::default();
+        cfg.default_mode = "cold".to_string();
+        cfg.use_usn_sync = false;
+
+        let dirty = DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            cfg,
+            Arc::clone(&dirty),
+            fetch,
+            metrics,
+            None,
+            None,
+        );
+        ctrl.init_on_startup().unwrap();
+
+        // 1. Right after Cold startup, background pre-reconcile should be requested immediately.
+        assert!(ctrl.should_background_pre_reconcile());
+        assert!(ctrl.try_background_pre_reconcile().unwrap());
+        assert_eq!(
+            ctrl.mode(),
+            EntryMode::Cold,
+            "background pre-reconcile must keep entry in Cold mode"
+        );
+        assert!(
+            !ctrl.should_background_pre_reconcile(),
+            "once startup pre-reconcile completes with no changes, idle check must be false (0 I/O)"
+        );
+
+        // 2. Record Cold-mode incremental events: dedup + sticky-OR + .tidecache.tmp skip.
+        let p_cold = cold_dir.join("same.bin");
+        let p_sync = sync_dir.join("same.bin");
+        fs::write(&p_cold, b"abc123").unwrap();
+        fs::copy(&p_cold, &p_sync).unwrap();
+        let mt = fs::metadata(&p_cold).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&p_sync)
+            .unwrap()
+            .set_modified(mt)
+            .unwrap();
+
+        ctrl.record_cold_events(
+            vec![
+                ("same.bin".into(), false),
+                ("SAME.BIN".into(), true),
+                ("ignore.tidecache.tmp".into(), true),
+            ],
+            false,
+        );
+        {
+            let dc = ctrl.deferred_cold.lock().unwrap();
+            assert!(!dc.need_full_reconcile);
+            assert_eq!(dc.paths.len(), 1);
+            assert!(dc.paths.get("same.bin").unwrap().1);
+        }
+        // Within 10s idle debounce, background pre-reconcile waits so active patching isn't interrupted.
+        assert!(!ctrl.should_background_pre_reconcile());
+
+        // Switching to Hot replays ONLY the queued incremental path (increments cold_incremental_count).
+        ctrl.set_policy(EntryControlPolicy::ManualHot, false)
+            .unwrap();
+        assert_eq!(ctrl.telemetry_snapshot().cold_incremental_count, 1);
+
+        // 3. Overflow in Cold mode sets need_full_reconcile and clears path map cleanly.
+        ctrl.set_policy(EntryControlPolicy::ManualCold, true)
+            .unwrap();
+        ctrl.record_cold_events(vec![("a.bin".into(), false)], false);
+        ctrl.record_cold_events(Vec::new(), true);
+        {
+            let dc = ctrl.deferred_cold.lock().unwrap();
+            assert!(dc.need_full_reconcile);
+            assert!(dc.paths.is_empty());
+        }
+
+        let _ = fs::remove_dir(&entry_dir);
         let _ = fs::remove_dir_all(&base);
     }
 }

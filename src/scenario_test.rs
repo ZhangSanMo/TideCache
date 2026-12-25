@@ -956,7 +956,7 @@ fn gate7_usn_sync_and_orphan_tmp_isolation(
         );
     }
 
-    // Flip Cold -> modify & add on cold_store -> Hot (USN MUST detect changes & run reconcile!)
+    // Flip Cold -> modify & add on cold_store -> Hot (Cold-mode ReadDirectoryChangesW incremental path queue!)
     let (c4, b4) = switch_mode(&disc2, "manual_cold", false)?;
     if c4 != 200 {
         let _ = stop_engine(&shutdown2, handle2);
@@ -966,30 +966,78 @@ fn gate7_usn_sync_and_orphan_tmp_isolation(
     let added_data = pattern_bytes(24 * 1024, 0x93);
     fs::write(cold_dir.join("usn_base.bin"), &updated_data)?;
     fs::write(cold_dir.join("usn_added.bin"), &added_data)?;
+    // Brief wait so ColdStoreWatcher delivers the ReadDirectoryChangesW events before Cold -> Hot
+    thread::sleep(Duration::from_millis(250));
 
     let (c5, b5) = switch_mode(&disc2, "manual_hot", false)?;
     if c5 != 200 {
         let _ = stop_engine(&shutdown2, handle2);
-        bail!("7 ManualHot (after Cold edits under USN) failed: HTTP {} {}", c5, b5);
+        bail!("7 ManualHot (after Cold edits under watcher) failed: HTTP {} {}", c5, b5);
     }
     let st3 = get_status(&disc2)?;
     let read_upd = fs::read(sync_dir.join("usn_base.bin"))?;
     let read_add = fs::read(sync_dir.join("usn_added.bin"))?;
     stop_engine(&shutdown2, handle2)?;
 
-    if st3.last_reconcile.is_none() {
-        bail!("7a USN falsely skipped reconcile after Cold edits!");
+    if st3.last_reconcile.is_none() || st3.entry_cold_incremental_count == 0 {
+        bail!(
+            "7a Cold-mode incremental path queue did not run (cold_incr={}, last_reconcile={:?})",
+            st3.entry_cold_incremental_count,
+            st3.last_reconcile
+        );
     }
     if sha256_bytes(&read_upd) != sha256_bytes(&updated_data) {
-        bail!("7a USN sync missed updated usn_base.bin");
+        bail!("7a Cold-mode incremental sync missed updated usn_base.bin");
     }
     if sha256_bytes(&read_add) != sha256_bytes(&added_data) {
-        bail!("7a USN sync missed newly added usn_added.bin");
+        bail!("7a Cold-mode incremental sync missed newly added usn_added.bin");
+    }
+
+    // Run 3: Offline modifications while TideCache is CLOSED (update + add + delete) ->
+    //        Restart MUST replay ONLY the changed paths via NTFS USN Journal incremental replay!
+    let offline_v3 = pattern_bytes(40 * 1024, 0x94);
+    let offline_new = pattern_bytes(20 * 1024, 0x95);
+    fs::write(cold_dir.join("usn_base.bin"), &offline_v3)?;
+    fs::write(cold_dir.join("usn_offline.bin"), &offline_new)?;
+    fs::remove_file(cold_dir.join("usn_added.bin"))?;
+
+    let mut cfg3 = make_base_config(entry_dir, cold_dir, sync_dir);
+    cfg3.entry.use_usn_sync = true;
+    let (shutdown3, _ready3, disc3, handle3) = start_engine(cfg3)?;
+    let (c6, b6) = switch_mode(&disc3, "manual_hot", false)?;
+    if c6 != 200 {
+        let _ = stop_engine(&shutdown3, handle3);
+        bail!("7 Run 3 ManualHot (USN offline incremental) failed: HTTP {} {}", c6, b6);
+    }
+    let st4 = get_status(&disc3)?;
+    let read_v3 = fs::read(sync_dir.join("usn_base.bin"))?;
+    let read_off = fs::read(sync_dir.join("usn_offline.bin"))?;
+    let deleted_gone = !sync_dir.join("usn_added.bin").exists();
+    stop_engine(&shutdown3, handle3)?;
+
+    if st4.entry_usn_incremental_count == 0 {
+        bail!(
+            "7a USN offline incremental replay did NOT run (usn_checked={}, usn_incr={}, fast_skip={})",
+            st4.entry_usn_checked_count,
+            st4.entry_usn_incremental_count,
+            st4.entry_usn_fast_skip_count
+        );
+    }
+    if sha256_bytes(&read_v3) != sha256_bytes(&offline_v3) {
+        bail!("7a USN offline incremental replay missed updated usn_base.bin");
+    }
+    if sha256_bytes(&read_off) != sha256_bytes(&offline_new) {
+        bail!("7a USN offline incremental replay missed newly added usn_offline.bin");
+    }
+    if !deleted_gone {
+        bail!("7a USN offline incremental replay missed deleted usn_added.bin");
     }
 
     Ok(format!(
-        "7a USN verified (checked={}, fast_skip={}, edits reconciled); 7b orphan .tidecache.tmp isolated",
-        st3.entry_usn_checked_count, st3.entry_usn_fast_skip_count
+        "7a USN verified (fast_skip={}, usn_incr={}, cold_incr={}); 7b orphan .tidecache.tmp isolated",
+        st2.entry_usn_fast_skip_count,
+        st4.entry_usn_incremental_count,
+        st3.entry_cold_incremental_count
     ))
 }
 
