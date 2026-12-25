@@ -3,8 +3,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -72,12 +72,67 @@ impl EntryMode {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EntrySwitchOutcome {
-    Switched { mode: EntryMode, changed: bool },
-    DirtyBlocked { dirty_pending: usize },
+/// Authority policy governing who controls `EntryMode` transitions.
+/// Separating `policy` (who is in charge) from `mode` (physical junction target)
+/// eliminates races between manual switches and automatic hot/cold transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum EntryControlPolicy {
+    /// Automatic management: auto-hot on process launch + auto-cold after exit cooldown.
+    Auto = 0,
+    /// Manually locked to Cold (HDD direct, 0-TBW); blocks auto-hot.
+    ManualCold = 1,
+    /// Manually locked to Hot (SSD CFAPI); blocks auto-cold.
+    ManualHot = 2,
 }
 
+impl EntryControlPolicy {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::ManualCold,
+            2 => Self::ManualHot,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "cold" | "hdd" | "manual_cold" | "manual-cold" | "lock_cold" | "lock-cold" => {
+                Some(Self::ManualCold)
+            }
+            "hot" | "ssd" | "manual_hot" | "manual-hot" | "lock_hot" | "lock-hot" => {
+                Some(Self::ManualHot)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ManualCold => "manual_cold",
+            Self::ManualHot => "manual_hot",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntrySwitchOutcome {
+    Switched {
+        mode: EntryMode,
+        policy: EntryControlPolicy,
+        changed: bool,
+    },
+    DirtyBlocked {
+        dirty_pending: usize,
+        policy: EntryControlPolicy,
+    },
+    AbortedByActivity {
+        mode: EntryMode,
+        policy: EntryControlPolicy,
+    },
+}
 /// Normalize a Windows path for case-insensitive comparison:
 /// strips `\\?\` / `\??\` prefixes, converts `/` to `\`, trims trailing `\`, lowercases.
 pub fn normalize_win_path(p: &Path) -> String {
@@ -626,25 +681,80 @@ fn check_usn_journal_no_changes(cold_store: &Path, state_file: &Path) -> Option<
     Some(no_changes)
 }
 
-/// Core two-state (`Cold` <-> `Hot`) entry junction controller.
+/// Mutable arbitration state protected by a single leaf mutex (never held across I/O).
+struct EntryArbState {
+    policy: EntryControlPolicy,
+    active_pids: HashSet<u32>,
+    last_all_exited: Option<Instant>,
+    /// Monotonically incremented on every policy change or PID registration to abort
+    /// any in-flight `AutoCold` transition (eliminating TOCTOU races during dirty flush).
+    epoch: u64,
+}
+
+/// Cumulative telemetry snapshot for Phase 11 Cold/Hot entry transitions.
+#[derive(Debug, Clone, Default)]
+pub struct EntryTelemetrySnapshot {
+    pub auto_hot_count: u64,
+    pub manual_hot_count: u64,
+    pub auto_cold_count: u64,
+    pub manual_cold_count: u64,
+    pub dirty_block_count: u64,
+    pub ignored_exe_hits: u64,
+    pub last_switch_ms: u64,
+    pub last_trigger: Option<String>,
+}
+
+/// Optional callback fired after each physical `Cold <-> Hot` junction flip:
+/// `(from_mode, to_mode, trigger, elapsed_ms)`.
+pub type EntryTransitionCallback = Arc<dyn Fn(EntryMode, EntryMode, &str, u64) + Send + Sync>;
+
+struct SwitchingGuard<'a>(&'a AtomicU8);
+impl<'a> SwitchingGuard<'a> {
+    fn enter(slot: &'a AtomicU8, target: EntryMode) -> Self {
+        let code = match target {
+            EntryMode::Cold => 1,
+            EntryMode::Hot => 2,
+        };
+        slot.store(code, Ordering::Release);
+        Self(slot)
+    }
+}
+impl Drop for SwitchingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
+/// Core entry junction controller with decoupled control policy (`Auto` / `ManualCold` /
+/// `ManualHot`) and physical junction state (`Cold` / `Hot`).
 pub struct EntryController {
     entry_path: PathBuf,
     cold_store: PathBuf,
     sync_root: PathBuf,
     cfg: RwLock<EntrySection>,
     mode: AtomicU8,
+    policy_atomic: AtomicU8,
+    switching_to: AtomicU8,
     dirty_blocked: AtomicBool,
     needs_startup_reconcile: AtomicBool,
     cold_changes_pending: AtomicBool,
     defer_cold_watcher: Arc<AtomicBool>,
-    active_pids: Mutex<HashSet<u32>>,
-    last_all_exited: Mutex<Option<Instant>>,
+    arb: Mutex<EntryArbState>,
     transition_lock: Mutex<()>,
     dirty_tracker: Arc<DirtyTracker>,
     fetch_engine: Arc<FetchEngine>,
     metrics: Arc<RuntimeMetrics>,
     wb_flush: Option<WritebackFlushHandle>,
     usn_state_file: Option<PathBuf>,
+    auto_hot_count: AtomicU64,
+    manual_hot_count: AtomicU64,
+    auto_cold_count: AtomicU64,
+    manual_cold_count: AtomicU64,
+    dirty_block_count: AtomicU64,
+    ignored_exe_hits: AtomicU64,
+    last_switch_ms: AtomicU64,
+    last_trigger: Mutex<Option<String>>,
+    on_transition: Mutex<Option<EntryTransitionCallback>>,
 }
 
 impl EntryController {
@@ -668,19 +778,89 @@ impl EntryController {
             sync_root,
             cfg: RwLock::new(entry_cfg),
             mode: AtomicU8::new(initial_mode as u8),
+            policy_atomic: AtomicU8::new(EntryControlPolicy::Auto as u8),
+            switching_to: AtomicU8::new(0),
             dirty_blocked: AtomicBool::new(false),
             needs_startup_reconcile: AtomicBool::new(initial_mode == EntryMode::Cold),
             cold_changes_pending: AtomicBool::new(false),
             defer_cold_watcher: defer,
-            active_pids: Mutex::new(HashSet::new()),
-            last_all_exited: Mutex::new(None),
+            arb: Mutex::new(EntryArbState {
+                policy: EntryControlPolicy::Auto,
+                active_pids: HashSet::new(),
+                last_all_exited: None,
+                epoch: 0,
+            }),
             transition_lock: Mutex::new(()),
             dirty_tracker,
             fetch_engine,
             metrics,
             wb_flush,
             usn_state_file,
+            auto_hot_count: AtomicU64::new(0),
+            manual_hot_count: AtomicU64::new(0),
+            auto_cold_count: AtomicU64::new(0),
+            manual_cold_count: AtomicU64::new(0),
+            dirty_block_count: AtomicU64::new(0),
+            ignored_exe_hits: AtomicU64::new(0),
+            last_switch_ms: AtomicU64::new(0),
+            last_trigger: Mutex::new(None),
+            on_transition: Mutex::new(None),
         })
+    }
+
+    pub fn set_transition_callback(&self, cb: EntryTransitionCallback) {
+        *self.on_transition.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    pub fn telemetry_snapshot(&self) -> EntryTelemetrySnapshot {
+        EntryTelemetrySnapshot {
+            auto_hot_count: self.auto_hot_count.load(Ordering::Relaxed),
+            manual_hot_count: self.manual_hot_count.load(Ordering::Relaxed),
+            auto_cold_count: self.auto_cold_count.load(Ordering::Relaxed),
+            manual_cold_count: self.manual_cold_count.load(Ordering::Relaxed),
+            dirty_block_count: self.dirty_block_count.load(Ordering::Relaxed),
+            ignored_exe_hits: self.ignored_exe_hits.load(Ordering::Relaxed),
+            last_switch_ms: self.last_switch_ms.load(Ordering::Relaxed),
+            last_trigger: self
+                .last_trigger
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
+    }
+
+    pub fn record_ignored_exe(&self, exe_name: &str) {
+        self.ignored_exe_hits.fetch_add(1, Ordering::Relaxed);
+        crate::tc_log_dedup!(
+            crate::logging::LogLevel::Info,
+            "ENTRY",
+            &format!("ignored_exe:{}", exe_name.to_ascii_lowercase()),
+            "ignored in-directory exe by ignore_exes: {}",
+            exe_name
+        );
+    }
+
+    fn record_transition(&self, from: EntryMode, to: EntryMode, trigger: &str, elapsed_ms: u64) {
+        self.last_switch_ms.store(elapsed_ms, Ordering::Relaxed);
+        *self.last_trigger.lock().unwrap_or_else(|e| e.into_inner()) = Some(trigger.to_string());
+        crate::logging::record_event(
+            "entry_switch",
+            serde_json::json!({
+                "from": from.as_str(),
+                "to": to.as_str(),
+                "trigger": trigger,
+                "elapsed_ms": elapsed_ms,
+                "policy": self.policy().as_str(),
+            }),
+        );
+        let cb = self
+            .on_transition
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(f) = cb {
+            f(from, to, trigger, elapsed_ms);
+        }
     }
 
     pub fn entry_path(&self) -> &Path {
@@ -699,15 +879,48 @@ impl EntryController {
         EntryMode::from_u8(self.mode.load(Ordering::Acquire))
     }
 
+    pub fn policy(&self) -> EntryControlPolicy {
+        EntryControlPolicy::from_u8(self.policy_atomic.load(Ordering::Acquire))
+    }
+
+    /// Returns `"to_hot"`, `"to_cold"`, or `""` while a physical transition (reconcile/flush) is in flight.
+    pub fn switching_state(&self) -> &'static str {
+        match self.switching_to.load(Ordering::Acquire) {
+            1 => "to_cold",
+            2 => "to_hot",
+            _ => "",
+        }
+    }
+
     pub fn dirty_blocked(&self) -> bool {
         self.dirty_blocked.load(Ordering::Acquire)
     }
 
     pub fn active_pid_count(&self) -> usize {
-        self.active_pids
+        self.arb
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .active_pids
             .len()
+    }
+
+    /// Remaining seconds before auto-return `Hot -> Cold`, when currently counting down in `Auto` policy.
+    pub fn cooldown_remaining_secs(&self) -> Option<u64> {
+        if self.policy() != EntryControlPolicy::Auto || self.mode() != EntryMode::Hot {
+            return None;
+        }
+        let cfg = self.config_snapshot();
+        let default_mode = EntryMode::parse(&cfg.default_mode).unwrap_or(EntryMode::Cold);
+        if default_mode == EntryMode::Hot || cfg.auto_cold_delay_secs == 0 {
+            return None;
+        }
+        let st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+        if st.policy != EntryControlPolicy::Auto || !st.active_pids.is_empty() {
+            return None;
+        }
+        let t0 = st.last_all_exited?;
+        let elapsed = t0.elapsed().as_secs();
+        Some(cfg.auto_cold_delay_secs.saturating_sub(elapsed))
     }
 
     pub fn defer_cold_watcher_flag(&self) -> Arc<AtomicBool> {
@@ -730,10 +943,20 @@ impl EntryController {
         }
     }
 
-    /// Initialize `entry_path` on engine startup, performing crash/reboot self-healing if
+    /// Initialize `entry_path` on engine startup, always resetting control policy to `Auto`
+    /// (following config `default_mode`) and performing crash/reboot self-healing if
     /// `entry_path` was left pointing to `sync_root` while `default_mode == "cold"`.
     pub fn init_on_startup(&self) -> Result<()> {
         let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+            st.policy = EntryControlPolicy::Auto;
+            st.last_all_exited = None;
+            st.epoch = st.epoch.wrapping_add(1);
+        }
+        self.policy_atomic
+            .store(EntryControlPolicy::Auto as u8, Ordering::Release);
+
         let cfg = self.config_snapshot();
         let default_mode = EntryMode::parse(&cfg.default_mode).unwrap_or(EntryMode::Cold);
 
@@ -814,7 +1037,7 @@ impl EntryController {
                 self.needs_startup_reconcile.store(true, Ordering::Release);
                 crate::tc_info!(
                     "ENTRY",
-                    "initialized in Cold mode: {} -> {}",
+                    "initialized in Auto/Cold mode: {} -> {}",
                     self.entry_path.display(),
                     self.cold_store.display()
                 );
@@ -828,7 +1051,7 @@ impl EntryController {
                 self.cold_changes_pending.store(false, Ordering::Release);
                 crate::tc_info!(
                     "ENTRY",
-                    "initialized in Hot mode: {} -> {}",
+                    "initialized in Auto/Hot mode: {} -> {}",
                     self.entry_path.display(),
                     self.sync_root.display()
                 );
@@ -882,157 +1105,502 @@ impl EntryController {
         }
     }
 
-    /// Transition `entry_path` to `target` (`Cold` or `Hot`).
-    /// For `Hot -> Cold`, enforces the Dirty-Drain Gate unless `force == true`.
-    pub fn set_mode(&self, target: EntryMode, force: bool) -> Result<EntrySwitchOutcome> {
-        let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.mode();
-        if current == target {
-            if target == EntryMode::Hot {
-                self.dirty_blocked.store(false, Ordering::Release);
-            }
-            return Ok(EntrySwitchOutcome::Switched {
-                mode: current,
-                changed: false,
-            });
+    /// Perform the physical `Cold -> Hot` flip while `transition_lock` is already held.
+    fn flip_to_hot_locked(&self, cfg: &EntrySection) -> Result<()> {
+        let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Hot);
+        let need_align = self.needs_startup_reconcile.load(Ordering::Acquire)
+            || self.cold_changes_pending.load(Ordering::Acquire);
+        if need_align {
+            crate::tc_info!(
+                "ENTRY",
+                "switching Cold -> Hot: running pre-Hot alignment reconcile..."
+            );
+            self.run_alignment_reconcile_locked(cfg);
+            self.needs_startup_reconcile.store(false, Ordering::Release);
+            self.cold_changes_pending.store(false, Ordering::Release);
         }
+        set_junction_target(&self.entry_path, &self.sync_root)?;
+        self.defer_cold_watcher.store(false, Ordering::Release);
+        self.mode.store(EntryMode::Hot as u8, Ordering::Release);
+        self.dirty_blocked.store(false, Ordering::Release);
+        Ok(())
+    }
 
-        match target {
-            EntryMode::Hot => {
-                let cfg = self.config_snapshot();
-                let need_align = self.needs_startup_reconcile.load(Ordering::Acquire)
-                    || self.cold_changes_pending.load(Ordering::Acquire);
-                if need_align {
-                    self.run_alignment_reconcile_locked(&cfg);
-                    self.needs_startup_reconcile.store(false, Ordering::Release);
-                    self.cold_changes_pending.store(false, Ordering::Release);
+    /// On clean engine shutdown (after writeback has already drained), return `entry_path`
+    /// to `cold_store` when `default_mode == Cold` and no dirty files remain, so the next
+    /// startup boots instantaneously without triggering a full crash-recovery dirty scan.
+    pub fn shutdown_return_to_cold_if_default(&self) {
+        let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = self.config_snapshot();
+        let default_mode = EntryMode::parse(&cfg.default_mode).unwrap_or(EntryMode::Cold);
+        if default_mode != EntryMode::Cold || self.mode() != EntryMode::Hot {
+            return;
+        }
+        let pending = self.dirty_tracker.pending_len();
+        if pending > 0 {
+            crate::tc_warn!(
+                "ENTRY",
+                "shutdown kept Hot junction ({} dirty file(s) still pending)",
+                pending
+            );
+            return;
+        }
+        if let Err(e) = self.flip_to_cold_locked() {
+            crate::tc_warn!("ENTRY", "shutdown return-to-Cold failed: {:#}", e);
+        } else {
+            crate::tc_info!(
+                "ENTRY",
+                "clean shutdown returned junction to Cold: {} -> {}",
+                self.entry_path.display(),
+                self.cold_store.display()
+            );
+        }
+    }
+
+    /// Perform the physical `Hot -> Cold` flip (after dirty drain) while `transition_lock` is held.
+    fn flip_to_cold_locked(&self) -> Result<()> {
+        self.defer_cold_watcher.store(true, Ordering::Release);
+        set_junction_target(&self.entry_path, &self.cold_store)?;
+        self.mode.store(EntryMode::Cold as u8, Ordering::Release);
+        self.dirty_blocked.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Set the explicit control policy (`Auto`, `ManualCold`, or `ManualHot`).
+    ///
+    /// - `ManualHot`: switches to `Hot` (if needed) and disables automatic `Hot -> Cold`.
+    /// - `ManualCold`: enforces the Dirty-Drain Gate (unless `force == true`), switches to `Cold`,
+    ///   and disables automatic `Cold -> Hot`. If blocked by locked dirty files, the previous
+    ///   policy is preserved so `ManualCold` never reports an inconsistent `Hot` physical state.
+    /// - `Auto`: restores automatic management and immediately converges to `Hot` if any tracked
+    ///   process is alive (or `default_mode == Hot`), or starts exit cooldown if idle in `Hot`.
+    pub fn set_policy(
+        &self,
+        target_policy: EntryControlPolicy,
+        force: bool,
+    ) -> Result<EntrySwitchOutcome> {
+        let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current_mode = self.mode();
+        let prev_policy = self.policy();
+        let cfg = self.config_snapshot();
+
+        match target_policy {
+            EntryControlPolicy::ManualHot => {
+                let mut mode_changed = false;
+                let t0 = Instant::now();
+                if current_mode != EntryMode::Hot {
+                    self.flip_to_hot_locked(&cfg)?;
+                    mode_changed = true;
+                } else {
+                    self.dirty_blocked.store(false, Ordering::Release);
                 }
-                set_junction_target(&self.entry_path, &self.sync_root)?;
-                self.defer_cold_watcher.store(false, Ordering::Release);
-                self.mode.store(EntryMode::Hot as u8, Ordering::Release);
-                self.dirty_blocked.store(false, Ordering::Release);
-                *self
-                    .last_all_exited
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                crate::tc_info!(
-                    "ENTRY",
-                    "switched Cold -> Hot: {} -> {}",
-                    self.entry_path.display(),
-                    self.sync_root.display()
-                );
+                {
+                    let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+                    st.policy = EntryControlPolicy::ManualHot;
+                    st.last_all_exited = None;
+                    st.epoch = st.epoch.wrapping_add(1);
+                }
+                self.policy_atomic
+                    .store(EntryControlPolicy::ManualHot as u8, Ordering::Release);
+                let changed = mode_changed || prev_policy != EntryControlPolicy::ManualHot;
+                if mode_changed {
+                    let elapsed_ms = t0.elapsed().as_millis() as u64;
+                    self.manual_hot_count.fetch_add(1, Ordering::Relaxed);
+                    self.record_transition(current_mode, EntryMode::Hot, "manual_hot", elapsed_ms);
+                }
+                if changed {
+                    crate::tc_info!(
+                        "ENTRY",
+                        "policy -> manual_hot (mode=hot, elapsed_ms={}, {} -> {})",
+                        t0.elapsed().as_millis(),
+                        self.entry_path.display(),
+                        self.sync_root.display()
+                    );
+                }
                 Ok(EntrySwitchOutcome::Switched {
                     mode: EntryMode::Hot,
-                    changed: true,
+                    policy: EntryControlPolicy::ManualHot,
+                    changed,
                 })
             }
-            EntryMode::Cold => {
-                // Dirty-Drain Gate: flush all non-locked dirty files immediately before flipping.
-                if let Some(ref wb) = self.wb_flush {
-                    wb.flush_now_sync(Duration::from_secs(10));
-                }
-                let pending = self.dirty_tracker.pending_len();
-                if pending > 0 && !force {
-                    self.dirty_blocked.store(true, Ordering::Release);
-                    crate::tc_warn!(
+            EntryControlPolicy::ManualCold => {
+                let mut mode_changed = false;
+                let t0 = Instant::now();
+                if current_mode != EntryMode::Cold {
+                    let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Cold);
+                    crate::tc_info!(
                         "ENTRY",
-                        "Hot -> Cold blocked by {} pending/locked dirty file(s)",
-                        pending
+                        "switching Hot -> Cold (manual_cold): draining dirty writes..."
                     );
-                    return Ok(EntrySwitchOutcome::DirtyBlocked {
-                        dirty_pending: pending,
-                    });
+                    if let Some(ref wb) = self.wb_flush {
+                        wb.flush_now_sync(Duration::from_secs(10));
+                    }
+                    let pending = self.dirty_tracker.pending_len();
+                    if pending > 0 && !force {
+                        self.dirty_blocked.store(true, Ordering::Release);
+                        self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
+                        crate::logging::record_event(
+                            "entry_dirty_blocked",
+                            serde_json::json!({
+                                "trigger": "manual_cold",
+                                "dirty_pending": pending,
+                            }),
+                        );
+                        crate::tc_warn!(
+                            "ENTRY",
+                            "manual_cold blocked by {} pending/locked dirty file(s)",
+                            pending
+                        );
+                        return Ok(EntrySwitchOutcome::DirtyBlocked {
+                            dirty_pending: pending,
+                            policy: prev_policy,
+                        });
+                    }
+                    self.flip_to_cold_locked()?;
+                    mode_changed = true;
+                } else {
+                    self.dirty_blocked.store(false, Ordering::Release);
                 }
-                self.defer_cold_watcher.store(true, Ordering::Release);
-                set_junction_target(&self.entry_path, &self.cold_store)?;
-                self.mode.store(EntryMode::Cold as u8, Ordering::Release);
-                self.dirty_blocked.store(false, Ordering::Release);
-                *self
-                    .last_all_exited
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                crate::tc_info!(
-                    "ENTRY",
-                    "switched Hot -> Cold (force={}): {} -> {}",
-                    force,
-                    self.entry_path.display(),
-                    self.cold_store.display()
-                );
+                {
+                    let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+                    st.policy = EntryControlPolicy::ManualCold;
+                    st.last_all_exited = None;
+                    st.epoch = st.epoch.wrapping_add(1);
+                }
+                self.policy_atomic
+                    .store(EntryControlPolicy::ManualCold as u8, Ordering::Release);
+                let changed = mode_changed || prev_policy != EntryControlPolicy::ManualCold;
+                if mode_changed {
+                    let elapsed_ms = t0.elapsed().as_millis() as u64;
+                    self.manual_cold_count.fetch_add(1, Ordering::Relaxed);
+                    self.record_transition(
+                        current_mode,
+                        EntryMode::Cold,
+                        if force { "manual_cold_force" } else { "manual_cold" },
+                        elapsed_ms,
+                    );
+                }
+                if changed {
+                    crate::tc_info!(
+                        "ENTRY",
+                        "policy -> manual_cold (force={}, mode=cold, {} -> {})",
+                        force,
+                        self.entry_path.display(),
+                        self.cold_store.display()
+                    );
+                }
                 Ok(EntrySwitchOutcome::Switched {
                     mode: EntryMode::Cold,
-                    changed: true,
+                    policy: EntryControlPolicy::ManualCold,
+                    changed,
+                })
+            }
+            EntryControlPolicy::Auto => {
+                let default_mode =
+                    EntryMode::parse(&cfg.default_mode).unwrap_or(EntryMode::Cold);
+                let has_active = {
+                    let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_pids.retain(|&pid| is_pid_alive(pid));
+                    st.policy = EntryControlPolicy::Auto;
+                    st.epoch = st.epoch.wrapping_add(1);
+                    if st.active_pids.is_empty()
+                        && current_mode == EntryMode::Hot
+                        && default_mode == EntryMode::Cold
+                        && cfg.auto_cold_delay_secs > 0
+                    {
+                        st.last_all_exited = Some(Instant::now());
+                    } else {
+                        st.last_all_exited = None;
+                    }
+                    !st.active_pids.is_empty()
+                };
+                self.policy_atomic
+                    .store(EntryControlPolicy::Auto as u8, Ordering::Release);
+
+                let mut mode_changed = false;
+                let mut final_mode = current_mode;
+                if current_mode == EntryMode::Cold
+                    && ((has_active && cfg.auto_hot_on_launch) || default_mode == EntryMode::Hot)
+                {
+                    self.flip_to_hot_locked(&cfg)?;
+                    final_mode = EntryMode::Hot;
+                    mode_changed = true;
+                }
+                let changed = mode_changed || prev_policy != EntryControlPolicy::Auto;
+                if changed {
+                    crate::tc_info!(
+                        "ENTRY",
+                        "policy -> auto (mode={}, active_pids={})",
+                        final_mode.as_str(),
+                        self.active_pid_count()
+                    );
+                }
+                Ok(EntrySwitchOutcome::Switched {
+                    mode: final_mode,
+                    policy: EntryControlPolicy::Auto,
+                    changed,
                 })
             }
         }
     }
 
+    /// Backwards-compatible wrapper that maps `Cold` -> `ManualCold` and `Hot` -> `ManualHot`.
+    pub fn set_mode(&self, target: EntryMode, force: bool) -> Result<EntrySwitchOutcome> {
+        let policy = match target {
+            EntryMode::Cold => EntryControlPolicy::ManualCold,
+            EntryMode::Hot => EntryControlPolicy::ManualHot,
+        };
+        self.set_policy(policy, force)
+    }
+
     /// Register an active in-directory PID (from `SetWinEventHook` or `tidecache-cli launch`).
-    /// Returns `true` if the PID is newly tracked.
+    /// Always bumps `epoch` and clears any pending auto-cold timer so an in-flight `AutoCold`
+    /// will immediately abort. Returns `true` if the PID is newly tracked.
     pub fn track_pid(&self, pid: u32) -> bool {
         if pid == 0 {
             return false;
         }
-        *self
-            .last_all_exited
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.active_pids
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(pid)
+        let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_all_exited = None;
+        st.epoch = st.epoch.wrapping_add(1);
+        st.active_pids.insert(pid)
+    }
+
+    /// Automatic `Cold -> Hot` triggered by a newly launched process (only takes effect
+    /// when `policy == Auto` and `auto_hot_on_launch == true`).
+    pub fn try_auto_hot(&self, pid: u32, ignore_config_flag: bool) -> Result<EntrySwitchOutcome> {
+        if pid != 0 {
+            self.track_pid(pid);
+        }
+        let cfg = self.config_snapshot();
+        if !ignore_config_flag && !cfg.auto_hot_on_launch {
+            return Ok(EntrySwitchOutcome::Switched {
+                mode: self.mode(),
+                policy: self.policy(),
+                changed: false,
+            });
+        }
+        if self.policy() != EntryControlPolicy::Auto {
+            return Ok(EntrySwitchOutcome::AbortedByActivity {
+                mode: self.mode(),
+                policy: self.policy(),
+            });
+        }
+        if self.mode() == EntryMode::Hot {
+            return Ok(EntrySwitchOutcome::Switched {
+                mode: EntryMode::Hot,
+                policy: EntryControlPolicy::Auto,
+                changed: false,
+            });
+        }
+
+        let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Re-verify under transition_lock in case user switched to ManualCold while queued.
+        let policy_now = self.policy();
+        if policy_now != EntryControlPolicy::Auto {
+            return Ok(EntrySwitchOutcome::AbortedByActivity {
+                mode: self.mode(),
+                policy: policy_now,
+            });
+        }
+        if self.mode() == EntryMode::Hot {
+            return Ok(EntrySwitchOutcome::Switched {
+                mode: EntryMode::Hot,
+                policy: EntryControlPolicy::Auto,
+                changed: false,
+            });
+        }
+
+        let t0 = Instant::now();
+        let need_align = self.needs_startup_reconcile.load(Ordering::Acquire)
+            || self.cold_changes_pending.load(Ordering::Acquire);
+        if need_align {
+            self.run_alignment_reconcile_locked(&cfg);
+            self.needs_startup_reconcile.store(false, Ordering::Release);
+            self.cold_changes_pending.store(false, Ordering::Release);
+        }
+
+        // Second check after potentially slow reconcile: respect any ManualCold issued mid-reconcile.
+        let policy_after = self.policy();
+        if policy_after != EntryControlPolicy::Auto {
+            return Ok(EntrySwitchOutcome::AbortedByActivity {
+                mode: self.mode(),
+                policy: policy_after,
+            });
+        }
+
+        set_junction_target(&self.entry_path, &self.sync_root)?;
+        self.defer_cold_watcher.store(false, Ordering::Release);
+        self.mode.store(EntryMode::Hot as u8, Ordering::Release);
+        self.dirty_blocked.store(false, Ordering::Release);
+        {
+            let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_all_exited = None;
+        }
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        self.auto_hot_count.fetch_add(1, Ordering::Relaxed);
+        let trigger = if pid != 0 {
+            format!("auto_hot:pid={}", pid)
+        } else {
+            "auto_hot".to_string()
+        };
+        self.record_transition(EntryMode::Cold, EntryMode::Hot, &trigger, elapsed_ms);
+        crate::tc_info!(
+            "ENTRY",
+            "auto-hot switched Cold -> Hot (pid={}, elapsed_ms={}): {} -> {}",
+            pid,
+            elapsed_ms,
+            self.entry_path.display(),
+            self.sync_root.display()
+        );
+        Ok(EntrySwitchOutcome::Switched {
+            mode: EntryMode::Hot,
+            policy: EntryControlPolicy::Auto,
+            changed: true,
+        })
+    }
+
+    /// Epoch-guarded automatic `Hot -> Cold`.
+    /// Releases the arbitration lock during `flush_now_sync` and re-verifies
+    /// `(policy == Auto && active_pids.is_empty() && epoch == expected_epoch)` right before
+    /// flipping the NTFS junction, eliminating TOCTOU races with newly started processes
+    /// or concurrent manual switches.
+    pub fn try_auto_cold(&self, expected_epoch: u64) -> Result<EntrySwitchOutcome> {
+        let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+            if st.policy != EntryControlPolicy::Auto
+                || !st.active_pids.is_empty()
+                || st.epoch != expected_epoch
+                || self.mode() != EntryMode::Hot
+            {
+                return Ok(EntrySwitchOutcome::AbortedByActivity {
+                    mode: self.mode(),
+                    policy: st.policy,
+                });
+            }
+        }
+
+        let t0 = Instant::now();
+        // Flush dirty files without holding `arb` so new PIDs / manual commands never block.
+        if let Some(ref wb) = self.wb_flush {
+            wb.flush_now_sync(Duration::from_secs(10));
+        }
+        let pending = self.dirty_tracker.pending_len();
+        if pending > 0 {
+            self.dirty_blocked.store(true, Ordering::Release);
+            self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
+            crate::logging::record_event(
+                "entry_dirty_blocked",
+                serde_json::json!({
+                    "trigger": "auto_cold_cooldown",
+                    "dirty_pending": pending,
+                }),
+            );
+            return Ok(EntrySwitchOutcome::DirtyBlocked {
+                dirty_pending: pending,
+                policy: self.policy(),
+            });
+        }
+
+        // Critical TOCTOU re-check right before flipping the junction.
+        {
+            let st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+            if st.policy != EntryControlPolicy::Auto
+                || !st.active_pids.is_empty()
+                || st.epoch != expected_epoch
+            {
+                crate::tc_info!(
+                    "ENTRY",
+                    "auto-cold aborted after flush (policy={}, active_pids={}, epoch={} vs {})",
+                    st.policy.as_str(),
+                    st.active_pids.len(),
+                    st.epoch,
+                    expected_epoch
+                );
+                return Ok(EntrySwitchOutcome::AbortedByActivity {
+                    mode: self.mode(),
+                    policy: st.policy,
+                });
+            }
+        }
+
+        self.flip_to_cold_locked()?;
+        {
+            let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_all_exited = None;
+        }
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        self.auto_cold_count.fetch_add(1, Ordering::Relaxed);
+        self.record_transition(
+            EntryMode::Hot,
+            EntryMode::Cold,
+            "auto_cold_cooldown",
+            elapsed_ms,
+        );
+        crate::tc_info!(
+            "ENTRY",
+            "auto-cold switched Hot -> Cold (elapsed_ms={}): {} -> {}",
+            elapsed_ms,
+            self.entry_path.display(),
+            self.cold_store.display()
+        );
+        Ok(EntrySwitchOutcome::Switched {
+            mode: EntryMode::Cold,
+            policy: EntryControlPolicy::Auto,
+            changed: true,
+        })
     }
 
     /// Periodic 2-second maintenance tick: prune exited PIDs and auto-return `Hot -> Cold`
-    /// after `auto_cold_delay_secs` when no tracked in-directory processes remain.
+    /// after `auto_cold_delay_secs` ONLY when `policy == Auto` and `default_mode == Cold`.
     pub fn poll_exit_cooldown(&self) {
-        let remaining = {
-            let mut pids = self.active_pids.lock().unwrap_or_else(|e| e.into_inner());
-            pids.retain(|&pid| is_pid_alive(pid));
-            pids.len()
-        };
-        if remaining > 0 {
-            *self
-                .last_all_exited
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            return;
-        }
-        if self.mode() != EntryMode::Hot {
-            return;
-        }
-        let delay_secs = self.config_snapshot().auto_cold_delay_secs;
-        if delay_secs == 0 {
-            return;
-        }
-        let should_return = {
-            let mut ts = self
-                .last_all_exited
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match *ts {
+        let cfg = self.config_snapshot();
+        let default_mode = EntryMode::parse(&cfg.default_mode).unwrap_or(EntryMode::Cold);
+        let delay_secs = cfg.auto_cold_delay_secs;
+
+        let maybe_epoch = {
+            let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_pids.retain(|&pid| is_pid_alive(pid));
+            if st.policy != EntryControlPolicy::Auto
+                || !st.active_pids.is_empty()
+                || self.mode() != EntryMode::Hot
+                || default_mode == EntryMode::Hot
+                || delay_secs == 0
+            {
+                st.last_all_exited = None;
+                return;
+            }
+            match st.last_all_exited {
                 None => {
-                    *ts = Some(Instant::now());
-                    false
+                    st.last_all_exited = Some(Instant::now());
+                    None
                 }
-                Some(t0) => t0.elapsed() >= Duration::from_secs(delay_secs),
+                Some(t0) if t0.elapsed() >= Duration::from_secs(delay_secs) => Some(st.epoch),
+                Some(_) => None,
             }
         };
-        if should_return {
-            match self.set_mode(EntryMode::Cold, false) {
-                Ok(EntrySwitchOutcome::Switched { .. }) => {
+
+        if let Some(snap_epoch) = maybe_epoch {
+            match self.try_auto_cold(snap_epoch) {
+                Ok(EntrySwitchOutcome::Switched { changed: true, .. }) => {
                     crate::tc_info!(
                         "ENTRY",
                         "auto-returned Hot -> Cold after {}s idle cooldown",
                         delay_secs
                     );
                 }
-                Ok(EntrySwitchOutcome::DirtyBlocked { dirty_pending }) => {
-                    crate::tc_debug!(
+                Ok(EntrySwitchOutcome::DirtyBlocked { dirty_pending, .. }) => {
+                    crate::tc_log_dedup!(
+                        crate::logging::LogLevel::Info,
                         "ENTRY",
+                        "auto_cold_deferred_dirty",
                         "auto-cold deferred ({} locked dirty file(s)); will retry",
                         dirty_pending
                     );
                 }
+                Ok(EntrySwitchOutcome::AbortedByActivity { .. })
+                | Ok(EntrySwitchOutcome::Switched { changed: false, .. }) => {}
                 Err(e) => {
                     crate::tc_warn!("ENTRY", "auto-cold switch failed: {:#}", e);
                 }
@@ -1043,6 +1611,7 @@ impl EntryController {
 
 struct HookThreadState {
     controller: Arc<EntryController>,
+    worker_tx: mpsc::Sender<u32>,
     seen_pids: HashSet<u32>,
 }
 
@@ -1090,34 +1659,38 @@ unsafe extern "system" fn entry_win_event_proc(
         }
         let cfg = st.controller.config_snapshot();
         if matches_ignore_exe(&exe_path, &[entry_root, cold_root], &cfg.ignore_exes) {
-            crate::tc_debug!(
-                "ENTRY",
-                "ignored in-directory exe pid={} path={}",
-                pid,
-                exe_path.display()
-            );
+            let exe_name = exe_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| exe_path.display().to_string());
+            st.controller.record_ignored_exe(&exe_name);
             return;
         }
+        // Immediately register PID + bump epoch (microsecond leaf lock) so any in-flight
+        // auto-cold aborts before flipping, then offload reconcile/flip to the async worker
+        // so the WinEventHook message pump is never blocked.
         st.controller.track_pid(pid);
-        if cfg.auto_hot_on_launch && st.controller.mode() == EntryMode::Cold {
+        if cfg.auto_hot_on_launch
+            && st.controller.policy() == EntryControlPolicy::Auto
+            && st.controller.mode() == EntryMode::Cold
+        {
             crate::tc_info!(
                 "ENTRY",
-                "auto-hot triggered by pid={} ({})",
+                "auto-hot queued by pid={} ({})",
                 pid,
                 exe_path.display()
             );
-            if let Err(e) = st.controller.set_mode(EntryMode::Hot, false) {
-                crate::tc_warn!("ENTRY", "auto-hot switch failed: {:#}", e);
-            }
+            let _ = st.worker_tx.send(pid);
         }
     });
 }
 
-/// Standard-user, 0%-idle-CPU `SetWinEventHook` + 2s exit-cooldown watcher thread.
+/// Standard-user, 0%-idle-CPU `SetWinEventHook` + async switch worker + 2s exit-cooldown watcher.
 pub struct EntryAutoWatcher {
     stop_flag: Arc<AtomicBool>,
     stop_event_raw: isize,
-    thread: Option<JoinHandle<()>>,
+    hook_thread: Option<JoinHandle<()>>,
+    worker_thread: Option<JoinHandle<()>>,
 }
 
 impl EntryAutoWatcher {
@@ -1127,13 +1700,32 @@ impl EntryAutoWatcher {
         let ev_raw = ev.0 as isize;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop_flag);
+        let (worker_tx, worker_rx) = mpsc::channel::<u32>();
 
-        let handle = thread::Builder::new()
+        let ctrl_worker = Arc::clone(&controller);
+        let worker_thread = thread::Builder::new()
+            .name("tidecache-entry-worker".to_string())
+            .spawn(move || {
+                while let Ok(pid) = worker_rx.recv() {
+                    // Drain any burst of queued PIDs (all already tracked in `active_pids`).
+                    let mut latest_pid = pid;
+                    while let Ok(next_pid) = worker_rx.try_recv() {
+                        latest_pid = next_pid;
+                    }
+                    if let Err(e) = ctrl_worker.try_auto_hot(latest_pid, false) {
+                        crate::tc_warn!("ENTRY", "auto-hot switch failed: {:#}", e);
+                    }
+                }
+            })
+            .context("failed to spawn EntryAutoWatcher worker thread")?;
+
+        let hook_thread = thread::Builder::new()
             .name("tidecache-entry-hook".to_string())
             .spawn(move || {
                 HOOK_STATE.with(|cell| {
                     *cell.borrow_mut() = Some(HookThreadState {
                         controller: Arc::clone(&controller),
+                        worker_tx,
                         seen_pids: HashSet::new(),
                     });
                 });
@@ -1188,6 +1780,7 @@ impl EntryAutoWatcher {
                     }
                 }
                 HOOK_STATE.with(|cell| {
+                    // Dropping `HookThreadState` closes `worker_tx`, causing worker_thread to exit cleanly.
                     *cell.borrow_mut() = None;
                 });
             })
@@ -1196,7 +1789,8 @@ impl EntryAutoWatcher {
         Ok(Self {
             stop_flag,
             stop_event_raw: ev_raw,
-            thread: Some(handle),
+            hook_thread: Some(hook_thread),
+            worker_thread: Some(worker_thread),
         })
     }
 
@@ -1207,7 +1801,10 @@ impl EntryAutoWatcher {
                 let _ = SetEvent(HANDLE(self.stop_event_raw as *mut _));
             }
         }
-        if let Some(h) = self.thread.take() {
+        if let Some(h) = self.hook_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.worker_thread.take() {
             let _ = h.join();
         }
         if self.stop_event_raw != 0 {
@@ -1294,6 +1891,228 @@ mod tests {
         assert_eq!(EntryMode::parse("invalid"), None);
         assert_eq!(EntryMode::Cold.as_str(), "cold");
         assert_eq!(EntryMode::Hot.as_str(), "hot");
+
+        assert_eq!(
+            EntryControlPolicy::parse("auto"),
+            Some(EntryControlPolicy::Auto)
+        );
+        assert_eq!(
+            EntryControlPolicy::parse("manual_cold"),
+            Some(EntryControlPolicy::ManualCold)
+        );
+        assert_eq!(
+            EntryControlPolicy::parse("cold"),
+            Some(EntryControlPolicy::ManualCold)
+        );
+        assert_eq!(
+            EntryControlPolicy::parse("manual-hot"),
+            Some(EntryControlPolicy::ManualHot)
+        );
+        assert_eq!(
+            EntryControlPolicy::parse("hot"),
+            Some(EntryControlPolicy::ManualHot)
+        );
+        assert_eq!(EntryControlPolicy::parse("unknown"), None);
+        assert_eq!(EntryControlPolicy::Auto.as_str(), "auto");
+        assert_eq!(EntryControlPolicy::ManualCold.as_str(), "manual_cold");
+        assert_eq!(EntryControlPolicy::ManualHot.as_str(), "manual_hot");
+    }
+
+    #[test]
+    fn test_policy_arbitration_and_toctou_epoch_guard() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_entry_arb_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        fs::create_dir_all(&cold_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut cfg = EntrySection::default();
+        cfg.default_mode = "cold".to_string();
+        cfg.auto_hot_on_launch = true;
+        cfg.auto_cold_delay_secs = 1;
+
+        let dirty = DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = FetchEngine::new(
+            cold_dir.clone(),
+            1,
+            0,
+            access,
+            rules,
+            tbw,
+            false,
+        );
+
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            cfg,
+            dirty,
+            fetch,
+            metrics,
+            None,
+            None,
+        );
+        ctrl.init_on_startup().unwrap();
+        assert_eq!(ctrl.policy(), EntryControlPolicy::Auto);
+        assert_eq!(ctrl.mode(), EntryMode::Cold);
+
+        // 1. ManualCold MUST block auto-hot, while still tracking active PIDs.
+        let out = ctrl
+            .set_policy(EntryControlPolicy::ManualCold, false)
+            .unwrap();
+        assert_eq!(
+            out,
+            EntrySwitchOutcome::Switched {
+                mode: EntryMode::Cold,
+                policy: EntryControlPolicy::ManualCold,
+                changed: true,
+            }
+        );
+        let self_pid = std::process::id();
+        let auto_out = ctrl.try_auto_hot(self_pid, false).unwrap();
+        assert_eq!(
+            auto_out,
+            EntrySwitchOutcome::AbortedByActivity {
+                mode: EntryMode::Cold,
+                policy: EntryControlPolicy::ManualCold,
+            }
+        );
+        assert_eq!(ctrl.mode(), EntryMode::Cold);
+        assert_eq!(ctrl.active_pid_count(), 1);
+
+        // 2. Switching back to Auto with an alive tracked PID immediately converges to Hot!
+        let back_auto = ctrl.set_policy(EntryControlPolicy::Auto, false).unwrap();
+        assert_eq!(
+            back_auto,
+            EntrySwitchOutcome::Switched {
+                mode: EntryMode::Hot,
+                policy: EntryControlPolicy::Auto,
+                changed: true,
+            }
+        );
+        assert_eq!(ctrl.mode(), EntryMode::Hot);
+
+        // 3. Epoch TOCTOU guard: a stale epoch passed to try_auto_cold MUST abort.
+        let stale_epoch = ctrl.arb.lock().unwrap().epoch;
+        ctrl.arb.lock().unwrap().active_pids.clear();
+        // Simulate a new PID arriving mid-flush (bumping epoch):
+        ctrl.track_pid(self_pid);
+        let cold_aborted = ctrl.try_auto_cold(stale_epoch).unwrap();
+        assert_eq!(
+            cold_aborted,
+            EntrySwitchOutcome::AbortedByActivity {
+                mode: EntryMode::Hot,
+                policy: EntryControlPolicy::Auto,
+            }
+        );
+        assert_eq!(ctrl.mode(), EntryMode::Hot);
+
+        // 4. ManualHot MUST prevent poll_exit_cooldown from auto-returning to Cold.
+        ctrl.arb.lock().unwrap().active_pids.clear();
+        ctrl.set_policy(EntryControlPolicy::ManualHot, false)
+            .unwrap();
+        assert_eq!(ctrl.policy(), EntryControlPolicy::ManualHot);
+        assert_eq!(ctrl.mode(), EntryMode::Hot);
+        assert_eq!(ctrl.cooldown_remaining_secs(), None);
+        ctrl.poll_exit_cooldown();
+        std::thread::sleep(Duration::from_millis(1100));
+        ctrl.poll_exit_cooldown();
+        assert_eq!(
+            ctrl.mode(),
+            EntryMode::Hot,
+            "ManualHot must not auto-return to Cold"
+        );
+
+        // 5. Returning from ManualHot -> Auto with 0 PIDs starts cooldown and auto-returns to Cold.
+        ctrl.set_policy(EntryControlPolicy::Auto, false).unwrap();
+        assert!(ctrl.cooldown_remaining_secs().is_some());
+        std::thread::sleep(Duration::from_millis(1100));
+        ctrl.poll_exit_cooldown();
+        assert_eq!(ctrl.mode(), EntryMode::Cold);
+        assert_eq!(ctrl.policy(), EntryControlPolicy::Auto);
+
+        // 6. init_on_startup always resets manual locks back to Auto + config default_mode.
+        ctrl.set_policy(EntryControlPolicy::ManualHot, false)
+            .unwrap();
+        assert_eq!(ctrl.policy(), EntryControlPolicy::ManualHot);
+        ctrl.init_on_startup().unwrap();
+        assert_eq!(ctrl.policy(), EntryControlPolicy::Auto);
+        assert_eq!(ctrl.mode(), EntryMode::Cold);
+
+        let _ = fs::remove_dir(&entry_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_shutdown_return_to_cold_and_switching_state() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_entry_shutdown_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        fs::create_dir_all(&cold_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut cfg = EntrySection::default();
+        cfg.default_mode = "cold".to_string();
+
+        let dirty = DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            cfg,
+            Arc::clone(&dirty),
+            fetch,
+            metrics,
+            None,
+            None,
+        );
+        ctrl.init_on_startup().unwrap();
+        assert_eq!(ctrl.switching_state(), "");
+
+        // Switch to ManualHot -> clean shutdown with 0 dirty files MUST return junction to Cold.
+        ctrl.set_policy(EntryControlPolicy::ManualHot, false)
+            .unwrap();
+        assert_eq!(ctrl.mode(), EntryMode::Hot);
+        assert_eq!(ctrl.switching_state(), "");
+        ctrl.shutdown_return_to_cold_if_default();
+        assert_eq!(ctrl.mode(), EntryMode::Cold);
+        let tgt = get_junction_target(&entry_dir).unwrap().unwrap();
+        assert_eq!(normalize_win_path(&tgt), normalize_win_path(&cold_dir));
+
+        // Switch back to ManualHot and mark a dirty file -> shutdown MUST keep Hot to avoid data loss.
+        ctrl.set_policy(EntryControlPolicy::ManualHot, false)
+            .unwrap();
+        dirty.mark_dirty("save.dat");
+        ctrl.shutdown_return_to_cold_if_default();
+        assert_eq!(ctrl.mode(), EntryMode::Hot);
+
+        let _ = fs::remove_dir(&entry_dir);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

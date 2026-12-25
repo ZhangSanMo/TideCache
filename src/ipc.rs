@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::entry::{EntryController, EntryMode, EntrySwitchOutcome};
+use crate::entry::{EntryControlPolicy, EntryController, EntrySwitchOutcome};
 use crate::fetch_engine::{FetchSizeBucketDto, TopFetchPathDto, TopFetchProcessDto};
 use crate::logging::{unix_now_ms, LogLevel, Logger};
 use crate::metrics::{EvictionSummary, ReconcileSummary, RuntimeMetrics, TimeSeriesPoint};
@@ -155,9 +155,31 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub entry_mode: String,
     #[serde(default)]
+    pub entry_policy: String,
+    #[serde(default)]
     pub entry_active_pids: usize,
     #[serde(default)]
     pub entry_dirty_blocked: bool,
+    #[serde(default)]
+    pub entry_cooldown_secs: Option<u64>,
+    #[serde(default)]
+    pub entry_auto_hot_count: u64,
+    #[serde(default)]
+    pub entry_manual_hot_count: u64,
+    #[serde(default)]
+    pub entry_auto_cold_count: u64,
+    #[serde(default)]
+    pub entry_manual_cold_count: u64,
+    #[serde(default)]
+    pub entry_dirty_block_count: u64,
+    #[serde(default)]
+    pub entry_ignored_exe_hits: u64,
+    #[serde(default)]
+    pub entry_last_switch_ms: u64,
+    #[serde(default)]
+    pub entry_last_trigger: Option<String>,
+    #[serde(default)]
+    pub entry_switching: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -447,15 +469,24 @@ fn accept_loop(
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                handle_connection(
-                    stream,
-                    &token,
-                    &metrics,
-                    logger.as_deref(),
-                    provider.as_ref(),
-                    entry.as_deref(),
-                );
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let tok = token.clone();
+                let met = Arc::clone(&metrics);
+                let log = logger.clone();
+                let prov = Arc::clone(&provider);
+                let ent = entry.clone();
+                let _ = thread::Builder::new()
+                    .name("tidecache-ipc-req".to_string())
+                    .spawn(move || {
+                        handle_connection(
+                            stream,
+                            &tok,
+                            &met,
+                            log.as_deref(),
+                            prov.as_ref(),
+                            ent.as_ref(),
+                        );
+                    });
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -542,7 +573,7 @@ fn handle_connection(
     metrics: &RuntimeMetrics,
     logger: Option<&Logger>,
     provider: &dyn StatusProvider,
-    entry: Option<&EntryController>,
+    entry: Option<&Arc<EntryController>>,
 ) {
     let mut buf = [0u8; 8192];
     let n = match stream.read(&mut buf) {
@@ -717,29 +748,41 @@ fn handle_connection(
                 #[serde(default)]
                 mode: String,
                 #[serde(default)]
+                policy: String,
+                #[serde(default)]
                 force: bool,
+                #[serde(default, rename = "async")]
+                async_mode: bool,
             }
             let parsed_body: SetModeReq = if !body_str.trim().is_empty() {
                 serde_json::from_str(body_str.trim()).unwrap_or_default()
             } else {
                 SetModeReq::default()
             };
-            let mode_raw = if !parsed_body.mode.is_empty() {
+            let target_raw = if !parsed_body.policy.is_empty() {
+                parsed_body.policy
+            } else if !parsed_body.mode.is_empty() {
                 parsed_body.mode
             } else {
-                parse_query_param(query, "mode").unwrap_or_default()
+                parse_query_param(query, "policy")
+                    .or_else(|| parse_query_param(query, "mode"))
+                    .unwrap_or_default()
             };
             let force = parsed_body.force
                 || parse_query_param(query, "force")
                     .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
                     .unwrap_or(false);
+            let async_mode = parsed_body.async_mode
+                || parse_query_param(query, "async")
+                    .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                    .unwrap_or(false);
 
-            let Some(target_mode) = EntryMode::parse(&mode_raw) else {
+            let Some(target_policy) = EntryControlPolicy::parse(&target_raw) else {
                 write_json(
                     &mut stream,
                     400,
                     "Bad Request",
-                    r#"{"accepted":false,"error":"invalid mode (expected cold|hot)"}"#,
+                    r#"{"accepted":false,"error":"invalid mode/policy (expected auto|cold|hot|manual_cold|manual_hot)"}"#,
                 );
                 return;
             };
@@ -752,21 +795,59 @@ fn handle_connection(
                 );
                 return;
             };
-            match ctrl.set_mode(target_mode, force) {
-                Ok(EntrySwitchOutcome::Switched { mode, changed }) => {
+            if async_mode {
+                let ctrl_bg = Arc::clone(ctrl);
+                let _ = thread::Builder::new()
+                    .name("tidecache-entry-switch".to_string())
+                    .spawn(move || {
+                        if let Err(e) = ctrl_bg.set_policy(target_policy, force) {
+                            crate::tc_warn!(
+                                "ENTRY",
+                                "async set-mode ({}) failed: {:#}",
+                                target_policy.as_str(),
+                                e
+                            );
+                        }
+                    });
+                let body = format!(
+                    r#"{{"accepted":true,"action":"set-mode","async":true,"policy":"{}"}}"#,
+                    target_policy.as_str()
+                );
+                write_json(&mut stream, 202, "Accepted", &body);
+                return;
+            }
+            match ctrl.set_policy(target_policy, force) {
+                Ok(EntrySwitchOutcome::Switched {
+                    mode,
+                    policy,
+                    changed,
+                }) => {
                     let body = format!(
-                        r#"{{"accepted":true,"action":"set-mode","mode":"{}","changed":{}}}"#,
+                        r#"{{"accepted":true,"action":"set-mode","mode":"{}","policy":"{}","changed":{}}}"#,
                         mode.as_str(),
+                        policy.as_str(),
                         changed
                     );
                     write_json(&mut stream, 200, "OK", &body);
                 }
-                Ok(EntrySwitchOutcome::DirtyBlocked { dirty_pending }) => {
+                Ok(EntrySwitchOutcome::DirtyBlocked {
+                    dirty_pending,
+                    policy,
+                }) => {
                     let body = format!(
-                        r#"{{"accepted":false,"action":"set-mode","error":"dirty files locked","dirty_pending":{},"mode":"hot"}}"#,
-                        dirty_pending
+                        r#"{{"accepted":false,"action":"set-mode","error":"dirty files locked","dirty_pending":{},"mode":"hot","policy":"{}"}}"#,
+                        dirty_pending,
+                        policy.as_str()
                     );
                     write_json(&mut stream, 409, "Conflict", &body);
+                }
+                Ok(EntrySwitchOutcome::AbortedByActivity { mode, policy }) => {
+                    let body = format!(
+                        r#"{{"accepted":true,"action":"set-mode","mode":"{}","policy":"{}","changed":false}}"#,
+                        mode.as_str(),
+                        policy.as_str()
+                    );
+                    write_json(&mut stream, 200, "OK", &body);
                 }
                 Err(e) => {
                     let msg = format!("{:#}", e).replace('"', "'");
@@ -777,6 +858,61 @@ fn handle_connection(
                     write_json(&mut stream, 500, "Internal Server Error", &body);
                 }
             }
+        }
+        ("POST", "/api/actions/track-pid") => {
+            #[derive(Deserialize, Default)]
+            struct TrackPidReq {
+                #[serde(default)]
+                pid: u32,
+                #[serde(default)]
+                auto_hot: bool,
+            }
+            let parsed_body: TrackPidReq = if !body_str.trim().is_empty() {
+                serde_json::from_str(body_str.trim()).unwrap_or_default()
+            } else {
+                TrackPidReq::default()
+            };
+            let pid = if parsed_body.pid != 0 {
+                parsed_body.pid
+            } else {
+                parse_query_param(query, "pid")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0)
+            };
+            let auto_hot = parsed_body.auto_hot
+                || parse_query_param(query, "auto_hot")
+                    .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                    .unwrap_or(false);
+            if pid == 0 {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    r#"{"accepted":false,"error":"pid is required"}"#,
+                );
+                return;
+            }
+            let Some(ctrl) = entry else {
+                write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    r#"{"accepted":false,"error":"entry_path is not configured on this instance"}"#,
+                );
+                return;
+            };
+            let newly_tracked = ctrl.track_pid(pid);
+            if auto_hot {
+                let _ = ctrl.try_auto_hot(pid, true);
+            }
+            let body = format!(
+                r#"{{"accepted":true,"action":"track-pid","pid":{},"tracked":{},"mode":"{}","policy":"{}"}}"#,
+                pid,
+                newly_tracked,
+                ctrl.mode().as_str(),
+                ctrl.policy().as_str()
+            );
+            write_json(&mut stream, 200, "OK", &body);
         }
         ("POST", "/api/actions/restart") => {
             if metrics.trigger_restart() {
@@ -976,8 +1112,19 @@ mod tests {
                 fetch_cf_execute_us: 0,
                 entry_path: String::new(),
                 entry_mode: String::new(),
+                entry_policy: String::new(),
                 entry_active_pids: 0,
                 entry_dirty_blocked: false,
+                entry_cooldown_secs: None,
+                entry_auto_hot_count: 0,
+                entry_manual_hot_count: 0,
+                entry_auto_cold_count: 0,
+                entry_manual_cold_count: 0,
+                entry_dirty_block_count: 0,
+                entry_ignored_exe_hits: 0,
+                entry_last_switch_ms: 0,
+                entry_last_trigger: None,
+                entry_switching: String::new(),
             }
         }
     }
@@ -1087,5 +1234,98 @@ mod tests {
         assert!(metrics.pending_shutdown.load(Ordering::SeqCst));
 
         srv.stop();
+    }
+
+    #[test]
+    fn test_ipc_async_set_mode_and_track_pid() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_ipc_entry_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        std::fs::create_dir_all(&cold_dir).unwrap();
+        std::fs::create_dir_all(&sync_dir).unwrap();
+
+        let dirty = crate::writeback::DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = crate::fetch_engine::FetchEngine::new(
+            cold_dir.clone(),
+            1,
+            0,
+            access,
+            rules,
+            tbw,
+            false,
+        );
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            crate::config::EntrySection::default(),
+            dirty,
+            fetch,
+            Arc::clone(&metrics),
+            None,
+            None,
+        );
+        ctrl.init_on_startup().unwrap();
+
+        let srv = IpcServer::start_with_entry(
+            sync_dir.clone(),
+            cold_dir.clone(),
+            Arc::clone(&metrics),
+            None,
+            Arc::new(DummyProvider),
+            Some(Arc::clone(&ctrl)),
+            false,
+        )
+        .unwrap();
+
+        // 1. async=true set-mode returns 202 Accepted immediately and completes in background
+        let (c_async, b_async) = send_ipc_request(
+            &srv.discovery,
+            "POST",
+            "/api/actions/set-mode?policy=manual_hot&async=true",
+        )
+        .unwrap();
+        assert_eq!(c_async, 202);
+        assert!(b_async.contains("\"async\":true"));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while ctrl.policy() != EntryControlPolicy::ManualHot
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(ctrl.policy(), EntryControlPolicy::ManualHot);
+        assert_eq!(ctrl.mode(), crate::entry::EntryMode::Hot);
+
+        // 2. Synchronous set-mode back to auto -> 200 OK
+        let (c_auto, b_auto) =
+            send_ipc_request(&srv.discovery, "POST", "/api/actions/set-mode?policy=auto").unwrap();
+        assert_eq!(c_auto, 200);
+        assert!(b_auto.contains("\"policy\":\"auto\""));
+
+        // 3. track-pid endpoint registers PID and responds 200 OK
+        let pid_path = format!(
+            "/api/actions/track-pid?pid={}&auto_hot=true",
+            std::process::id()
+        );
+        let (c_pid, b_pid) = send_ipc_request(&srv.discovery, "POST", &pid_path).unwrap();
+        assert_eq!(c_pid, 200);
+        assert!(b_pid.contains("\"tracked\":true"));
+        assert_eq!(ctrl.active_pid_count(), 1);
+
+        srv.stop();
+        let _ = std::fs::remove_dir(&entry_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

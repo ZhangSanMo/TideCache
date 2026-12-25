@@ -22,6 +22,47 @@ const BUILD_REV: &str = match option_env!("TIDECACHE_BUILD_REV") {
     None => "unknown",
 };
 const MAX_SESSION_SNAPSHOTS: usize = 30;
+const SESSION_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+fn sanitize_build_rev(rev: &str) -> String {
+    rev.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn write_snapshot_atomic(path: &std::path::Path, status: &StatusSnapshot, timeseries: &[crate::metrics::TimeSeriesPoint]) -> Option<PathBuf> {
+    let payload = serde_json::json!({
+        "generated_at_ms": unix_now_ms(),
+        "status": status,
+        "timeseries": timeseries,
+    });
+    let json = serde_json::to_string_pretty(&payload).ok()?;
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    } else {
+        std::fs::write(path, json).ok()?;
+    }
+    Some(path.to_path_buf())
+}
+
+fn write_checkpoint_snapshot(
+    log_dir: &std::path::Path,
+    status: &StatusSnapshot,
+    timeseries: &[crate::metrics::TimeSeriesPoint],
+) -> Option<PathBuf> {
+    let sessions_dir = log_dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).ok()?;
+    let safe_rev = sanitize_build_rev(&status.build_rev);
+    let path = sessions_dir.join(format!("current_{}.json", safe_rev));
+    write_snapshot_atomic(&path, status, timeseries)
+}
 
 fn write_session_snapshot(
     log_dir: &std::path::Path,
@@ -30,28 +71,28 @@ fn write_session_snapshot(
 ) -> Option<PathBuf> {
     let sessions_dir = log_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir).ok()?;
-    let safe_rev: String = status
-        .build_rev
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let safe_rev = sanitize_build_rev(&status.build_rev);
     let ts = crate::logging::local_timestamp_compact();
     let path = sessions_dir.join(format!("{}_{}.json", ts, safe_rev));
-    let payload = serde_json::json!({
-        "generated_at_ms": unix_now_ms(),
-        "status": status,
-        "timeseries": timeseries,
-    });
-    let json = serde_json::to_string_pretty(&payload).ok()?;
-    std::fs::write(&path, json).ok()?;
+    write_snapshot_atomic(&path, status, timeseries)?;
     prune_session_snapshots(&sessions_dir, MAX_SESSION_SNAPSHOTS);
     Some(path)
+}
+
+#[derive(Clone, Copy, Default)]
+struct HotRoundBaseline {
+    entered_at_ms: u64,
+    requests: u64,
+    req_bytes: u64,
+    xfer_bytes: u64,
+    confirmed_spec_bytes: u64,
+    ram_cache_hits: u64,
+    ram_cache_hit_bytes: u64,
+    q_wait_us: u64,
+    hdd_read_us: u64,
+    cf_exec_us: u64,
+    wb_completed: u64,
+    fetch_errors: u64,
 }
 
 fn prune_session_snapshots(dir: &std::path::Path, keep: usize) {
@@ -235,6 +276,11 @@ impl StatusProvider for EngineStatusProvider {
                 .as_ref()
                 .map(|e| e.mode().as_str().to_string())
                 .unwrap_or_default(),
+            entry_policy: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.policy().as_str().to_string())
+                .unwrap_or_default(),
             entry_active_pids: self
                 .entry_controller
                 .as_ref()
@@ -245,6 +291,54 @@ impl StatusProvider for EngineStatusProvider {
                 .as_ref()
                 .map(|e| e.dirty_blocked())
                 .unwrap_or(false),
+            entry_cooldown_secs: self
+                .entry_controller
+                .as_ref()
+                .and_then(|e| e.cooldown_remaining_secs()),
+            entry_switching: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.switching_state().to_string())
+                .unwrap_or_default(),
+            entry_auto_hot_count: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().auto_hot_count)
+                .unwrap_or(0),
+            entry_manual_hot_count: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().manual_hot_count)
+                .unwrap_or(0),
+            entry_auto_cold_count: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().auto_cold_count)
+                .unwrap_or(0),
+            entry_manual_cold_count: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().manual_cold_count)
+                .unwrap_or(0),
+            entry_dirty_block_count: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().dirty_block_count)
+                .unwrap_or(0),
+            entry_ignored_exe_hits: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().ignored_exe_hits)
+                .unwrap_or(0),
+            entry_last_switch_ms: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.telemetry_snapshot().last_switch_ms)
+                .unwrap_or(0),
+            entry_last_trigger: self
+                .entry_controller
+                .as_ref()
+                .and_then(|e| e.telemetry_snapshot().last_trigger),
         }
     }
 }
@@ -280,6 +374,10 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let log_dir_for_ui = resolved_log_file
         .as_ref()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+
+    if let Some(ref ld) = log_dir_for_ui {
+        crate::logging::init_events_file(ld);
+    }
 
     let logger = crate::logging::init_global(LoggerConfig {
         level: parsed_level,
@@ -554,6 +652,107 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     crate::tc_info!("IPC", "listening on http://127.0.0.1:{}", ipc_server.discovery.port);
 
     let log_dir_for_session = log_dir_for_ui.clone();
+    if let Some(ref ec) = entry_controller {
+        let fe_cb = Arc::clone(&fetch_engine_ref);
+        let dt_cb = Arc::clone(&dirty_tracker);
+        let hot_base = Arc::new(std::sync::Mutex::new(None::<HotRoundBaseline>));
+        ec.set_transition_callback(Arc::new(move |from, to, trigger, elapsed_ms| {
+            let fstats = fe_cb.stats();
+            let cur = HotRoundBaseline {
+                entered_at_ms: unix_now_ms(),
+                requests: fstats.total_requests.load(Ordering::Relaxed),
+                req_bytes: fstats.requested_bytes.load(Ordering::Relaxed),
+                xfer_bytes: fstats.bytes_transferred.load(Ordering::Relaxed),
+                confirmed_spec_bytes: fstats.speculative_confirmed_bytes.load(Ordering::Relaxed),
+                ram_cache_hits: fstats.ram_cache_hits.load(Ordering::Relaxed),
+                ram_cache_hit_bytes: fstats.ram_cache_hit_bytes.load(Ordering::Relaxed),
+                q_wait_us: fstats.queue_wait_us.load(Ordering::Relaxed),
+                hdd_read_us: fstats.hdd_read_us.load(Ordering::Relaxed),
+                cf_exec_us: fstats.cf_execute_us.load(Ordering::Relaxed),
+                wb_completed: dt_cb.writebacks_completed.load(Ordering::Relaxed),
+                fetch_errors: fstats.errors.load(Ordering::Relaxed),
+            };
+            let mut guard = hot_base.lock().unwrap_or_else(|e| e.into_inner());
+            if from == crate::entry::EntryMode::Cold && to == crate::entry::EntryMode::Hot {
+                *guard = Some(cur);
+            } else if from == crate::entry::EntryMode::Hot && to == crate::entry::EntryMode::Cold {
+                if let Some(base) = guard.take() {
+                    let dur_secs = cur.entered_at_ms.saturating_sub(base.entered_at_ms) / 1000;
+                    let d_req = cur.requests.saturating_sub(base.requests);
+                    let d_req_b = cur.req_bytes.saturating_sub(base.req_bytes);
+                    let d_xfer_b = cur.xfer_bytes.saturating_sub(base.xfer_bytes);
+                    let d_conf_b = cur.confirmed_spec_bytes.saturating_sub(base.confirmed_spec_bytes);
+                    let d_ram_hits = cur.ram_cache_hits.saturating_sub(base.ram_cache_hits);
+                    let d_ram_b = cur.ram_cache_hit_bytes.saturating_sub(base.ram_cache_hit_bytes);
+                    let d_useful = d_req_b.saturating_add(d_conf_b);
+                    let waf = if d_useful > 0 && d_xfer_b > 0 {
+                        (d_xfer_b as f64 / d_useful as f64).max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let top_paths: Vec<serde_json::Value> = fe_cb
+                        .top_fetch_paths(3)
+                        .into_iter()
+                        .map(|p| {
+                            serde_json::json!({
+                                "path": p.rel_path,
+                                "requests": p.requests,
+                                "req_bytes": p.req_bytes,
+                                "xfer_bytes": p.xfer_bytes,
+                                "waf": p.waf,
+                            })
+                        })
+                        .collect();
+                    crate::tc_info!(
+                        "ENTRY",
+                        "hot round summary: dur={}s trigger={} switch_ms={} req={} req_bytes={} xfer_bytes={} waf={:.2}x ram_hits={} wb={} err={}",
+                        dur_secs,
+                        trigger,
+                        elapsed_ms,
+                        d_req,
+                        d_req_b,
+                        d_xfer_b,
+                        waf,
+                        d_ram_hits,
+                        cur.wb_completed.saturating_sub(base.wb_completed),
+                        cur.fetch_errors.saturating_sub(base.fetch_errors)
+                    );
+                    crate::logging::record_event(
+                        "hot_round_summary",
+                        serde_json::json!({
+                            "duration_secs": dur_secs,
+                            "trigger": trigger,
+                            "switch_ms": elapsed_ms,
+                            "requests": d_req,
+                            "req_bytes": d_req_b,
+                            "xfer_bytes": d_xfer_b,
+                            "confirmed_spec_bytes": d_conf_b,
+                            "waf": waf,
+                            "ram_cache_hits": d_ram_hits,
+                            "ram_cache_hit_bytes": d_ram_b,
+                            "q_wait_us": cur.q_wait_us.saturating_sub(base.q_wait_us),
+                            "hdd_read_us": cur.hdd_read_us.saturating_sub(base.hdd_read_us),
+                            "cf_exec_us": cur.cf_exec_us.saturating_sub(base.cf_exec_us),
+                            "wb_completed": cur.wb_completed.saturating_sub(base.wb_completed),
+                            "fetch_errors": cur.fetch_errors.saturating_sub(base.fetch_errors),
+                            "top_paths": top_paths,
+                        }),
+                    );
+                }
+            }
+        }));
+    }
+    crate::logging::record_event(
+        "session_start",
+        serde_json::json!({
+            "build_rev": BUILD_REV,
+            "sync_root": sync_root.display().to_string(),
+            "cold_store": cold_store.display().to_string(),
+            "entry_path": entry_controller.as_ref().map(|e| e.entry_path().display().to_string()),
+            "entry_mode": entry_controller.as_ref().map(|e| e.mode().as_str()),
+            "profile": cfg.protection_profile().as_str(),
+        }),
+    );
     if let Some(cb) = args.on_ready {
         cb(ReadyHandle {
             sync_root: sync_root.clone(),
@@ -575,6 +774,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let mut last_tbw_persist = Instant::now();
     let mut last_tbw_persisted_bytes = tbw.today_written();
     let mut last_ts_sample = Instant::now();
+    let mut last_checkpoint = Instant::now();
     let mut last_evict_hydrated_bytes = 0u64;
     let mut last_churn_count = 0u64;
     let mut churn_residency_mult = 1u64;
@@ -615,6 +815,14 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 dirty_tracker.pending_len(),
                 metrics.estimated_physical_bytes(tbw.session_written()),
             );
+        }
+        if last_checkpoint.elapsed() >= SESSION_CHECKPOINT_INTERVAL {
+            last_checkpoint = Instant::now();
+            if let Some(ref ld) = log_dir_for_session {
+                let cp_snap = status_provider.snapshot();
+                let cp_ts = metrics.timeseries(360);
+                let _ = write_checkpoint_snapshot(ld, &cp_snap, &cp_ts);
+            }
         }
 
         if metrics.pending_reload_rules.swap(false, Ordering::SeqCst) {
@@ -754,16 +962,18 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                                     || st.locked_skipped > 0
                                     || st.errors_skipped > 0
                                 {
+                                    let samples = st.format_samples_suffix();
                                     crate::tc_info!(
                                         "RECONCILE",
-                                        "dirs={} added={} updated={} deleted={} conflicts={} locked={} errors_skipped={}",
+                                        "dirs={} added={} updated={} deleted={} conflicts={} locked={} errors_skipped={}{}",
                                         st.dirs_added,
                                         st.files_added,
                                         st.files_updated,
                                         st.files_deleted,
                                         st.conflicts_preserved,
                                         st.locked_skipped,
-                                        st.errors_skipped
+                                        st.errors_skipped,
+                                        samples
                                     );
                                 }
                             }
@@ -953,8 +1163,24 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                                     st.bytes_reclaimed,
                                     st.active_boosts
                                 );
-                            } else if st.triggered {
-                                crate::tc_debug!("EVICT", "{:?}", st);
+                            } else if st.triggered
+                                || st.skipped_tbw_frozen > 0
+                                || st.active_boosts > 0
+                            {
+                                crate::tc_log_dedup!(
+                                    crate::logging::LogLevel::Info,
+                                    "EVICT",
+                                    "evict_skipped",
+                                    "no files evicted: triggered={} before={} B pinned={} dirty={} residency={} tbw_frozen={} small_skip={} active_boosts={}",
+                                    st.triggered,
+                                    st.total_physical_before,
+                                    st.skipped_pinned,
+                                    st.skipped_dirty,
+                                    st.skipped_residency,
+                                    st.skipped_tbw_frozen,
+                                    st.skipped_small_resident,
+                                    st.active_boosts
+                                );
                             }
                         }
                         m.evict_running.store(false, Ordering::SeqCst);
@@ -990,6 +1216,9 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     if let Some(ref mut wb) = wb_service {
         wb.stop();
     }
+    if let Some(ref ec) = entry_controller {
+        ec.shutdown_return_to_cold_if_default();
+    }
     tbw.persist();
     if let Some(ref hf) = effective_heat_state_file {
         let _ = access_tracker.save_to_file(hf);
@@ -1003,6 +1232,28 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             crate::tc_info!("MOUNT", "saved session snapshot to {}", sp.display());
         }
     }
+    crate::logging::record_event(
+        "session_end",
+        serde_json::json!({
+            "build_rev": final_snap.build_rev,
+            "uptime_secs": final_snap.uptime_secs,
+            "fetch_requests": final_snap.fetch_requests,
+            "fetch_req_bytes": final_snap.fetch_req_bytes,
+            "fetch_xfer_bytes": final_snap.fetch_xfer_bytes,
+            "fetch_waf": final_snap.fetch_waf,
+            "fetch_raw_ratio": final_snap.fetch_raw_ratio,
+            "ram_cache_hits": final_snap.ram_cache_hits,
+            "fetch_errors": final_snap.fetch_errors,
+            "wb_completed": final_snap.wb_completed,
+            "wb_errors": final_snap.wb_errors,
+            "entry_auto_hot_count": final_snap.entry_auto_hot_count,
+            "entry_manual_hot_count": final_snap.entry_manual_hot_count,
+            "entry_auto_cold_count": final_snap.entry_auto_cold_count,
+            "entry_manual_cold_count": final_snap.entry_manual_cold_count,
+            "entry_dirty_block_count": final_snap.entry_dirty_block_count,
+            "entry_ignored_exe_hits": final_snap.entry_ignored_exe_hits,
+        }),
+    );
     let line = format!(
         "Disconnected Sync Root cleanly: {} | {} | wb={} ren={} del={} | tbw_today={} B (limit={} B, level={}) | ghost_hits={} churn={}",
         sync_root.display(),

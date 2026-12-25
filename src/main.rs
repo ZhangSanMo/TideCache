@@ -403,11 +403,19 @@ fn main() -> Result<()> {
                     println!("entry_path is not configured on this instance");
                 } else {
                     println!(
-                        "entry_mode={} entry_path={} active_pids={} dirty_blocked={}",
-                        s.entry_mode, s.entry_path, s.entry_active_pids, s.entry_dirty_blocked
+                        "entry_mode={} entry_policy={} entry_path={} active_pids={} cooldown_secs={:?} dirty_blocked={}",
+                        s.entry_mode,
+                        s.entry_policy,
+                        s.entry_path,
+                        s.entry_active_pids,
+                        s.entry_cooldown_secs,
+                        s.entry_dirty_blocked
                     );
                 }
-            } else if action == "cold" || action == "hot" {
+            } else if matches!(
+                action.as_str(),
+                "auto" | "cold" | "hot" | "manual_cold" | "manual-cold" | "manual_hot" | "manual-hot"
+            ) {
                 let payload = format!(r#"{{"mode":"{}","force":{}}}"#, action, force);
                 let (code, body) = send_ipc_post_json(&disc, "/api/actions/set-mode", &payload)?;
                 if code == 200 {
@@ -416,7 +424,10 @@ fn main() -> Result<()> {
                     bail!("set-mode failed (HTTP {}): {}", code, body);
                 }
             } else {
-                bail!("Invalid mode '{}' (expected cold | hot | status)", mode);
+                bail!(
+                    "Invalid mode '{}' (expected auto | cold | hot | status)",
+                    mode
+                );
             }
         }
         Commands::Launch {
@@ -425,17 +436,26 @@ fn main() -> Result<()> {
             command,
         } => {
             let disc = find_active_discovery_matching(sync_root.as_deref(), entry.as_deref())?;
+            // Register our own launcher PID briefly so Auto mode stays Hot while spawning,
+            // without locking ManualHot (so auto-cold still returns cleanly once child exits).
+            let self_pid = std::process::id();
+            let pre_payload = format!(r#"{{"pid":{},"auto_hot":true}}"#, self_pid);
             let (code, body) =
-                send_ipc_post_json(&disc, "/api/actions/set-mode", r#"{"mode":"hot","force":false}"#)?;
+                send_ipc_post_json(&disc, "/api/actions/track-pid", &pre_payload)?;
             if code != 200 {
-                bail!("Failed to switch to Hot mode before launch (HTTP {}): {}", code, body);
+                bail!("Failed to prepare Hot mode before launch (HTTP {}): {}", code, body);
             }
             let program = &command[0];
             let args = &command[1..];
-            let status = std::process::Command::new(program)
+            let mut child = std::process::Command::new(program)
                 .args(args)
-                .status()
+                .spawn()
                 .map_err(|e| anyhow::anyhow!("failed to spawn {}: {}", program, e))?;
+            let child_payload = format!(r#"{{"pid":{},"auto_hot":true}}"#, child.id());
+            let _ = send_ipc_post_json(&disc, "/api/actions/track-pid", &child_payload);
+            let status = child
+                .wait()
+                .map_err(|e| anyhow::anyhow!("failed waiting for {}: {}", program, e))?;
             if !status.success() {
                 std::process::exit(status.code().unwrap_or(1));
             }
@@ -454,8 +474,13 @@ fn main() -> Result<()> {
                     String::new()
                 } else {
                     format!(
-                        "\n  entry: {} (mode={}, active_pids={}, dirty_blocked={})",
-                        s.entry_path, s.entry_mode, s.entry_active_pids, s.entry_dirty_blocked
+                        "\n  entry: {} (mode={}, policy={}, active_pids={}, cooldown={:?}s, dirty_blocked={})",
+                        s.entry_path,
+                        s.entry_mode,
+                        s.entry_policy,
+                        s.entry_active_pids,
+                        s.entry_cooldown_secs,
+                        s.entry_dirty_blocked
                     )
                 };
                 println!(

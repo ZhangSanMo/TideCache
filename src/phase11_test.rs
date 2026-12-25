@@ -499,18 +499,40 @@ fn run_gates(cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) -> Result<()> {
     println!("[P11 Gate 3] PASS (file_a retained {} B SSD heat; B/C/D 0 B placeholders & SHA-256 exact; 0 eager boot scan)", phys_a);
 
     // =========================================================================
-    // GATE 4: Auto-Hot (SetWinEventHook), ignore_exes & Auto-Cold Cooldown
+    // GATE 4: Policy Arbitration (ManualCold/ManualHot) + SetWinEventHook Auto-Hot & Auto-Cold
     // =========================================================================
-    println!("[P11 Gate 4] Testing SetWinEventHook auto-hot, ignore_exes, and auto-cold...");
+    println!("[P11 Gate 4] Testing ManualCold lock, Auto-Hot (SetWinEventHook), ignore_exes, and Auto-Cold...");
     let (c, _) = send_ipc_post_json(&disc2, "/api/actions/set-mode", r#"{"mode":"cold","force":false}"#)?;
     if c != 200 {
-        bail!("Gate 4 FAIL: switch to Cold failed");
+        bail!("Gate 4 FAIL: switch to ManualCold failed");
     }
     let self_exe = std::env::current_exe()?;
     let updater_exe = cold_dir.join("fake_updater.exe");
     let game_exe = cold_dir.join("fake_game.exe");
     fs::copy(&self_exe, &updater_exe)?;
     fs::copy(&self_exe, &game_exe)?;
+
+    // 4.0 ManualCold MUST block auto-hot even for a non-ignored game executable
+    let st_locked = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "600"])
+        .status()?;
+    if !st_locked.success() {
+        bail!("Gate 4 FAIL: fake_game.exe (under ManualCold) exited with {:?}", st_locked);
+    }
+    let st_after_locked = get_status(&disc2)?;
+    if st_after_locked.entry_mode != "cold" || st_after_locked.entry_policy != "manual_cold" {
+        bail!(
+            "Gate 4 FAIL: ManualCold did not block auto-hot (mode={}, policy={})",
+            st_after_locked.entry_mode,
+            st_after_locked.entry_policy
+        );
+    }
+
+    // Switch back to Auto policy for automatic switching checks
+    let (c_auto, _) = send_ipc_post_json(&disc2, "/api/actions/set-mode", r#"{"policy":"auto","force":false}"#)?;
+    if c_auto != 200 {
+        bail!("Gate 4 FAIL: switch to Auto policy failed");
+    }
 
     // 4a. Launch ignored updater inside entry_path -> MUST stay Cold
     let st_upd = std::process::Command::new(entry_dir.join("fake_updater.exe"))
@@ -556,8 +578,23 @@ fn run_gates(cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) -> Result<()> {
     if !returned_cold {
         bail!("Gate 4 FAIL: entry_mode did not auto-return to Cold after game exit");
     }
+
+    // 4d. ManualHot MUST NOT auto-return to Cold even after auto_cold_delay_secs=2
+    let (c_mhot, _) = send_ipc_post_json(&disc2, "/api/actions/set-mode", r#"{"policy":"manual_hot","force":false}"#)?;
+    if c_mhot != 200 {
+        bail!("Gate 4 FAIL: switch to ManualHot failed");
+    }
+    thread::sleep(Duration::from_millis(4500));
+    let st_mhot = get_status(&disc2)?;
+    if st_mhot.entry_mode != "hot" || st_mhot.entry_policy != "manual_hot" {
+        bail!(
+            "Gate 4 FAIL: ManualHot was overridden by auto-cold (mode={}, policy={})",
+            st_mhot.entry_mode,
+            st_mhot.entry_policy
+        );
+    }
     println!(
-        "[P11 Gate 4] PASS (ignore_exes stayed Cold; auto-hot in {} ms; auto-cold returned after exit)",
+        "[P11 Gate 4] PASS (ManualCold blocked auto-hot; ignore_exes stayed Cold; auto-hot in {} ms; auto-cold returned; ManualHot resisted auto-cold)",
         ms
     );
 
