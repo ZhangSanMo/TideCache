@@ -320,6 +320,14 @@ struct StatusSnapshot {
     log_level: String,
     #[serde(default)]
     profile: String,
+    #[serde(default)]
+    entry_path: String,
+    #[serde(default)]
+    entry_mode: String,
+    #[serde(default)]
+    entry_active_pids: usize,
+    #[serde(default)]
+    entry_dirty_blocked: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -444,8 +452,11 @@ fn default_pin_presets() -> Vec<PinPreset> {
 struct ConfigEditor {
     initialized: bool,
     loaded_from: String,
+    entry_path: String,
     cold_store: String,
     sync_root: String,
+    ignore_exes: String,
+    passthrough_dirs: String,
     profile: String,
     max_cache_gb: String,
     daily_budget_gb: String,
@@ -488,6 +499,7 @@ enum Message {
     LogLevelFilter(String),
     LogSearchChanged(String),
     Action(&'static str),
+    ToggleEntryMode(bool),
     ActionDone(String),
     RestartService,
     RestartRequested(Result<(), String>),
@@ -503,8 +515,11 @@ enum Message {
     SaveAndReloadRules,
     ReloadRulesFromDisk,
     // Config editor (streamlined)
+    CfgEntryPathChanged(String),
     CfgColdStoreChanged(String),
     CfgSyncRootChanged(String),
+    CfgIgnoreExesChanged(String),
+    CfgPassthroughDirsChanged(String),
     CfgProfileSelected(String),
     CfgMaxCacheGbChanged(String),
     CfgTbwBudgetGbChanged(String),
@@ -834,8 +849,11 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
     let mut ed = ConfigEditor {
         initialized: true,
         loaded_from: path.display().to_string(),
+        entry_path: status.map(|s| s.entry_path.clone()).unwrap_or_default(),
         cold_store: status.map(|s| s.cold_store.clone()).unwrap_or_default(),
         sync_root: status.map(|s| s.sync_root.clone()).unwrap_or_default(),
+        ignore_exes: "*updater*.exe, *patch*.exe, *setup*.exe, *unins*.exe, *crash*.exe".into(),
+        passthrough_dirs: String::new(),
         profile: status
             .map(|s| s.profile.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
@@ -861,11 +879,22 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
                     ed.profile = norm;
                 }
             }
+            if let Some(v) = val.get("mount").and_then(|c| c.get("entry_path")).and_then(|x| x.as_str()) {
+                ed.entry_path = v.to_string();
+            }
             if let Some(v) = val.get("mount").and_then(|c| c.get("cold_store")).and_then(|x| x.as_str()) {
                 ed.cold_store = v.to_string();
             }
             if let Some(v) = val.get("mount").and_then(|c| c.get("sync_root")).and_then(|x| x.as_str()) {
                 ed.sync_root = v.to_string();
+            }
+            if let Some(arr) = val.get("entry").and_then(|c| c.get("ignore_exes")).and_then(|x| x.as_array()) {
+                let list: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+                ed.ignore_exes = list.join(", ");
+            }
+            if let Some(arr) = val.get("entry").and_then(|c| c.get("passthrough_dirs")).and_then(|x| x.as_array()) {
+                let list: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+                ed.passthrough_dirs = list.join(", ");
             }
             if let Some(v) = val.get("cache").and_then(|c| c.get("max_cache_mb")).and_then(|x| x.as_integer()) {
                 ed.max_cache_gb = mb_to_gb_string(v.max(0) as u64);
@@ -959,6 +988,10 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
     tbl.insert("profile".into(), toml::Value::String(profile_key.to_string()));
     {
         let mount = ensure_table(tbl, "mount");
+        let ep = ed.entry_path.trim();
+        if !ep.is_empty() {
+            mount.insert("entry_path".into(), toml::Value::String(ep.to_string()));
+        }
         let cs = ed.cold_store.trim();
         if !cs.is_empty() {
             mount.insert("cold_store".into(), toml::Value::String(cs.to_string()));
@@ -978,6 +1011,28 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
                 toml::Value::String(default_rules_path().display().to_string()),
             );
         }
+    }
+    {
+        let entry = ensure_table(tbl, "entry");
+        if !entry.contains_key("default_mode") {
+            entry.insert("default_mode".into(), toml::Value::String("cold".into()));
+        }
+        let ignore_list: Vec<toml::Value> = ed
+            .ignore_exes
+            .split([',', '\n'])
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| toml::Value::String(s.to_string()))
+            .collect();
+        entry.insert("ignore_exes".into(), toml::Value::Array(ignore_list));
+        let pass_list: Vec<toml::Value> = ed
+            .passthrough_dirs
+            .split([',', '\n'])
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| toml::Value::String(s.to_string()))
+            .collect();
+        entry.insert("passthrough_dirs".into(), toml::Value::Array(pass_list));
     }
     {
         let cache = ensure_table(tbl, "cache");
@@ -1609,6 +1664,59 @@ impl TideUi {
                     Message::ActionDone,
                 )
             }
+            Message::ToggleEntryMode(force) => {
+                let lang = self.lang;
+                let Some(disc) = self.discovery.clone() else {
+                    self.toast = Some((
+                        lang.tr("No active TideCache connection", "未连接到 TideCache 后台服务")
+                            .to_string(),
+                        true,
+                    ));
+                    return Task::none();
+                };
+                let cur_hot = self
+                    .status
+                    .as_ref()
+                    .map(|s| s.entry_mode.eq_ignore_ascii_case("hot"))
+                    .unwrap_or(false);
+                let target = if cur_hot { "cold" } else { "hot" };
+                let endpoint = format!("/api/actions/set-mode?mode={}&force={}", target, force);
+                Task::perform(
+                    async move {
+                        match http_req(&disc, "POST", &endpoint) {
+                            Ok((200, _)) => {
+                                if target == "hot" {
+                                    lang.tr(
+                                        "Switched to Hot (SSD CFAPI) mode",
+                                        "已切换为热缓存模式 (SSD CFAPI)",
+                                    )
+                                    .to_string()
+                                } else {
+                                    lang.tr(
+                                        "Switched to Cold (HDD direct, 0-TBW) mode",
+                                        "已切换为冷盘直通模式 (HDD 0-TBW)",
+                                    )
+                                    .to_string()
+                                }
+                            }
+                            Ok((409, _)) => format!(
+                                "ERR: {}",
+                                lang.tr(
+                                    "Cannot switch to Cold: dirty files are locked by an active app",
+                                    "无法切回冷盘：仍有脏文件被程序独占锁定，请关闭相关程序后重试"
+                                )
+                            ),
+                            Ok((c, b)) => format!("ERR: set-mode HTTP {} {}", c, b),
+                            Err(e) => format!(
+                                "ERR: {}: {}",
+                                lang.tr("Mode switch failed", "切换模式失败"),
+                                e
+                            ),
+                        }
+                    },
+                    Message::ActionDone,
+                )
+            }
             Message::ActionDone(t) => {
                 let is_err = t.starts_with("ERR:");
                 if is_err {
@@ -1948,6 +2056,11 @@ impl TideUi {
                 self.cfg_ed.error = None;
                 Task::none()
             }
+            Message::CfgEntryPathChanged(v) => {
+                self.cfg_ed.entry_path = v;
+                self.cfg_ed.error = None;
+                Task::none()
+            }
             Message::CfgColdStoreChanged(v) => {
                 self.cfg_ed.cold_store = v;
                 self.cfg_ed.error = None;
@@ -1955,6 +2068,16 @@ impl TideUi {
             }
             Message::CfgSyncRootChanged(v) => {
                 self.cfg_ed.sync_root = v;
+                self.cfg_ed.error = None;
+                Task::none()
+            }
+            Message::CfgIgnoreExesChanged(v) => {
+                self.cfg_ed.ignore_exes = v;
+                self.cfg_ed.error = None;
+                Task::none()
+            }
+            Message::CfgPassthroughDirsChanged(v) => {
+                self.cfg_ed.passthrough_dirs = v;
                 self.cfg_ed.error = None;
                 Task::none()
             }
@@ -2643,38 +2766,95 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
     .padding([4, 10])
     .style(badge_style(health_bg, health_fg));
 
-    let meta = container(
-        column![
-            row![
-                health_badge,
-                Space::with_width(12),
-                text(format!(
-                    "PID {} · {} {}s",
-                    s.pid,
-                    lang.tr("Uptime", "运行时间"),
-                    s.uptime_secs
-                ))
-                .size(12)
-                .color(TEXT_SECONDARY),
-                Space::with_width(Length::Fill),
-                text(format!(
-                    "{}: {} · {}: {}",
-                    lang.tr("Ghost hits", "幽灵命中"),
-                    s.ghost_hits,
-                    lang.tr("Churn", "回流抖动"),
-                    s.rehydration_churn
-                ))
-                .size(12)
-                .color(TEXT_SECONDARY),
-            ]
-            .align_y(iced::Alignment::Center),
-            Space::with_height(4),
+    let mut header_row = row![health_badge].spacing(8).align_y(iced::Alignment::Center);
+    if !s.entry_path.is_empty() {
+        let is_hot = s.entry_mode.eq_ignore_ascii_case("hot");
+        let (mode_fg, mode_bg, mode_txt, toggle_txt) = if is_hot {
+            (
+                ACCENT_BLUE,
+                Color::from_rgb(0.90, 0.95, 1.0),
+                lang.tr("Mode: Hot (SSD)", "模式：热盘加速 (SSD)"),
+                lang.tr("Switch to Cold", "切回冷盘"),
+            )
+        } else {
+            (
+                ACCENT_GREEN,
+                Color::from_rgb(0.91, 0.97, 0.93),
+                lang.tr("Mode: Cold (HDD · 0-TBW)", "模式：冷盘直通 (HDD · 0-TBW)"),
+                lang.tr("Switch to Hot", "切换热盘"),
+            )
+        };
+        let mode_badge = container(text(mode_txt).size(12).color(mode_fg))
+            .padding([4, 10])
+            .style(badge_style(mode_bg, mode_fg));
+        header_row = header_row.push(mode_badge).push(
+            button(text(toggle_txt).size(11))
+                .style(button::secondary)
+                .padding([4, 10])
+                .on_press(Message::ToggleEntryMode(false)),
+        );
+        if s.entry_dirty_blocked {
+            header_row = header_row.push(
+                container(
+                    text(lang.tr("Dirty locked", "脏文件锁定中"))
+                        .size(11)
+                        .color(ACCENT_AMBER),
+                )
+                .padding([3, 8])
+                .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
+            );
+        }
+    }
+    header_row = header_row
+        .push(Space::with_width(8))
+        .push(
+            text(format!(
+                "PID {} · {} {}s",
+                s.pid,
+                lang.tr("Uptime", "运行时间"),
+                s.uptime_secs
+            ))
+            .size(12)
+            .color(TEXT_SECONDARY),
+        )
+        .push(Space::with_width(Length::Fill))
+        .push(
+            text(format!(
+                "{}: {} · {}: {}",
+                lang.tr("Ghost hits", "幽灵命中"),
+                s.ghost_hits,
+                lang.tr("Churn", "回流抖动"),
+                s.rehydration_churn
+            ))
+            .size(12)
+            .color(TEXT_SECONDARY),
+        );
+
+    let mut meta_col = column![header_row, Space::with_height(4)].spacing(4);
+    if !s.entry_path.is_empty() {
+        meta_col = meta_col.push(
+            text(format!(
+                "{}: {} (pids={})",
+                lang.tr("Entry Path", "统一入口"),
+                s.entry_path,
+                s.entry_active_pids
+            ))
+            .size(12)
+            .color(TEXT_SECONDARY),
+        );
+    }
+    meta_col = meta_col
+        .push(
             text(format!("{}:  {}", lang.tr("Sync Root", "挂载目录"), s.sync_root))
                 .size(12)
                 .color(TEXT_SECONDARY),
+        )
+        .push(
             text(format!("{}: {}", lang.tr("Cold Store", "冷盘目录"), s.cold_store))
                 .size(12)
                 .color(TEXT_SECONDARY),
+        )
+        .push(
             text(format!(
                 "Fetch: req={} aligned={} seq_coalesced={} dedup={} cancel_saved={} B err={}",
                 s.fetch_requests,
@@ -2686,11 +2866,9 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
             ))
             .size(12)
             .color(TEXT_MUTED),
-        ]
-        .spacing(4),
-    )
-    .padding(16)
-    .style(card_style);
+        );
+
+    let meta = container(meta_col).padding(16).style(card_style);
 
     column![top_cards, bars, meta].spacing(12).into()
 }
@@ -3106,6 +3284,21 @@ fn view_config<'a>(
             ),
         ]
         .spacing(12),
+        row![
+            field_row(
+                lang.tr("Auto-hot ignore_exes (globs, comma-separated)", "自动热切换忽略程序 (ignore_exes，逗号分隔)"),
+                "*updater*.exe, *patch*.exe, *setup*.exe",
+                &cfg_ed.ignore_exes,
+                Message::CfgIgnoreExesChanged,
+            ),
+            field_row(
+                lang.tr("Pure-cold passthrough_dirs (relative, comma-separated)", "纯冷盘直通子目录 (passthrough_dirs，逗号分隔)"),
+                "Logs, Replays",
+                &cfg_ed.passthrough_dirs,
+                Message::CfgPassthroughDirsChanged,
+            ),
+        ]
+        .spacing(12),
         text(lang.tr(
             "Watermarks (70/85/95%), SSD free-space guard (<10 GB emergency reclaim), churn damping, and scan cadence are managed automatically (advanced overrides remain supported in config.toml).",
             "水位滞回 (70/85/95%)、SSD 物理剩余空间红线 (<10 GB 紧急回收)、回流防抖驻留及扫描周期均由引擎自动管理（高级参数仍可在 config.toml 中覆写）。"
@@ -3412,6 +3605,18 @@ fn view_setup<'a>(
     }
 
     let mut form = column![
+        text(lang.tr(
+            "Entry path (Fixed Junction exposed to apps/launchers, same HDD volume as cold_store)",
+            "统一入口目录（固定 Junction，给游戏/启动器使用，建议与冷盘同盘符）"
+        ))
+        .size(13)
+        .color(TEXT_PRIMARY),
+        text_input(r"e.g. F:\Games", &cfg_ed.entry_path)
+            .on_input(Message::CfgEntryPathChanged)
+            .style(setup_input_style)
+            .padding([9, 11])
+            .size(13),
+        Space::with_height(4),
         row![
             text(lang.tr("Cold store directory (HDD)", "冷盘源目录（HDD 完整数据）"))
                 .size(13)

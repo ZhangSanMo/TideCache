@@ -353,6 +353,8 @@ const MAX_RAW_EVENTS: usize = 65_536;
 struct RawEventQueue {
     events: VecDeque<RawFsEvent>,
     overflow_rescan: bool,
+    flush_req_seq: u64,
+    flush_done_seq: u64,
 }
 
 impl RawEventQueue {
@@ -360,6 +362,8 @@ impl RawEventQueue {
         Self {
             events: VecDeque::new(),
             overflow_rescan: false,
+            flush_req_seq: 0,
+            flush_done_seq: 0,
         }
     }
 
@@ -379,6 +383,52 @@ impl RawEventQueue {
             return;
         }
         self.events.extend(batch);
+    }
+}
+
+/// Cloneable handle allowing external controllers (such as `EntryController` during
+/// `Hot -> Cold` dirty-drain gates) to trigger an immediate synchronous writeback flush.
+#[derive(Clone)]
+pub struct WritebackFlushHandle {
+    raw_events: Arc<(Mutex<RawEventQueue>, Condvar)>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl WritebackFlushHandle {
+    /// Wake the writeback flusher to immediately drain raw events and flush all non-locked
+    /// dirty/renamed/deleted items (ignoring debounce and backoff), waiting up to `timeout`.
+    pub fn flush_now_sync(&self, timeout: Duration) {
+        if self.stop_flag.load(Ordering::SeqCst) {
+            return;
+        }
+        let target_seq = {
+            let mut q = self.raw_events.0.lock().unwrap_or_else(|e| e.into_inner());
+            q.flush_req_seq = q.flush_req_seq.wrapping_add(1);
+            if q.flush_req_seq == 0 {
+                q.flush_req_seq = 1;
+            }
+            q.flush_req_seq
+        };
+        self.raw_events.1.notify_all();
+
+        let deadline = Instant::now() + timeout;
+        let mut q = self.raw_events.0.lock().unwrap_or_else(|e| e.into_inner());
+        while q.flush_done_seq != target_seq && !self.stop_flag.load(Ordering::SeqCst) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            let (guard, res) = self
+                .raw_events
+                .1
+                .wait_timeout(q, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            q = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
     }
 }
 
@@ -497,6 +547,17 @@ impl WritebackService {
             flusher_thread: Some(flusher_thread),
             recovery_thread,
         })
+    }
+
+    pub fn flush_handle(&self) -> WritebackFlushHandle {
+        WritebackFlushHandle {
+            raw_events: Arc::clone(&self.raw_events),
+            stop_flag: Arc::clone(&self.stop_flag),
+        }
+    }
+
+    pub fn flush_now_sync(&self, timeout: Duration) {
+        self.flush_handle().flush_now_sync(timeout);
     }
 
     pub fn stop(&mut self) {
@@ -1152,31 +1213,50 @@ fn flusher_loop(
 ) {
     let mut copy_buf = vec![0u8; 256 * 1024];
     while !stop_flag.load(Ordering::SeqCst) {
-        {
-            let guard = raw_events.0.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.events.is_empty() && !guard.overflow_rescan && !stop_flag.load(Ordering::SeqCst)
+        let immediate_req = {
+            let mut guard = raw_events.0.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.events.is_empty()
+                && !guard.overflow_rescan
+                && guard.flush_req_seq == guard.flush_done_seq
+                && !stop_flag.load(Ordering::SeqCst)
             {
-                let _ = raw_events
+                guard = raw_events
                     .1
                     .wait_timeout(guard, Duration::from_millis(200))
-                    .unwrap_or_else(|e| e.into_inner());
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
-        }
+            if guard.flush_req_seq != guard.flush_done_seq {
+                Some(guard.flush_req_seq)
+            } else {
+                None
+            }
+        };
         if stop_flag.load(Ordering::SeqCst) {
             break;
         }
         drain_and_classify_raw_events(&sync_root, &tracker, &raw_events, &stop_flag);
+        let (eff_debounce, ignore_backoff) = if immediate_req.is_some() {
+            (Duration::ZERO, true)
+        } else {
+            (debounce, false)
+        };
         process_pending_ops(
             &sync_root,
             &cold_store,
             &tracker,
-            debounce,
-            false,
+            eff_debounce,
+            ignore_backoff,
             verbose,
             &on_cold_change,
             &access_tracker,
             &mut copy_buf,
         );
+        if let Some(seq) = immediate_req {
+            let mut guard = raw_events.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.flush_done_seq = seq;
+            raw_events.1.notify_all();
+        }
     }
 
     // Graceful shutdown final drain: classify any remaining raw events and flush all

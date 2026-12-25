@@ -7,13 +7,17 @@ use std::sync::Arc;
 use tidecache::bench::run_bench;
 use tidecache::config::{apply_overrides, MountCliOverrides, TideConfig};
 use tidecache::engine::{run_mount_engine, MountRuntimeArgs};
-use tidecache::ipc::{find_active_discovery, send_ipc_request, StatusSnapshot};
+use tidecache::ipc::{
+    find_active_discovery, find_active_discovery_matching, send_ipc_post_json, send_ipc_request,
+    StatusSnapshot,
+};
 use tidecache::phase1_test::run_phase1_test;
 use tidecache::phase2_test::run_phase2_test;
 use tidecache::phase4_test::run_phase4_test;
 use tidecache::phase5_test::run_phase5_test;
 use tidecache::phase6_test::run_phase6_test;
 use tidecache::phase7_test::run_phase7_test;
+use tidecache::phase11_test::{run_phase11_test, run_test_gui_window};
 use tidecache::phase8_test::run_phase8_test;
 use tidecache::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder, sync_placeholders,
@@ -55,6 +59,10 @@ enum Commands {
         /// Optional path to config.toml (CLI flags always override config values)
         #[arg(long)]
         config: Option<PathBuf>,
+        #[arg(long)]
+        entry_path: Option<PathBuf>,
+        #[arg(long)]
+        entry_default_mode: Option<String>,
         #[arg(long)]
         cold_store: Option<PathBuf>,
         #[arg(long)]
@@ -119,6 +127,29 @@ enum Commands {
         path: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         force: bool,
+    },
+    /// Query or switch active entry_path mode (cold | hot | status)
+    Mode {
+        /// Target mode: cold | hot | status (default: status)
+        #[arg(default_value = "status")]
+        mode: String,
+        /// Bypass dirty-drain gate when switching Hot -> Cold with locked files
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        #[arg(long)]
+        sync_root: Option<PathBuf>,
+        #[arg(long)]
+        entry: Option<PathBuf>,
+    },
+    /// Flip entry_path to Hot via IPC before launching a program, then wait for exit
+    Launch {
+        #[arg(long)]
+        entry: Option<PathBuf>,
+        #[arg(long)]
+        sync_root: Option<PathBuf>,
+        /// Command and arguments to run (pass after `--`)
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
     },
     /// Query status of a running TideCache instance over local HTTP IPC
     Status {
@@ -192,6 +223,17 @@ enum Commands {
         #[arg(long, default_value = r"E:\TideCache\.sandbox_p8")]
         sandbox_dir: PathBuf,
     },
+    Phase11Test {
+        #[arg(long, default_value = r"F:\.sandbox_p11")]
+        hdd_sandbox: PathBuf,
+        #[arg(long, default_value = r"E:\TideCache\.sandbox_p11_sync")]
+        ssd_sync_root: PathBuf,
+    },
+    #[command(hide = true)]
+    TestGuiWindow {
+        #[arg(long, default_value_t = 1000)]
+        duration_ms: u64,
+    },
     Bench {
         #[arg(long, default_value = r"F:\.tidecache_bench_sandbox")]
         cold_sandbox: PathBuf,
@@ -234,6 +276,8 @@ fn main() -> Result<()> {
         }
         Commands::Mount {
             config,
+            entry_path,
+            entry_default_mode,
             cold_store,
             sync_root,
             workers,
@@ -268,6 +312,8 @@ fn main() -> Result<()> {
             };
             let enable_file_logging = has_config || log_file.is_some() || log_dir.is_some();
             let ov = MountCliOverrides {
+                entry_path,
+                entry_default_mode,
                 cold_store,
                 sync_root,
                 workers,
@@ -339,6 +385,61 @@ fn main() -> Result<()> {
             std::fs::write(&target, TideConfig::default_template())?;
             println!("Wrote default config: {}", target.display());
         }
+        Commands::Mode {
+            mode,
+            force,
+            sync_root,
+            entry,
+        } => {
+            let disc = find_active_discovery_matching(sync_root.as_deref(), entry.as_deref())?;
+            let action = mode.trim().to_ascii_lowercase();
+            if action == "status" {
+                let (code, body) = send_ipc_request(&disc, "GET", "/api/status")?;
+                if code != 200 {
+                    bail!("IPC status failed (HTTP {}): {}", code, body);
+                }
+                let s: StatusSnapshot = serde_json::from_str(&body)?;
+                if s.entry_path.is_empty() {
+                    println!("entry_path is not configured on this instance");
+                } else {
+                    println!(
+                        "entry_mode={} entry_path={} active_pids={} dirty_blocked={}",
+                        s.entry_mode, s.entry_path, s.entry_active_pids, s.entry_dirty_blocked
+                    );
+                }
+            } else if action == "cold" || action == "hot" {
+                let payload = format!(r#"{{"mode":"{}","force":{}}}"#, action, force);
+                let (code, body) = send_ipc_post_json(&disc, "/api/actions/set-mode", &payload)?;
+                if code == 200 {
+                    println!("Switched mode -> {} ({})", action, body);
+                } else {
+                    bail!("set-mode failed (HTTP {}): {}", code, body);
+                }
+            } else {
+                bail!("Invalid mode '{}' (expected cold | hot | status)", mode);
+            }
+        }
+        Commands::Launch {
+            entry,
+            sync_root,
+            command,
+        } => {
+            let disc = find_active_discovery_matching(sync_root.as_deref(), entry.as_deref())?;
+            let (code, body) =
+                send_ipc_post_json(&disc, "/api/actions/set-mode", r#"{"mode":"hot","force":false}"#)?;
+            if code != 200 {
+                bail!("Failed to switch to Hot mode before launch (HTTP {}): {}", code, body);
+            }
+            let program = &command[0];
+            let args = &command[1..];
+            let status = std::process::Command::new(program)
+                .args(args)
+                .status()
+                .map_err(|e| anyhow::anyhow!("failed to spawn {}: {}", program, e))?;
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
+            }
+        }
         Commands::Status { sync_root, json } => {
             let disc = find_active_discovery(sync_root.as_deref())?;
             let (code, body) = send_ipc_request(&disc, "GET", "/api/status")?;
@@ -349,11 +450,20 @@ fn main() -> Result<()> {
                 println!("{}", body);
             } else {
                 let s: StatusSnapshot = serde_json::from_str(&body)?;
+                let entry_line = if s.entry_path.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n  entry: {} (mode={}, active_pids={}, dirty_blocked={})",
+                        s.entry_path, s.entry_mode, s.entry_active_pids, s.entry_dirty_blocked
+                    )
+                };
                 println!(
-                    "TideCache PID={} uptime={}s health={}\n  sync_root: {}\n  cold_store: {}\n  cache: {:.2} / {:.2} MiB (est, wm={}%/{}%/{}%)\n  tbw: {:.2} / {:.2} MiB (level={})\n  fetch: req={} xfer={} B waf={:.2} dedup={} cancel_saved={} err={}\n  writeback: wb={} ren={} del={} pending={}\n  heat: ghost_hits={} churn={}",
+                    "TideCache PID={} uptime={}s health={}{}\n  sync_root: {}\n  cold_store: {}\n  cache: {:.2} / {:.2} MiB (est, wm={}%/{}%/{}%)\n  tbw: {:.2} / {:.2} MiB (level={})\n  fetch: req={} xfer={} B waf={:.2} dedup={} cancel_saved={} err={}\n  writeback: wb={} ren={} del={} pending={}\n  heat: ghost_hits={} churn={}",
                     s.pid,
                     s.uptime_secs,
                     s.cold_store_health,
+                    entry_line,
                     s.sync_root,
                     s.cold_store,
                     s.estimated_cache_bytes as f64 / (1024.0 * 1024.0),
@@ -489,6 +599,15 @@ fn main() -> Result<()> {
         }
         Commands::Phase8Test { sandbox_dir } => {
             run_phase8_test(&sandbox_dir)?;
+        }
+        Commands::Phase11Test {
+            hdd_sandbox,
+            ssd_sync_root,
+        } => {
+            run_phase11_test(&hdd_sandbox, &ssd_sync_root)?;
+        }
+        Commands::TestGuiWindow { duration_ms } => {
+            run_test_gui_window(duration_ms)?;
         }
         Commands::Bench {
             cold_sandbox,

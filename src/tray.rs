@@ -40,6 +40,7 @@ const TRAY_ICON_ID: u32 = 1;
 
 const IDM_STATUS: usize = 1001;
 const IDM_OPEN_UI: usize = 1002;
+const IDM_TOGGLE_MODE: usize = 1012;
 const IDM_SYNC_NOW: usize = 1003;
 const IDM_RECLAIM_NOW: usize = 1004;
 const IDM_RELOAD_RULES: usize = 1005;
@@ -317,26 +318,33 @@ fn status_summary_line(st: &TrayState, lang: TrayLang) -> String {
     let tbw_gb = s.tbw_today_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let lim_gb = s.tbw_daily_limit_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let health = lang.health_label(&s.cold_store_health);
+    let mode_tag = match (lang, s.entry_mode.as_str()) {
+        (TrayLang::Zh, "cold") => "[冷盘] ",
+        (TrayLang::Zh, "hot") => "[热盘] ",
+        (TrayLang::En, "cold") => "[Cold] ",
+        (TrayLang::En, "hot") => "[Hot] ",
+        _ => "",
+    };
     if s.max_cache_bytes > 0 && s.tbw_daily_limit_bytes > 0 {
         match lang {
             TrayLang::Zh => format!(
-                "TideCache: 缓存 {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB",
-                used_gb, max_gb, tbw_gb, lim_gb
+                "TideCache {}: 缓存 {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB",
+                mode_tag.trim(), used_gb, max_gb, tbw_gb, lim_gb
             ),
             TrayLang::En => format!(
-                "TideCache: {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB",
-                used_gb, max_gb, tbw_gb, lim_gb
+                "TideCache {}: {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB",
+                mode_tag.trim(), used_gb, max_gb, tbw_gb, lim_gb
             ),
         }
     } else if s.max_cache_bytes > 0 {
         match lang {
-            TrayLang::Zh => format!("TideCache: 缓存 {:.2}/{:.1} GB · {}", used_gb, max_gb, health),
-            TrayLang::En => format!("TideCache: {:.2}/{:.1} GB · {}", used_gb, max_gb, health),
+            TrayLang::Zh => format!("TideCache {}: 缓存 {:.2}/{:.1} GB · {}", mode_tag.trim(), used_gb, max_gb, health),
+            TrayLang::En => format!("TideCache {}: {:.2}/{:.1} GB · {}", mode_tag.trim(), used_gb, max_gb, health),
         }
     } else {
         match lang {
-            TrayLang::Zh => format!("TideCache: 缓存 {:.2} GB · {}", used_gb, health),
-            TrayLang::En => format!("TideCache: {:.2} GB · {}", used_gb, health),
+            TrayLang::Zh => format!("TideCache {}: 缓存 {:.2} GB · {}", mode_tag.trim(), used_gb, health),
+            TrayLang::En => format!("TideCache {}: {:.2} GB · {}", mode_tag.trim(), used_gb, health),
         }
     }
 }
@@ -516,19 +524,25 @@ unsafe fn show_context_menu(hwnd: HWND) {
     };
 
     let lang = TrayLang::load();
-    let (summary, has_config, has_logs) = TRAY_STATE.with(|cell| {
+    let (summary, has_config, has_logs, entry_mode) = TRAY_STATE.with(|cell| {
         if let Some(ref mut st) = *cell.borrow_mut() {
             if st.lang != lang {
                 st.lang = lang;
                 update_tray_icon(hwnd, st);
             }
+            let mode = st
+                .ready
+                .entry_controller
+                .as_ref()
+                .map(|ec| ec.mode());
             (
                 status_summary_line(st, lang),
                 st.config_path.is_some(),
                 st.ready.log_dir.is_some(),
+                mode,
             )
         } else {
-            ("TideCache".to_string(), false, false)
+            ("TideCache".to_string(), false, false, None)
         }
     });
 
@@ -545,6 +559,19 @@ unsafe fn show_context_menu(hwnd: HWND) {
     add(IDM_STATUS, &summary, true);
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add(IDM_OPEN_UI, lang.tr("Open Dashboard", "打开控制台"), false);
+    if let Some(mode) = entry_mode {
+        let mode_label = match mode {
+            crate::entry::EntryMode::Cold => lang.tr(
+                "Mode: Cold (HDD) — Switch to Hot (SSD)",
+                "模式：冷盘直通 (HDD) — 切换为热缓存 (SSD)",
+            ),
+            crate::entry::EntryMode::Hot => lang.tr(
+                "Mode: Hot (SSD) — Switch to Cold (HDD)",
+                "模式：热缓存 (SSD) — 切换为冷盘直通 (HDD)",
+            ),
+        };
+        add(IDM_TOGGLE_MODE, mode_label, false);
+    }
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add(IDM_SYNC_NOW, lang.tr("Sync Now", "立即同步"), false);
     add(IDM_RECLAIM_NOW, lang.tr("Reclaim Space", "回收缓存空间"), false);
@@ -670,6 +697,24 @@ unsafe extern "system" fn tray_wnd_proc(
                             }
                         }
                     });
+                }
+                IDM_TOGGLE_MODE => {
+                    let ctrl_opt = TRAY_STATE.with(|cell| {
+                        cell.borrow()
+                            .as_ref()
+                            .and_then(|st| st.ready.entry_controller.clone())
+                    });
+                    if let Some(ctrl) = ctrl_opt {
+                        let target = match ctrl.mode() {
+                            crate::entry::EntryMode::Cold => crate::entry::EntryMode::Hot,
+                            crate::entry::EntryMode::Hot => crate::entry::EntryMode::Cold,
+                        };
+                        std::thread::spawn(move || {
+                            if let Err(e) = ctrl.set_mode(target, false) {
+                                crate::tc_warn!("TRAY", "toggle entry mode failed: {:#}", e);
+                            }
+                        });
+                    }
                 }
                 IDM_SYNC_NOW => {
                     TRAY_STATE.with(|cell| {

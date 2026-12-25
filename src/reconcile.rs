@@ -229,6 +229,13 @@ fn reconcile_forward(
                 }
                 stats.dirs_added += 1;
             }
+            if fs::symlink_metadata(&sync_target)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                // Passthrough NTFS Junction inside sync_root — leave bypassed to HDD.
+                continue;
+            }
             reconcile_forward(
                 cold_root,
                 &cold_path,
@@ -576,6 +583,29 @@ impl ColdStoreWatcher {
         on_overflow: Option<Arc<dyn Fn() + Send + Sync>>,
         access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
     ) -> Result<Self> {
+        Self::start_with_defer(
+            cold_store,
+            sync_root,
+            dirty,
+            on_cold_change,
+            on_overflow,
+            access_tracker,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_defer(
+        cold_store: PathBuf,
+        sync_root: PathBuf,
+        dirty: Arc<DirtyTracker>,
+        on_cold_change: Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
+        on_overflow: Option<Arc<dyn Fn() + Send + Sync>>,
+        access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
+        defer_sync: Option<Arc<AtomicBool>>,
+        on_cold_activity: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self> {
         let cold_wide = to_wide_path(&cold_store);
         let handle = unsafe {
             CreateFileW(
@@ -624,6 +654,8 @@ impl ColdStoreWatcher {
                     on_cold_change,
                     on_overflow,
                     access_tracker,
+                    defer_sync,
+                    on_cold_activity,
                 )
             })?;
 
@@ -753,6 +785,8 @@ fn cold_sync_loop(
     on_cold_change: Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
     on_overflow: Option<Arc<dyn Fn() + Send + Sync>>,
     access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
+    defer_sync: Option<Arc<AtomicBool>>,
+    on_cold_activity: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let debounce = Duration::from_millis(500);
     let inv_ref = on_cold_change
@@ -790,17 +824,37 @@ fn cold_sync_loop(
             (ready, ov)
         };
 
+        let deferred = defer_sync
+            .as_ref()
+            .map(|f| f.load(Ordering::Acquire))
+            .unwrap_or(false);
+
         if overflowed {
-            crate::tc_warn!(
-                "RECONCILE",
-                "cold_store watcher overflowed; requesting full reconcile pass"
-            );
-            if let Some(ref cb) = on_overflow {
-                cb();
+            if deferred {
+                if let Some(ref cb) = on_cold_activity {
+                    cb();
+                }
+            } else {
+                crate::tc_warn!(
+                    "RECONCILE",
+                    "cold_store watcher overflowed; requesting full reconcile pass"
+                );
+                if let Some(ref cb) = on_overflow {
+                    cb();
+                }
             }
         }
 
         if !ready.is_empty() {
+            if deferred {
+                // While entry_path is in Cold mode, record HDD activity without touching SSD
+                // placeholders (0 B SSD data & metadata writes during updates); a single
+                // incremental sync runs upon the next Cold -> Hot transition.
+                if let Some(ref cb) = on_cold_activity {
+                    cb();
+                }
+                continue;
+            }
             let mut agg = ReconcileStats::default();
             for (rel, allow_dir_walk) in ready {
                 if stop_flag.load(Ordering::SeqCst) {

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::entry::{EntryController, EntryMode, EntrySwitchOutcome};
 use crate::fetch_engine::{FetchSizeBucketDto, TopFetchPathDto, TopFetchProcessDto};
 use crate::logging::{unix_now_ms, LogLevel, Logger};
 use crate::metrics::{EvictionSummary, ReconcileSummary, RuntimeMetrics, TimeSeriesPoint};
@@ -21,6 +22,8 @@ use crate::sync_root::provider_guid_for_path;
 pub struct InstanceDiscovery {
     pub pid: u32,
     pub guid_short: String,
+    #[serde(default)]
+    pub entry_path: Option<PathBuf>,
     pub sync_root: PathBuf,
     pub cold_store: PathBuf,
     pub port: u16,
@@ -147,6 +150,14 @@ pub struct StatusSnapshot {
     pub fetch_hdd_read_us: u64,
     #[serde(default)]
     pub fetch_cf_execute_us: u64,
+    #[serde(default)]
+    pub entry_path: String,
+    #[serde(default)]
+    pub entry_mode: String,
+    #[serde(default)]
+    pub entry_active_pids: usize,
+    #[serde(default)]
+    pub entry_dirty_blocked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,6 +289,45 @@ pub fn find_active_discovery(sync_root: Option<&Path>) -> Result<InstanceDiscove
     }
 }
 
+/// Find a running instance matching `sync_root`, `entry_path`, or the sole active instance.
+pub fn find_active_discovery_matching(
+    sync_root: Option<&Path>,
+    entry_path: Option<&Path>,
+) -> Result<InstanceDiscovery> {
+    if sync_root.is_some() {
+        return find_active_discovery(sync_root);
+    }
+    let Some(ep) = entry_path else {
+        return find_active_discovery(None);
+    };
+    let target_norm = crate::entry::normalize_win_path(ep);
+    let dir = instances_dir();
+    if !dir.exists() {
+        bail!("No running TideCache instances found");
+    }
+    for entry in fs::read_dir(&dir)? {
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            if let Ok(info) = read_discovery(&path) {
+                if !is_pid_alive(info.pid) {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if let Some(ref info_ep) = info.entry_path {
+                    if crate::entry::normalize_win_path(info_ep) == target_norm {
+                        return Ok(info);
+                    }
+                }
+            }
+        }
+    }
+    bail!(
+        "No running TideCache instance found for entry_path {}",
+        ep.display()
+    )
+}
+
 pub struct IpcServer {
     pub discovery: InstanceDiscovery,
     discovery_path: PathBuf,
@@ -294,6 +344,26 @@ impl IpcServer {
         provider: Arc<dyn StatusProvider>,
         write_discovery: bool,
     ) -> Result<Self> {
+        Self::start_with_entry(
+            sync_root,
+            cold_store,
+            metrics,
+            logger,
+            provider,
+            None,
+            write_discovery,
+        )
+    }
+
+    pub fn start_with_entry(
+        sync_root: PathBuf,
+        cold_store: PathBuf,
+        metrics: Arc<RuntimeMetrics>,
+        logger: Option<Arc<Logger>>,
+        provider: Arc<dyn StatusProvider>,
+        entry: Option<Arc<EntryController>>,
+        write_discovery: bool,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .context("failed to bind local IPC HTTP server on 127.0.0.1:0")?;
         listener
@@ -306,6 +376,7 @@ impl IpcServer {
         let discovery = InstanceDiscovery {
             pid: std::process::id(),
             guid_short,
+            entry_path: entry.as_ref().map(|e| e.entry_path().to_path_buf()),
             sync_root,
             cold_store,
             port,
@@ -326,7 +397,7 @@ impl IpcServer {
         let handle = thread::Builder::new()
             .name("tidecache-ipc-http".into())
             .spawn(move || {
-                accept_loop(listener, token, metrics, logger, provider, stop_bg);
+                accept_loop(listener, token, metrics, logger, provider, entry, stop_bg);
             })
             .context("failed to spawn IPC server thread")?;
 
@@ -369,6 +440,7 @@ fn accept_loop(
     metrics: Arc<RuntimeMetrics>,
     logger: Option<Arc<Logger>>,
     provider: Arc<dyn StatusProvider>,
+    entry: Option<Arc<EntryController>>,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::SeqCst) {
@@ -376,7 +448,14 @@ fn accept_loop(
             Ok((stream, _)) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                handle_connection(stream, &token, &metrics, logger.as_deref(), provider.as_ref());
+                handle_connection(
+                    stream,
+                    &token,
+                    &metrics,
+                    logger.as_deref(),
+                    provider.as_ref(),
+                    entry.as_deref(),
+                );
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -463,6 +542,7 @@ fn handle_connection(
     metrics: &RuntimeMetrics,
     logger: Option<&Logger>,
     provider: &dyn StatusProvider,
+    entry: Option<&EntryController>,
 ) {
     let mut buf = [0u8; 8192];
     let n = match stream.read(&mut buf) {
@@ -470,7 +550,10 @@ fn handle_connection(
         _ => return,
     };
     let req_str = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req_str.lines();
+    let (head_part, body_part) = req_str
+        .split_once("\r\n\r\n")
+        .unwrap_or((req_str.as_ref(), ""));
+    let mut lines = head_part.lines();
     let Some(req_line) = lines.next() else {
         return;
     };
@@ -480,6 +563,7 @@ fn handle_connection(
 
     let mut host_hdr = None;
     let mut auth_hdr = None;
+    let mut content_len: usize = 0;
     for line in lines {
         if line.is_empty() {
             break;
@@ -491,7 +575,17 @@ fn handle_connection(
                 host_hdr = Some(val);
             } else if key == "authorization" {
                 auth_hdr = Some(val);
+            } else if key == "content-length" {
+                content_len = val.parse::<usize>().unwrap_or(0).min(8192);
             }
+        }
+    }
+    let mut body_str = body_part.to_string();
+    if content_len > body_str.len() {
+        let remaining = content_len - body_str.len();
+        let mut extra = vec![0u8; remaining];
+        if stream.read_exact(&mut extra).is_ok() {
+            body_str.push_str(&String::from_utf8_lossy(&extra));
         }
     }
 
@@ -617,6 +711,73 @@ fn handle_connection(
                 );
             }
         }
+        ("POST", "/api/actions/set-mode") => {
+            #[derive(Deserialize, Default)]
+            struct SetModeReq {
+                #[serde(default)]
+                mode: String,
+                #[serde(default)]
+                force: bool,
+            }
+            let parsed_body: SetModeReq = if !body_str.trim().is_empty() {
+                serde_json::from_str(body_str.trim()).unwrap_or_default()
+            } else {
+                SetModeReq::default()
+            };
+            let mode_raw = if !parsed_body.mode.is_empty() {
+                parsed_body.mode
+            } else {
+                parse_query_param(query, "mode").unwrap_or_default()
+            };
+            let force = parsed_body.force
+                || parse_query_param(query, "force")
+                    .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                    .unwrap_or(false);
+
+            let Some(target_mode) = EntryMode::parse(&mode_raw) else {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    r#"{"accepted":false,"error":"invalid mode (expected cold|hot)"}"#,
+                );
+                return;
+            };
+            let Some(ctrl) = entry else {
+                write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    r#"{"accepted":false,"error":"entry_path is not configured on this instance"}"#,
+                );
+                return;
+            };
+            match ctrl.set_mode(target_mode, force) {
+                Ok(EntrySwitchOutcome::Switched { mode, changed }) => {
+                    let body = format!(
+                        r#"{{"accepted":true,"action":"set-mode","mode":"{}","changed":{}}}"#,
+                        mode.as_str(),
+                        changed
+                    );
+                    write_json(&mut stream, 200, "OK", &body);
+                }
+                Ok(EntrySwitchOutcome::DirtyBlocked { dirty_pending }) => {
+                    let body = format!(
+                        r#"{{"accepted":false,"action":"set-mode","error":"dirty files locked","dirty_pending":{},"mode":"hot"}}"#,
+                        dirty_pending
+                    );
+                    write_json(&mut stream, 409, "Conflict", &body);
+                }
+                Err(e) => {
+                    let msg = format!("{:#}", e).replace('"', "'");
+                    let body = format!(
+                        r#"{{"accepted":false,"action":"set-mode","error":"{}"}}"#,
+                        msg
+                    );
+                    write_json(&mut stream, 500, "Internal Server Error", &body);
+                }
+            }
+        }
         ("POST", "/api/actions/restart") => {
             if metrics.trigger_restart() {
                 write_json(
@@ -680,20 +841,49 @@ pub fn send_ipc_request(
     method: &str,
     path: &str,
 ) -> Result<(u16, String)> {
+    send_ipc_request_with_body(disc, method, path, None)
+}
+
+pub fn send_ipc_post_json(
+    disc: &InstanceDiscovery,
+    path: &str,
+    json_body: &str,
+) -> Result<(u16, String)> {
+    send_ipc_request_with_body(disc, "POST", path, Some(json_body))
+}
+
+fn send_ipc_request_with_body(
+    disc: &InstanceDiscovery,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", disc.port))
         .with_context(|| format!("failed to connect to TideCache IPC on 127.0.0.1:{}", disc.port))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let payload = body.unwrap_or("");
+    let content_type = if body.is_some() {
+        "Content-Type: application/json\r\n"
+    } else {
+        ""
+    };
     let req = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        method, path, disc.port, disc.token
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        method,
+        path,
+        disc.port,
+        disc.token,
+        content_type,
+        payload.len(),
+        payload
     );
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
 
     let mut raw = String::new();
     stream.read_to_string(&mut raw)?;
-    let (head, body) = raw
+    let (head, resp_body) = raw
         .split_once("\r\n\r\n")
         .unwrap_or((raw.as_str(), ""));
     let status = head
@@ -702,7 +892,7 @@ pub fn send_ipc_request(
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    Ok((status, body.to_string()))
+    Ok((status, resp_body.to_string()))
 }
 
 #[cfg(test)]
@@ -784,6 +974,10 @@ mod tests {
                 fetch_queue_wait_us: 0,
                 fetch_hdd_read_us: 0,
                 fetch_cf_execute_us: 0,
+                entry_path: String::new(),
+                entry_mode: String::new(),
+                entry_active_pids: 0,
+                entry_dirty_blocked: false,
             }
         }
     }

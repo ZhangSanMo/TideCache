@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::callback::CallbackContext;
 use crate::config::TideConfig;
+use crate::entry::{EntryAutoWatcher, EntryController};
 use crate::eviction::{run_eviction_cycle_cancellable, AccessTracker, EvictionConfig};
 use crate::ipc::{IpcServer, RulesSummary, RuntimeConfigSummary, StatusProvider, StatusSnapshot};
 use crate::logging::{resolve_log_file, unix_now_ms, LogLevel, LoggerConfig};
@@ -87,6 +88,7 @@ pub struct ReadyHandle {
     pub discovery_path: PathBuf,
     pub metrics: Arc<RuntimeMetrics>,
     pub status_provider: Arc<dyn StatusProvider>,
+    pub entry_controller: Option<Arc<EntryController>>,
 }
 
 pub struct MountRuntimeArgs {
@@ -116,6 +118,7 @@ struct EngineStatusProvider {
     tbw: Arc<TbwBudget>,
     rules: Arc<SharedRules>,
     metrics: Arc<RuntimeMetrics>,
+    entry_controller: Option<Arc<EntryController>>,
 }
 
 impl StatusProvider for EngineStatusProvider {
@@ -222,6 +225,26 @@ impl StatusProvider for EngineStatusProvider {
             fetch_queue_wait_us: fstats.queue_wait_us.load(Ordering::Relaxed),
             fetch_hdd_read_us: fstats.hdd_read_us.load(Ordering::Relaxed),
             fetch_cf_execute_us: fstats.cf_execute_us.load(Ordering::Relaxed),
+            entry_path: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.entry_path().display().to_string())
+                .unwrap_or_default(),
+            entry_mode: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.mode().as_str().to_string())
+                .unwrap_or_default(),
+            entry_active_pids: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.active_pid_count())
+                .unwrap_or(0),
+            entry_dirty_blocked: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.dirty_blocked())
+                .unwrap_or(false),
         }
     }
 }
@@ -403,6 +426,47 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         None
     };
 
+    let entry_controller: Option<Arc<EntryController>> = if let Some(ref ep) = cfg.mount.entry_path {
+        let usn_state = if args.enable_file_logging {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("TideCache")
+                .join("state");
+            let guid = crate::ipc::guid_short_for_sync_root(&sync_root);
+            Some(base.join(format!("usn_{}.state", guid)))
+        } else {
+            None
+        };
+        let ctrl = EntryController::new(
+            ep.clone(),
+            cold_store.clone(),
+            sync_root.clone(),
+            cfg.entry.clone(),
+            Arc::clone(&dirty_tracker),
+            Arc::clone(&fetch_engine_ref),
+            Arc::clone(&metrics),
+            wb_service.as_ref().map(|w| w.flush_handle()),
+            usn_state,
+        );
+        ctrl.init_on_startup()?;
+        Some(ctrl)
+    } else {
+        None
+    };
+
+    let mut entry_auto_watcher = if let Some(ref ctrl) = entry_controller {
+        match EntryAutoWatcher::start(Arc::clone(ctrl)) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                crate::tc_warn!("ENTRY", "failed to start EntryAutoWatcher: {:#}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut cold_watcher = if cfg.reconcile.watch_cold_store {
         let fe_inv = Arc::clone(&fetch_engine_ref);
         let on_change: Arc<dyn Fn(Option<&str>) -> bool + Send + Sync> =
@@ -413,13 +477,22 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         let m_ov = Arc::clone(&metrics);
         let on_overflow: Arc<dyn Fn() + Send + Sync> =
             Arc::new(move || m_ov.pending_reconcile.store(true, Ordering::SeqCst));
-        match ColdStoreWatcher::start(
+        let defer_flag = entry_controller
+            .as_ref()
+            .map(|c| c.defer_cold_watcher_flag());
+        let on_cold_act: Option<Arc<dyn Fn() + Send + Sync>> = entry_controller.as_ref().map(|c| {
+            let ec = Arc::clone(c);
+            Arc::new(move || ec.mark_cold_activity()) as Arc<dyn Fn() + Send + Sync>
+        });
+        match ColdStoreWatcher::start_with_defer(
             cold_store.clone(),
             sync_root.clone(),
             dirty_tracker.clone(),
             Some(on_change),
             Some(on_overflow),
             Some(Arc::clone(&access_tracker)),
+            defer_flag,
+            on_cold_act,
         ) {
             Ok(w) => {
                 crate::tc_info!(
@@ -466,13 +539,15 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         tbw: tbw.clone(),
         rules: rules.clone(),
         metrics: Arc::clone(&metrics),
+        entry_controller: entry_controller.clone(),
     });
-    let ipc_server = IpcServer::start(
+    let ipc_server = IpcServer::start_with_entry(
         sync_root.clone(),
         cold_store.clone(),
         Arc::clone(&metrics),
         Some(Arc::clone(&logger)),
         Arc::clone(&status_provider),
+        entry_controller.clone(),
         true,
     )?;
     let disc_path = crate::ipc::discovery_path_for(&sync_root);
@@ -489,6 +564,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             discovery_path: disc_path,
             metrics: Arc::clone(&metrics),
             status_provider: Arc::clone(&status_provider),
+            entry_controller: entry_controller.clone(),
         });
     }
 
@@ -542,6 +618,12 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         }
 
         if metrics.pending_reload_rules.swap(false, Ordering::SeqCst) {
+            if let (Some(ref cp), Some(ref ec)) = (&args.config_path, &entry_controller) {
+                if let Ok(reloaded_cfg) = TideConfig::load_from_file(cp) {
+                    ec.update_config(reloaded_cfg.entry);
+                    crate::tc_info!("ENTRY", "hot-reloaded [entry] settings from {}", cp.display());
+                }
+            }
             match cfg.mount.rules_file {
                 Some(ref p) => match RuleEngine::from_toml_file(p) {
                     Ok(new_engine) => {
@@ -889,7 +971,10 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // Unified graceful drain path: stop passive cold watcher and cancel/join maintenance threads first
+    // Unified graceful drain path: stop entry hook, passive cold watcher, and cancel/join maintenance threads first
+    if let Some(ref mut ew) = entry_auto_watcher {
+        ew.stop();
+    }
     if let Some(ref mut cw) = cold_watcher {
         cw.stop();
     }

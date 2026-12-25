@@ -139,6 +139,7 @@ pub struct TideConfig {
     #[serde(default)]
     pub pin_presets: Vec<PinPreset>,
     pub mount: MountSection,
+    pub entry: EntrySection,
     pub writeback: WritebackSection,
     pub reconcile: ReconcileSection,
     pub cache: CacheSection,
@@ -153,6 +154,7 @@ impl Default for TideConfig {
             profiles: Vec::new(),
             pin_presets: Vec::new(),
             mount: MountSection::default(),
+            entry: EntrySection::default(),
             writeback: WritebackSection::default(),
             reconcile: ReconcileSection::default(),
             cache: CacheSection::default(),
@@ -165,6 +167,7 @@ impl Default for TideConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MountSection {
+    pub entry_path: Option<PathBuf>,
     pub cold_store: Option<PathBuf>,
     pub sync_root: Option<PathBuf>,
     pub workers: usize,
@@ -175,12 +178,49 @@ pub struct MountSection {
 impl Default for MountSection {
     fn default() -> Self {
         Self {
+            entry_path: None,
             cold_store: None,
             sync_root: None,
             // 0 = auto-detect clamp(cores / 2, 2, 8)
             workers: 0,
             random_align_kb: 4,
             rules_file: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EntrySection {
+    /// Startup & idle resting mode: "cold" (default, 0-TBW updates) or "hot".
+    pub default_mode: String,
+    /// Auto-switch Cold -> Hot when any GUI process inside `entry_path` or `cold_store` creates a window.
+    pub auto_hot_on_launch: bool,
+    /// Glob patterns (basename or relative path) of in-directory executables that MUST NOT trigger auto-hot.
+    pub ignore_exes: Vec<String>,
+    /// Seconds after all tracked in-directory processes exit before auto-returning Hot -> Cold (0 disables).
+    pub auto_cold_delay_secs: u64,
+    /// Relative subdirectories permanently bypassed to HDD via NTFS Junctions inside `sync_root`.
+    pub passthrough_dirs: Vec<String>,
+    /// Optional (requires Administrator): use NTFS USN Journal to accelerate post-update placeholder sync.
+    pub use_usn_sync: bool,
+}
+
+impl Default for EntrySection {
+    fn default() -> Self {
+        Self {
+            default_mode: "cold".to_string(),
+            auto_hot_on_launch: true,
+            ignore_exes: vec![
+                "*updater*.exe".to_string(),
+                "*patch*.exe".to_string(),
+                "*setup*.exe".to_string(),
+                "*unins*.exe".to_string(),
+                "*crash*.exe".to_string(),
+            ],
+            auto_cold_delay_secs: 30,
+            passthrough_dirs: Vec::new(),
+            use_usn_sync: false,
         }
     }
 }
@@ -314,6 +354,7 @@ impl TideConfig {
     }
 
     pub fn expand_all_paths(&mut self) {
+        self.mount.entry_path = self.mount.entry_path.take().map(expand_env_path);
         self.mount.cold_store = self.mount.cold_store.take().map(expand_env_path);
         self.mount.sync_root = self.mount.sync_root.take().map(expand_env_path);
         self.mount.rules_file = self.mount.rules_file.take().map(expand_env_path);
@@ -400,9 +441,25 @@ impl TideConfig {
 profile = "balanced"
 
 [mount]
-cold_store = "F:\\Games"
+# Fixed NTFS Directory Junction exposed to apps/launchers (same HDD volume as cold_store)
+entry_path = "F:\\Games"
+cold_store = "F:\\TideCacheCold\\Games"
 sync_root = "E:\\TideCacheRoot"
 rules_file = "%APPDATA%\\TideCache\\rules.toml"
+
+[entry]
+# Startup & idle resting mode: "cold" (default, 0-TBW updates) or "hot"
+default_mode = "cold"
+# Auto-switch Cold -> Hot when an in-directory GUI process opens its first window
+auto_hot_on_launch = true
+# Basename or relative-path globs that must NOT trigger auto-hot
+ignore_exes = ["*updater*.exe", "*patch*.exe", "*setup*.exe", "*unins*.exe", "*crash*.exe"]
+# Seconds after all tracked in-directory processes exit before auto-returning Hot -> Cold (0 disables)
+auto_cold_delay_secs = 30
+# Relative subdirectories permanently bypassed to HDD via NTFS Junctions inside sync_root
+passthrough_dirs = []
+# Optional (requires Administrator): use NTFS USN Journal to accelerate post-update sync
+use_usn_sync = false
 
 [writeback]
 enabled = true
@@ -499,6 +556,8 @@ pub fn expand_env_path(p: PathBuf) -> PathBuf {
 /// Optional CLI overrides for `mount` so precedence is strictly `CLI > config.toml > defaults`.
 #[derive(Debug, Default, Clone)]
 pub struct MountCliOverrides {
+    pub entry_path: Option<PathBuf>,
+    pub entry_default_mode: Option<String>,
     pub cold_store: Option<PathBuf>,
     pub sync_root: Option<PathBuf>,
     pub workers: Option<usize>,
@@ -526,6 +585,12 @@ pub struct MountCliOverrides {
 
 /// Apply CLI overrides onto a loaded `TideConfig` (`CLI > config.toml > defaults`).
 pub fn apply_overrides(mut cfg: TideConfig, ov: &MountCliOverrides) -> TideConfig {
+    if let Some(ref p) = ov.entry_path {
+        cfg.mount.entry_path = Some(expand_env_path(p.clone()));
+    }
+    if let Some(ref m) = ov.entry_default_mode {
+        cfg.entry.default_mode = m.clone();
+    }
     if let Some(ref p) = ov.cold_store {
         cfg.mount.cold_store = Some(expand_env_path(p.clone()));
     }
@@ -702,5 +767,58 @@ paths = ["Saved/"]
         assert_eq!(pins[0].id, "unreal");
         assert_eq!(pins[0].extensions, vec![".sav", ".ini"]);
         assert_eq!(pins[0].paths, vec!["Saved/"]);
+    }
+
+    #[test]
+    fn test_entry_section_parsing_and_overrides() {
+        let tpl = TideConfig::from_toml_str(TideConfig::default_template()).unwrap();
+        assert_eq!(
+            tpl.mount.entry_path.as_deref(),
+            Some(Path::new(r"F:\Games"))
+        );
+        assert_eq!(
+            tpl.mount.cold_store.as_deref(),
+            Some(Path::new(r"F:\TideCacheCold\Games"))
+        );
+        assert_eq!(tpl.entry.default_mode, "cold");
+        assert!(tpl.entry.auto_hot_on_launch);
+        assert_eq!(tpl.entry.auto_cold_delay_secs, 30);
+        assert_eq!(tpl.entry.ignore_exes.len(), 5);
+        assert!(tpl.entry.passthrough_dirs.is_empty());
+        assert!(!tpl.entry.use_usn_sync);
+
+        let custom = r#"
+[mount]
+entry_path = "F:\\Games\\MyGame"
+cold_store = "F:\\TideCacheCold\\MyGame"
+sync_root = "E:\\TideCacheRoot\\MyGame"
+
+[entry]
+default_mode = "hot"
+auto_hot_on_launch = false
+ignore_exes = ["*launcher*.exe", "tools/patch.exe"]
+auto_cold_delay_secs = 15
+passthrough_dirs = ["Logs", "Replays/Temp"]
+use_usn_sync = true
+"#;
+        let cfg = TideConfig::from_toml_str(custom).unwrap();
+        assert_eq!(cfg.entry.default_mode, "hot");
+        assert!(!cfg.entry.auto_hot_on_launch);
+        assert_eq!(cfg.entry.ignore_exes, vec!["*launcher*.exe", "tools/patch.exe"]);
+        assert_eq!(cfg.entry.auto_cold_delay_secs, 15);
+        assert_eq!(cfg.entry.passthrough_dirs, vec!["Logs", "Replays/Temp"]);
+        assert!(cfg.entry.use_usn_sync);
+
+        let ov = MountCliOverrides {
+            entry_path: Some(PathBuf::from(r"F:\OverrideEntry")),
+            entry_default_mode: Some("cold".to_string()),
+            ..Default::default()
+        };
+        let merged = apply_overrides(cfg, &ov);
+        assert_eq!(
+            merged.mount.entry_path.as_deref(),
+            Some(Path::new(r"F:\OverrideEntry"))
+        );
+        assert_eq!(merged.entry.default_mode, "cold");
     }
 }

@@ -215,6 +215,7 @@ fn run_gates(sandbox: &Path) -> Result<()> {
         let stale_disc = InstanceDiscovery {
             pid: 999_999,
             guid_short: "deaddeaddeaddead".into(),
+            entry_path: None,
             sync_root: fake_sr.clone(),
             cold_store: cold_dir.clone(),
             port: 1,
