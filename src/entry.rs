@@ -1491,6 +1491,8 @@ pub struct EntryController {
     usn_incremental_count: AtomicU64,
     cold_incremental_count: AtomicU64,
     last_switch_ms: AtomicU64,
+    ping_pong_60s_count: AtomicU64,
+    recent_transitions: Mutex<std::collections::VecDeque<(Instant, EntryMode, EntryMode)>>,
     last_trigger: Mutex<Option<String>>,
     last_switch_error: Mutex<Option<String>>,
     blocked_items: Mutex<Vec<String>>,
@@ -1588,6 +1590,8 @@ impl EntryController {
             usn_incremental_count: AtomicU64::new(0),
             cold_incremental_count: AtomicU64::new(0),
             last_switch_ms: AtomicU64::new(0),
+            ping_pong_60s_count: AtomicU64::new(0),
+            recent_transitions: Mutex::new(std::collections::VecDeque::new()),
             last_trigger: Mutex::new(None),
             last_switch_error: Mutex::new(None),
             blocked_items: Mutex::new(Vec::new()),
@@ -1631,9 +1635,58 @@ impl EntryController {
         );
     }
 
+    pub fn ping_pong_60s_count(&self) -> u64 {
+        self.ping_pong_60s_count.load(Ordering::Relaxed)
+    }
+
     fn record_transition(&self, from: EntryMode, to: EntryMode, trigger: &str, elapsed_ms: u64) {
         self.last_switch_ms.store(elapsed_ms, Ordering::Relaxed);
         *self.last_trigger.lock().unwrap_or_else(|e| e.into_inner()) = Some(trigger.to_string());
+        // Read-only telemetry probe 3: detect Hot <-> Cold round-trips within 60 seconds.
+        if from != to {
+            let now = Instant::now();
+            let window = Duration::from_secs(60);
+            let (is_ping_pong, in_window) = {
+                let mut hist = self
+                    .recent_transitions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while let Some(&(ts, _, _)) = hist.front() {
+                    if now.duration_since(ts) > window {
+                        hist.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                let reversed = hist
+                    .iter()
+                    .any(|&(_, prev_from, prev_to)| prev_from == to && prev_to == from);
+                hist.push_back((now, from, to));
+                (reversed, hist.len())
+            };
+            if is_ping_pong {
+                let total = self.ping_pong_60s_count.fetch_add(1, Ordering::Relaxed) + 1;
+                crate::logging::record_event(
+                    "probe_mode_ping_pong_60s",
+                    serde_json::json!({
+                        "from": from.as_str(),
+                        "to": to.as_str(),
+                        "trigger": trigger,
+                        "transitions_in_60s": in_window,
+                        "total_ping_pong": total,
+                    }),
+                );
+                crate::tc_info!(
+                    "PROBE",
+                    "60s mode ping-pong observed: {} -> {} (trigger={}, switches_in_60s={}, total={})",
+                    from.as_str(),
+                    to.as_str(),
+                    trigger,
+                    in_window,
+                    total
+                );
+            }
+        }
         crate::logging::record_event(
             "entry_switch",
             serde_json::json!({
@@ -3196,8 +3249,9 @@ impl EntryController {
     /// Phase 12A Stage 2: Safe Hot -> Cold Update Retreat.
     /// - Flushes dirty writes with 0ms debounce (polling up to 3.5s when writeback service is live).
     /// - Skips the `active_pids` soft-gate (launcher is still open).
-    /// - Permits small open `.log` files (`< 5 MiB`), but strictly requires `non_log_pending == 0`
-    ///   so an open single-file `.tmp` patch stream is never corrupted.
+    /// - Uses pure behavior-based gating (zero extension hardcoding): tolerates only small (`< 5 MiB`),
+    ///   quiescent (`>= 500 ms` idle), confirmed `DeferredLocked` companion handles while strictly
+    ///   blocking on any actively written, unlocked, large, or structural pending operation.
     pub fn try_update_retreat(&self) -> Result<EntrySwitchOutcome> {
         let _guard = match self.transition_lock.try_lock() {
             Ok(g) => g,
@@ -3234,11 +3288,33 @@ impl EntryController {
             .store(UpdateRetreatState::Retreating as u8, Ordering::Release);
         let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Cold);
         let t0 = Instant::now();
-        let storm_mb = self.dirty_tracker.hot_write_window_bytes() / (1024 * 1024);
+        let write_bytes_10s = self.dirty_tracker.hot_write_window_bytes();
+        let read_bytes_10s = self.dirty_tracker.cfapi_read_window_bytes();
+        let storm_mb = write_bytes_10s / (1024 * 1024);
+        // Read-only telemetry probe 2: capture pre-retreat 10s read/write I/O profile & active exes.
+        let mut active_pid_list: Vec<u32> = pre_flush_pids.iter().copied().collect();
+        active_pid_list.sort_unstable();
+        let active_exes = self.sample_active_exes(&active_pid_list, 5);
+        let read_write_ratio = if write_bytes_10s > 0 {
+            (read_bytes_10s as f64 / write_bytes_10s as f64 * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        crate::logging::record_event(
+            "probe_retreat_io_profile",
+            serde_json::json!({
+                "write_bytes_10s": write_bytes_10s,
+                "read_bytes_10s": read_bytes_10s,
+                "read_write_ratio": read_write_ratio,
+                "active_exes": &active_exes,
+            }),
+        );
         crate::tc_info!(
             "ENTRY",
-            "update write storm detected ({} MiB in 10s); initiating safe Hot -> Cold retreat...",
-            storm_mb
+            "update write storm detected ({} MiB write / {} MiB CFAPI read in 10s, exes={:?}); initiating safe Hot -> Cold retreat...",
+            storm_mb,
+            read_bytes_10s / (1024 * 1024),
+            active_exes
         );
 
         self.ensure_overflow_dirty_scan_locked();
@@ -3247,7 +3323,11 @@ impl EntryController {
             if let Some(ref wb) = self.wb_flush {
                 wb.flush_now_sync(Duration::from_millis(800));
             }
-            if self.dirty_tracker.non_log_pending_count(&self.sync_root) == 0 {
+            if self
+                .dirty_tracker
+                .retreat_blocking_pending_count(&self.sync_root)
+                == 0
+            {
                 break;
             }
             if self.wb_flush.is_none() || Instant::now() >= deadline {
@@ -3256,11 +3336,13 @@ impl EntryController {
             thread::sleep(Duration::from_millis(250));
         }
 
-        let non_log_pending = self.dirty_tracker.non_log_pending_count(&self.sync_root);
-        if non_log_pending > 0 {
+        let blocking_pending = self
+            .dirty_tracker
+            .retreat_blocking_pending_count(&self.sync_root);
+        if blocking_pending > 0 {
             let sample = self
                 .dirty_tracker
-                .sample_non_log_pending_paths(&self.sync_root, 5);
+                .sample_retreat_blocking_paths(&self.sync_root, 5);
             self.retreat_state
                 .store(UpdateRetreatState::None as u8, Ordering::Release);
             {
@@ -3271,7 +3353,7 @@ impl EntryController {
             crate::logging::record_event(
                 "entry_update_retreat_blocked",
                 serde_json::json!({
-                    "non_log_pending": non_log_pending,
+                    "blocking_pending": blocking_pending,
                     "sample_paths": &sample,
                 }),
             );
@@ -3279,13 +3361,13 @@ impl EntryController {
                 crate::logging::LogLevel::Warn,
                 "ENTRY",
                 "update_retreat_blocked",
-                "update retreat safely deferred ({} locked non-log dirty file(s): {:?}); backing off {}s",
-                non_log_pending,
+                "update retreat safely deferred ({} blocking dirty file(s): {:?}); backing off {}s",
+                blocking_pending,
                 sample,
                 RETREAT_FAIL_BACKOFF.as_secs()
             );
             return Ok(EntrySwitchOutcome::DirtyBlocked {
-                dirty_pending: non_log_pending,
+                dirty_pending: blocking_pending,
                 policy: self.policy(),
             });
         }
@@ -4847,12 +4929,15 @@ mod tests {
         assert_eq!(ctrl.mode(), EntryMode::Hot);
         assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::None);
 
-        // 4. Clear .tmp, leave a small (< 5 MiB) .log dirty + active PID -> retreat succeeds!
+        // 4. Clear .tmp, leave a small (< 5 MiB), quiescent, confirmed DeferredLocked companion
+        //    handle (deliberately non-.log extension `cef.lock`) + active PID -> retreat succeeds!
         for (k, _, ts) in dirty.take_ready(Duration::ZERO, true) {
             dirty.clear_if_unchanged(&k, ts);
         }
-        fs::write(sync_dir.join("launcher.log"), b"small log").unwrap();
-        dirty.mark_dirty("launcher.log");
+        fs::write(sync_dir.join("cef.lock"), b"resident lock").unwrap();
+        dirty.mark_dirty("cef.lock");
+        dirty.record_deferred_locked(&crate::writeback::DirtyTracker::normalize("cef.lock"));
+        thread::sleep(crate::writeback::RETREAT_QUIESCENT_MIN_IDLE + Duration::from_millis(30));
         // Bypass the 15s backoff for unit test determinism.
         {
             let mut rm = ctrl.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -5059,6 +5144,76 @@ mod tests {
         assert!(matches!(out, EntrySwitchOutcome::AbortedByActivity { mode: EntryMode::Cold, .. }));
         assert_eq!(ctrl.mode(), EntryMode::Cold);
         assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::ColdUpdating);
+
+        let _ = fs::remove_dir(&entry_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_dogfood_probes_ping_pong_60s_and_retreat_io_profile() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_probes_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        fs::create_dir_all(&cold_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+        set_junction_target(&entry_dir, &sync_dir).unwrap();
+
+        let mut cfg = EntrySection::default();
+        cfg.default_mode = "hot".into();
+        cfg.smart_auto_hot = true;
+        cfg.retreat_write_mb = 48;
+        let dirty = DirtyTracker::new();
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fe = FetchEngine::new(
+            cold_dir.clone(),
+            1,
+            0,
+            access,
+            rules,
+            tbw,
+            false,
+        );
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            cfg,
+            Arc::clone(&dirty),
+            fe,
+            metrics,
+            None,
+            None,
+        );
+        ctrl.mode.store(EntryMode::Hot as u8, Ordering::Release);
+        ctrl.track_pid(std::process::id());
+        assert_eq!(ctrl.ping_pong_60s_count(), 0);
+
+        // Simulate 10s CFAPI read + 50 MiB hot write -> Hot -> Cold retreat (not yet ping-pong)
+        dirty.record_cfapi_read_bytes(12 * 1024 * 1024);
+        dirty.record_hot_write_bytes(50 * 1024 * 1024);
+        assert!(matches!(
+            ctrl.try_update_retreat().unwrap(),
+            EntrySwitchOutcome::Switched { mode: EntryMode::Cold, changed: true, .. }
+        ));
+        assert_eq!(ctrl.ping_pong_60s_count(), 0);
+
+        // Return Cold -> Hot within 60s -> triggers 60s ping-pong probe counter
+        assert!(ctrl.poll_update_retreat_with_settle(Duration::ZERO));
+        assert!(matches!(
+            ctrl.try_auto_return_hot().unwrap(),
+            EntrySwitchOutcome::Switched { mode: EntryMode::Hot, changed: true, .. }
+        ));
+        assert_eq!(ctrl.ping_pong_60s_count(), 1);
 
         let _ = fs::remove_dir(&entry_dir);
         let _ = fs::remove_dir_all(&base);

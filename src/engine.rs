@@ -615,9 +615,16 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         dirty_tracker.set_writeback_flushed_cb(Arc::new(move |rel_path, bytes| {
             ap_wb.record_writeback(rel_path, bytes);
         }));
+        dirty_tracker.set_cold_mode_flag(ctrl.defer_cold_watcher_flag());
+        let ec_stale = Arc::clone(&ctrl);
+        dirty_tracker.set_stale_cold_skip_cb(Arc::new(move |rel_path| {
+            ec_stale.record_cold_events(vec![(rel_path.to_string(), false)], false);
+        }));
         let ap_read = Arc::clone(ctrl.auto_passthrough());
-        fetch_engine_ref.set_read_hit_cb(Arc::new(move |rel_path| {
+        let dt_read = Arc::clone(&dirty_tracker);
+        fetch_engine_ref.set_read_hit_cb(Arc::new(move |rel_path, bytes| {
             ap_read.record_cfapi_read(rel_path);
+            dt_read.record_cfapi_read_bytes(bytes);
         }));
         ctrl.init_on_startup()?;
         Some(ctrl)

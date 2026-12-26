@@ -32,11 +32,19 @@ struct DirtyEntry {
     dirty_at: Instant,
     retry_count: u32,
     next_retry_at: Instant,
+    /// True only when `flusher_loop` observed a real `DeferredLocked` sharing violation
+    /// since the last modification (`mark_dirty` clears this back to `false`).
+    locked_deferred: bool,
 }
 
 const SELF_WRITE_SUPPRESS_TTL: Duration = Duration::from_secs(3);
 const WRITE_STORM_WINDOW: Duration = Duration::from_secs(10);
-pub const RETREAT_SMALL_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB
+/// Behavior-based retreat gate thresholds (zero extension hardcoding):
+/// A pending dirty file is tolerated across Hot -> Cold Update Retreat ONLY when it is
+/// (1) confirmed `DeferredLocked`, (2) quiescent (no new writes for >= 500 ms), and
+/// (3) a small companion file (< 5 MiB). Any actively growing, unlocked, or large file blocks retreat.
+pub const RETREAT_QUIESCENT_LOCK_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB
+pub const RETREAT_QUIESCENT_MIN_IDLE: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct WriteStormWindow {
@@ -156,6 +164,7 @@ pub struct DirtyTracker {
     pending_renames: Mutex<Vec<(String, String, Instant)>>,
     self_cold_writes: Mutex<SelfWriteSuppressor>,
     write_storm: Mutex<WriteStormWindow>,
+    read_window: Mutex<WriteStormWindow>,
     pub writebacks_completed: AtomicU64,
     pub writeback_errors: AtomicU64,
     pub writebacks_deferred_locked: AtomicU64,
@@ -165,8 +174,12 @@ pub struct DirtyTracker {
     pub deletes_propagated: AtomicU64,
     pub renames_propagated: AtomicU64,
     pub watcher_overflows: AtomicU64,
+    pub cold_stale_writes_observed: AtomicU64,
+    pub cold_stale_overwrites_skipped: AtomicU64,
     cold_health_cb: std::sync::OnceLock<Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>>,
     writeback_flushed_cb: std::sync::OnceLock<Arc<dyn Fn(&str, u64) + Send + Sync>>,
+    cold_mode_flag: std::sync::OnceLock<Arc<AtomicBool>>,
+    stale_cold_skip_cb: std::sync::OnceLock<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl DirtyTracker {
@@ -177,6 +190,7 @@ impl DirtyTracker {
             pending_renames: Mutex::new(Vec::new()),
             self_cold_writes: Mutex::new(SelfWriteSuppressor::default()),
             write_storm: Mutex::new(WriteStormWindow::default()),
+            read_window: Mutex::new(WriteStormWindow::default()),
             writebacks_completed: AtomicU64::new(0),
             writeback_errors: AtomicU64::new(0),
             writebacks_deferred_locked: AtomicU64::new(0),
@@ -186,8 +200,12 @@ impl DirtyTracker {
             deletes_propagated: AtomicU64::new(0),
             renames_propagated: AtomicU64::new(0),
             watcher_overflows: AtomicU64::new(0),
+            cold_stale_writes_observed: AtomicU64::new(0),
+            cold_stale_overwrites_skipped: AtomicU64::new(0),
             cold_health_cb: std::sync::OnceLock::new(),
             writeback_flushed_cb: std::sync::OnceLock::new(),
+            cold_mode_flag: std::sync::OnceLock::new(),
+            stale_cold_skip_cb: std::sync::OnceLock::new(),
         })
     }
 
@@ -200,6 +218,44 @@ impl DirtyTracker {
 
     pub fn set_writeback_flushed_cb(&self, cb: Arc<dyn Fn(&str, u64) + Send + Sync>) {
         let _ = self.writeback_flushed_cb.set(cb);
+    }
+
+    pub fn set_cold_mode_flag(&self, flag: Arc<AtomicBool>) {
+        let _ = self.cold_mode_flag.set(flag);
+    }
+
+    pub fn is_cold_mode(&self) -> bool {
+        self.cold_mode_flag
+            .get()
+            .map(|f| f.load(Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
+    pub fn set_stale_cold_skip_cb(&self, cb: Arc<dyn Fn(&str) + Send + Sync>) {
+        let _ = self.stale_cold_skip_cb.set(cb);
+    }
+
+    fn report_stale_cold_skip(&self, rel_path: &str) {
+        if let Some(cb) = self.stale_cold_skip_cb.get() {
+            cb(rel_path);
+        }
+    }
+
+    /// Record CFAPI hydration read bytes into a 10s sliding window for read-only
+    /// retreat I/O profile telemetry (`probe_retreat_io_profile`).
+    pub fn record_cfapi_read_bytes(&self, bytes: u64) {
+        self.read_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_bytes(bytes, Instant::now());
+    }
+
+    /// Total CFAPI hydration read bytes observed within the last 10 seconds.
+    pub fn cfapi_read_window_bytes(&self) -> u64 {
+        self.read_window
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_bytes(Instant::now())
     }
 
     fn report_writeback_flushed(&self, rel_path: &str, bytes_written: u64) {
@@ -246,26 +302,46 @@ impl DirtyTracker {
             .reset();
     }
 
-    /// Returns `true` when `rel_path` is a small `.log` file (`< 5 MiB`) inside `sync_root`,
-    /// which is allowed to stay open on `sync_root` during Phase 12 Update Retreat.
-    pub fn is_small_log_file(sync_root: &Path, rel_path: &str) -> bool {
-        let lower = rel_path.to_ascii_lowercase();
-        if !lower.ends_with(".log") {
+    /// Pure behavior-based check (zero filename/extension hardcoding):
+    /// Returns `true` when `entry` is a small (`< 5 MiB`), quiescent (no writes for >= `min_idle`),
+    /// confirmed `DeferredLocked` companion handle (such as a launcher's resident lock/log handle)
+    /// that should not stall an Update Retreat.
+    fn is_quiescent_locked_companion(
+        sync_root: &Path,
+        entry: &DirtyEntry,
+        now: Instant,
+        min_idle: Duration,
+    ) -> bool {
+        if !entry.locked_deferred {
             return false;
         }
-        match fs::metadata(sync_root.join(rel_path)) {
-            Ok(m) => m.is_file() && m.len() < RETREAT_SMALL_LOG_MAX_BYTES,
+        if now.duration_since(entry.dirty_at) < min_idle {
+            return false;
+        }
+        match fs::metadata(sync_root.join(&entry.orig_rel)) {
+            Ok(m) => m.is_file() && m.len() < RETREAT_QUIESCENT_LOCK_MAX_BYTES,
             Err(_) => false,
         }
     }
 
-    /// Count of pending dirty/delete/rename operations excluding small open `.log` files (`< 5 MiB`).
-    pub fn non_log_pending_count(&self, sync_root: &Path) -> usize {
+    /// Count of pending dirty/delete/rename operations that MUST block an Update Retreat:
+    /// all pending deletes/renames plus any dirty file that is NOT a small, quiescent,
+    /// confirmed-locked companion handle.
+    pub fn retreat_blocking_pending_count(&self, sync_root: &Path) -> usize {
+        self.retreat_blocking_pending_count_with_idle(sync_root, RETREAT_QUIESCENT_MIN_IDLE)
+    }
+
+    pub fn retreat_blocking_pending_count_with_idle(
+        &self,
+        sync_root: &Path,
+        min_idle: Duration,
+    ) -> usize {
+        let now = Instant::now();
         let d = {
             let guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .values()
-                .filter(|e| !Self::is_small_log_file(sync_root, &e.orig_rel))
+                .filter(|e| !Self::is_quiescent_locked_companion(sync_root, e, now, min_idle))
                 .count()
         };
         let del = self
@@ -281,17 +357,25 @@ impl DirtyTracker {
         d + del + ren
     }
 
-    /// Sample up to `limit` non-log pending paths for diagnostic logging when Update Retreat is blocked.
-    pub fn sample_non_log_pending_paths(&self, sync_root: &Path, limit: usize) -> Vec<String> {
+    /// Sample up to `limit` retreat-blocking pending paths for diagnostic logging.
+    pub fn sample_retreat_blocking_paths(&self, sync_root: &Path, limit: usize) -> Vec<String> {
         if limit == 0 {
             return Vec::new();
         }
+        let now = Instant::now();
         let mut out = Vec::with_capacity(limit);
         {
             let guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let mut items: Vec<&str> = guard
                 .values()
-                .filter(|e| !Self::is_small_log_file(sync_root, &e.orig_rel))
+                .filter(|e| {
+                    !Self::is_quiescent_locked_companion(
+                        sync_root,
+                        e,
+                        now,
+                        RETREAT_QUIESCENT_MIN_IDLE,
+                    )
+                })
                 .map(|e| e.orig_rel.as_str())
                 .collect();
             items.sort_unstable();
@@ -364,6 +448,7 @@ impl DirtyTracker {
         if let Some(existing) = guard.get_mut(&key) {
             existing.orig_rel = orig_rel;
             existing.dirty_at = now;
+            existing.locked_deferred = false;
         } else {
             guard.insert(
                 key,
@@ -372,6 +457,7 @@ impl DirtyTracker {
                     dirty_at: now,
                     retry_count: 0,
                     next_retry_at: now,
+                    locked_deferred: false,
                 },
             );
         }
@@ -567,11 +653,26 @@ impl DirtyTracker {
         }
     }
 
-    /// Apply exponential backoff (2s -> 4s -> 8s -> 16s -> 32s -> 60s cap) when a file is locked.
-    /// Returns the new retry_count so callers can throttle logging.
+    /// Record a real `DeferredLocked` sharing violation for `norm_key` and apply exponential backoff.
+    pub fn record_deferred_locked(&self, norm_key: &str) -> u32 {
+        let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(norm_key) {
+            entry.locked_deferred = true;
+            entry.retry_count = entry.retry_count.saturating_add(1);
+            let secs = (1u64 << entry.retry_count.min(6)).min(60);
+            entry.next_retry_at = Instant::now() + Duration::from_secs(secs);
+            entry.retry_count
+        } else {
+            0
+        }
+    }
+
+    /// Apply exponential backoff (2s -> 4s -> 8s -> 16s -> 32s -> 60s cap) on retryable I/O errors.
+    /// Explicitly clears `locked_deferred` so an I/O error is never misclassified as a quiescent lock.
     pub fn record_retry_backoff(&self, norm_key: &str) -> u32 {
         let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get_mut(norm_key) {
+            entry.locked_deferred = false;
             entry.retry_count = entry.retry_count.saturating_add(1);
             let secs = (1u64 << entry.retry_count.min(6)).min(60);
             entry.next_retry_at = Instant::now() + Duration::from_secs(secs);
@@ -1126,6 +1227,37 @@ fn drain_and_classify_raw_events(
                     || sync_diverged_from_cold(&meta, &cold_store.join(rel_name));
                 if dirty {
                     tracker.record_hot_dirty_size(rel_name, meta.len());
+                    if tracker.is_cold_mode() {
+                        let observed = tracker
+                            .cold_stale_writes_observed
+                            .fetch_add(1, Ordering::Relaxed)
+                            + 1;
+                        let ext = Path::new(rel_name)
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        let cold_exists = cold_store.join(rel_name).exists();
+                        crate::logging::record_event(
+                            "probe_cold_stale_ssd_write",
+                            serde_json::json!({
+                                "rel_path": rel_name,
+                                "ext": ext,
+                                "size_bytes": meta.len(),
+                                "cold_exists": cold_exists,
+                                "observed_total": observed,
+                            }),
+                        );
+                        crate::tc_log_dedup!(
+                            crate::logging::LogLevel::Info,
+                            "PROBE",
+                            &format!("cold_stale_ssd_write:{}", DirtyTracker::normalize(rel_name)),
+                            "Cold-mode residual SSD write observed: {} (ext=.{}, {} B, cold_exists={})",
+                            rel_name,
+                            ext,
+                            meta.len(),
+                            cold_exists
+                        );
+                    }
                     return true;
                 }
             }
@@ -1184,6 +1316,7 @@ fn process_pending_ops(
         .map(|cb| cb as &dyn Fn(Option<&str>) -> bool);
     for (norm_key, orig_rel, ts) in ready {
         tracker.record_self_cold_write(&orig_rel);
+        let is_cold = tracker.is_cold_mode();
         match flush_one_file_with_buf(
             sync_root,
             cold_store,
@@ -1191,6 +1324,7 @@ fn process_pending_ops(
             verbose,
             inv_ref,
             copy_buf,
+            is_cold,
         ) {
             Ok(FlushOutcome::Flushed(bytes_written)) => {
                 tracker.record_self_cold_write(&orig_rel);
@@ -1207,11 +1341,33 @@ fn process_pending_ops(
                     let _ = cb(Some(&orig_rel));
                 }
             }
+            Ok(FlushOutcome::SkippedStaleCold) => {
+                tracker.clear_if_unchanged(&norm_key, ts);
+                let skipped_total = tracker
+                    .cold_stale_overwrites_skipped
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                tracker.report_stale_cold_skip(&orig_rel);
+                crate::logging::record_event(
+                    "writeback_stale_cold_skipped",
+                    serde_json::json!({
+                        "rel_path": &orig_rel,
+                        "cold_mode": is_cold,
+                        "skipped_total": skipped_total,
+                    }),
+                );
+                crate::tc_info!(
+                    "WRITEBACK",
+                    "skipped stale SSD overwrite of newer cold file (marked for alignment): {} (cold_mode={})",
+                    orig_rel,
+                    is_cold
+                );
+            }
             Ok(FlushOutcome::DeferredLocked) => {
                 tracker
                     .writebacks_deferred_locked
                     .fetch_add(1, Ordering::Relaxed);
-                let retries = tracker.record_retry_backoff(&norm_key);
+                let retries = tracker.record_deferred_locked(&norm_key);
                 // Local app lock (ERROR_SHARING_VIOLATION) is normal while a game/app holds
                 // its log open; do NOT pollute wb_errors or cold_store_health.
                 if retries == 1 || retries % 20 == 0 {
@@ -1591,6 +1747,10 @@ pub enum FlushOutcome {
     Flushed(u64),
     ModifiedDuringFlush(u64),
     DeferredLocked,
+    /// Skipped overwriting `cold_store` because `cold_store` already holds a strictly newer copy
+    /// (during Cold mode or for a tolerated small `.log`); caller clears dirty state and schedules
+    /// alignment so the stale SSD copy is refreshed from `cold_store`.
+    SkippedStaleCold,
 }
 
 fn is_sharing_violation_err(err: &anyhow::Error) -> bool {
@@ -1620,6 +1780,25 @@ pub fn flush_one_file(
     flush_one_file_with_invalidate(sync_root, cold_store, rel_path, verbose, None)
 }
 
+pub fn flush_one_file_with_mode(
+    sync_root: &Path,
+    cold_store: &Path,
+    rel_path: &str,
+    verbose: bool,
+    is_cold_mode: bool,
+) -> Result<FlushOutcome> {
+    let mut buf = vec![0u8; 256 * 1024];
+    flush_one_file_with_buf(
+        sync_root,
+        cold_store,
+        rel_path,
+        verbose,
+        None,
+        &mut buf,
+        is_cold_mode,
+    )
+}
+
 pub fn flush_one_file_with_invalidate(
     sync_root: &Path,
     cold_store: &Path,
@@ -1635,6 +1814,7 @@ pub fn flush_one_file_with_invalidate(
         verbose,
         on_cold_change,
         &mut buf,
+        false,
     )
 }
 
@@ -1645,6 +1825,7 @@ fn flush_one_file_with_buf(
     _verbose: bool,
     on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
     buf: &mut [u8],
+    is_cold_mode: bool,
 ) -> Result<FlushOutcome> {
     let sync_path = sync_root.join(rel_path);
     if !sync_path.exists() {
@@ -1695,19 +1876,27 @@ fn flush_one_file_with_buf(
     };
 
     let cold_path = cold_store.join(rel_path);
-    // Phase 12 Hardening 3 (4x3 Matrix 3B-After): if a small (< 5 MiB) .log file tolerated
-    // across an Update Retreat flushes late while cold_store already holds a strictly newer
-    // copy (> 1s newer mtime), skip overwriting the newer cold log.
-    if DirtyTracker::is_small_log_file(sync_root, rel_path) {
+    // Universal Cold-mode stale-overwrite guard (zero extension hardcoding):
+    // during Cold mode, if cold_store already holds a strictly newer copy (> 1s newer mtime),
+    // skip overwriting cold_store and best-effort clear the stale SSD file's NOT_IN_SYNC state
+    // so crash recovery does not re-queue it while Cold->Hot alignment refreshes it from cold_store.
+    if is_cold_mode {
         if let (Some(sync_mt), Ok(cold_meta)) = (pre_mtime_sys, fs::metadata(&cold_path)) {
             if let Ok(cold_mt) = cold_meta.modified() {
                 if cold_mt > sync_mt + Duration::from_secs(1) {
+                    drop(src);
+                    if existing_id.is_some() {
+                        let _ = set_in_sync_with_usn(&sync_path, true, pre_usn);
+                    } else {
+                        let _ = convert_to_in_sync_placeholder(&sync_path, rel_path);
+                    }
                     crate::tc_debug!(
                         "WRITEBACK",
-                        "skipping stale small .log flush for {} (cold_store mtime is newer)",
-                        rel_path
+                        "skipping stale flush for {} (cold_store mtime is newer, cold_mode={})",
+                        rel_path,
+                        is_cold_mode
                     );
-                    return Ok(FlushOutcome::Flushed(0));
+                    return Ok(FlushOutcome::SkippedStaleCold);
                 }
             }
         }
@@ -2014,7 +2203,7 @@ mod tests {
     }
 
     #[test]
-    fn test_phase12_write_storm_window_and_non_log_pending() {
+    fn test_phase12_write_storm_window_and_behavior_retreat_gate() {
         let base = std::env::temp_dir().join(format!(
             "tidecache_phase12_wb_test_{}",
             std::process::id()
@@ -2034,26 +2223,64 @@ mod tests {
         tracker.reset_hot_write_window();
         assert_eq!(tracker.hot_write_window_bytes(), 0);
 
-        // Small .log (< 5 MiB) is allowed during Update Retreat; large .log and .tmp are NOT.
-        let small_log = base.join("launcher.log");
-        fs::write(&small_log, vec![b'a'; 1024]).unwrap();
-        let tmp_file = base.join("patch.tmp");
-        fs::write(&tmp_file, vec![b'b'; 1024]).unwrap();
-        let big_log = base.join("huge.log");
-        fs::write(&big_log, vec![b'c'; (RETREAT_SMALL_LOG_MAX_BYTES + 1024) as usize]).unwrap();
+        // Behavior-based gate (zero extension hardcoding):
+        // 1. Small companion handle (even `.lock`, not `.log`) blocks while unlocked,
+        //    and is tolerated ONLY once confirmed DeferredLocked + quiescent.
+        let companion_lock = base.join("cef.lock");
+        let active_log = base.join("wal.log");
+        let large_tmp = base.join("patch.tmp");
+        fs::write(&companion_lock, vec![b'a'; 64 * 1024]).unwrap();
+        fs::write(&active_log, vec![b'b'; 128 * 1024]).unwrap();
+        fs::write(
+            &large_tmp,
+            vec![b'c'; (RETREAT_QUIESCENT_LOCK_MAX_BYTES + 1024) as usize],
+        )
+        .unwrap();
 
-        tracker.mark_dirty("launcher.log");
-        assert_eq!(tracker.non_log_pending_count(&base), 0);
+        tracker.mark_dirty("cef.lock");
+        // Not yet DeferredLocked -> MUST block retreat
+        assert_eq!(
+            tracker.retreat_blocking_pending_count_with_idle(&base, Duration::ZERO),
+            1
+        );
+        // Confirmed DeferredLocked + quiescent -> tolerated regardless of extension
+        tracker.record_deferred_locked(&DirtyTracker::normalize("cef.lock"));
+        assert_eq!(
+            tracker.retreat_blocking_pending_count_with_idle(&base, Duration::ZERO),
+            0
+        );
+        // Still blocks if min_idle has not elapsed (actively written within window)
+        assert_eq!(
+            tracker.retreat_blocking_pending_count_with_idle(&base, Duration::from_secs(60)),
+            1
+        );
+
+        // 2. Even a small `.log` that receives fresh writes clears locked_deferred -> MUST block
+        tracker.mark_dirty("wal.log");
+        tracker.record_deferred_locked(&DirtyTracker::normalize("wal.log"));
+        assert_eq!(
+            tracker.retreat_blocking_pending_count_with_idle(&base, Duration::ZERO),
+            0
+        );
+        tracker.mark_dirty("wal.log");
+        assert_eq!(
+            tracker.retreat_blocking_pending_count_with_idle(&base, Duration::ZERO),
+            1
+        );
+
+        // 3. Large locked file (>= 5 MiB) MUST always block even if DeferredLocked & quiescent
         tracker.mark_dirty("patch.tmp");
-        assert_eq!(tracker.non_log_pending_count(&base), 1);
-        tracker.mark_dirty("huge.log");
-        assert_eq!(tracker.non_log_pending_count(&base), 2);
+        tracker.record_deferred_locked(&DirtyTracker::normalize("patch.tmp"));
+        assert_eq!(
+            tracker.retreat_blocking_pending_count_with_idle(&base, Duration::ZERO),
+            2
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn test_phase12_small_log_stale_flush_does_not_overwrite_newer_cold_log() {
+    fn test_phase12_cold_mode_stale_log_does_not_overwrite_newer_cold_log() {
         let base = std::env::temp_dir().join(format!(
             "tidecache_phase12_log_guard_test_{}",
             std::process::id()
@@ -2078,9 +2305,76 @@ mod tests {
             .set_modified(older)
             .unwrap();
 
-        let out = flush_one_file(&sync_dir, &cold_dir, "launcher.log", false).unwrap();
-        assert_eq!(out, FlushOutcome::Flushed(0));
+        let out = flush_one_file_with_mode(&sync_dir, &cold_dir, "launcher.log", false, true).unwrap();
+        assert_eq!(out, FlushOutcome::SkippedStaleCold);
         assert_eq!(fs::read(&cold_log).unwrap(), b"newer cold log");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cold_mode_stale_overwrite_guard_covers_non_log_files_and_triggers_reconcile_cb() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_cold_stale_all_files_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let sync_dir = base.join("sync");
+        let cold_dir = base.join("cold");
+        fs::create_dir_all(&sync_dir).unwrap();
+        fs::create_dir_all(&cold_dir).unwrap();
+
+        let sync_save = sync_dir.join("manifest.json");
+        let cold_save = cold_dir.join("manifest.json");
+        fs::write(&sync_save, b"{\"ver\":1}").unwrap();
+        fs::write(&cold_save, b"{\"ver\":2}").unwrap();
+
+        let now = std::time::SystemTime::now();
+        let older = now - Duration::from_secs(10);
+        File::options()
+            .write(true)
+            .open(&sync_save)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+
+        // In Cold mode, stale non-.log SSD file must NOT overwrite newer cold_store file.
+        let out_cold =
+            flush_one_file_with_mode(&sync_dir, &cold_dir, "manifest.json", false, true).unwrap();
+        assert_eq!(out_cold, FlushOutcome::SkippedStaleCold);
+        assert_eq!(fs::read(&cold_save).unwrap(), b"{\"ver\":2}");
+
+        // Verify process_pending_ops clears dirty state, increments counter, and notifies alignment callback.
+        let tracker = DirtyTracker::new();
+        let cold_flag = Arc::new(AtomicBool::new(true));
+        tracker.set_cold_mode_flag(cold_flag);
+        let marked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let marked_cb = Arc::clone(&marked);
+        tracker.set_stale_cold_skip_cb(Arc::new(move |rel| {
+            marked_cb.lock().unwrap().push(rel.to_string());
+        }));
+        tracker.mark_dirty("manifest.json");
+        let mut copy_buf = vec![0u8; 64 * 1024];
+        process_pending_ops(
+            &sync_dir,
+            &cold_dir,
+            &tracker,
+            Duration::from_millis(0),
+            true,
+            false,
+            &None,
+            &None,
+            &mut copy_buf,
+        );
+        assert_eq!(tracker.pending_len(), 0);
+        assert_eq!(tracker.cold_stale_overwrites_skipped.load(Ordering::Relaxed), 1);
+        assert_eq!(marked.lock().unwrap().as_slice(), &["manifest.json"]);
+        assert_eq!(fs::read(&cold_save).unwrap(), b"{\"ver\":2}");
+
+        // Verify 10s CFAPI read window telemetry helper.
+        tracker.record_cfapi_read_bytes(1024 * 1024);
+        tracker.record_cfapi_read_bytes(512 * 1024);
+        assert_eq!(tracker.cfapi_read_window_bytes(), 1536 * 1024);
 
         let _ = fs::remove_dir_all(&base);
     }
