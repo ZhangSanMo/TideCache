@@ -378,6 +378,21 @@ impl StatusProvider for EngineStatusProvider {
                 .entry_controller
                 .as_ref()
                 .and_then(|e| e.telemetry_snapshot().last_trigger),
+            smart_auto_hot: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.smart_auto_hot())
+                .unwrap_or(false),
+            update_retreat_state: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.update_retreat_state().as_str().to_string())
+                .unwrap_or_default(),
+            auto_passthrough_dirs: self
+                .entry_controller
+                .as_ref()
+                .map(|e| e.auto_passthrough_dirs())
+                .unwrap_or_default(),
         }
     }
 }
@@ -579,7 +594,12 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         } else {
             None
         };
-        let ctrl = EntryController::new(
+        let auto_pt_state = if args.enable_file_logging {
+            Some(crate::auto_passthrough::default_auto_passthrough_state_file())
+        } else {
+            None
+        };
+        let ctrl = EntryController::new_with_auto_passthrough_file(
             ep.clone(),
             cold_store.clone(),
             sync_root.clone(),
@@ -589,7 +609,16 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             Arc::clone(&metrics),
             wb_service.as_ref().map(|w| w.flush_handle()),
             usn_state,
+            auto_pt_state,
         );
+        let ap_wb = Arc::clone(ctrl.auto_passthrough());
+        dirty_tracker.set_writeback_flushed_cb(Arc::new(move |rel_path, bytes| {
+            ap_wb.record_writeback(rel_path, bytes);
+        }));
+        let ap_read = Arc::clone(ctrl.auto_passthrough());
+        fetch_engine_ref.set_read_hit_cb(Arc::new(move |rel_path| {
+            ap_read.record_cfapi_read(rel_path);
+        }));
         ctrl.init_on_startup()?;
         Some(ctrl)
     } else {

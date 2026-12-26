@@ -1397,6 +1397,182 @@ enable_file_logging = false
     Ok("hard-kill in Hot mode: new + existing dirty rescued SHA-256 exact, Hot->Cold self-healed, post-reconcile .tmp isolated".to_string())
 }
 
+/// Gate 10: Phase 12 Smart Auto-Switch, Safe Update Retreat (locked .tmp guard + small .log tolerance),
+/// Path A Auto-Return Hot, and Phase 12B Auto-Passthrough Junction activation + one-click revoke.
+fn gate10_phase12_smart_auto_switch(
+    cold_dir: &Path,
+    entry_dir: &Path,
+    sync_dir: &Path,
+) -> Result<String> {
+    prepare_fresh_sandbox(cold_dir, entry_dir, sync_dir)?;
+    fs::create_dir_all(cold_dir.join("Logs\\Patch"))?;
+    fs::write(cold_dir.join("base.txt"), b"phase12_gate10")?;
+    register_sync_root(sync_dir)?;
+
+    let mut cfg = make_base_config(entry_dir, cold_dir, sync_dir);
+    cfg.entry.smart_auto_hot = true;
+    cfg.entry.retreat_write_mb = 4;
+    cfg.entry.auto_passthrough_threshold_mb = 4;
+    cfg.entry.auto_cold_delay_secs = 2;
+
+    let (shutdown, _ready, disc, handle) = start_engine(cfg)?;
+    let res: Result<String> = (|| {
+        let s0 = get_status(&disc)?;
+        if s0.entry_mode != "cold" || !s0.smart_auto_hot {
+            bail!(
+                "expected initial cold + smart_auto_hot=true, got mode={} smart={}",
+                s0.entry_mode,
+                s0.smart_auto_hot
+            );
+        }
+
+        // 1. Track current PID & Auto-Hot.
+        let pid = std::process::id();
+        let (c_trk, b_trk) = send_ipc_request(
+            &disc,
+            "POST",
+            &format!("/api/actions/track-pid?pid={}&auto_hot=true", pid),
+        )?;
+        if c_trk != 200 {
+            bail!("track-pid failed HTTP {}: {}", c_trk, b_trk);
+        }
+        let s1 = get_status(&disc)?;
+        if s1.entry_mode != "hot" {
+            bail!("expected hot after track-pid auto_hot, got {}", s1.entry_mode);
+        }
+
+        // 2. Exclusive-locked .tmp blocks Update Retreat even under a 5 MiB write burst.
+        let tmp_handle = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(entry_dir.join("patch.tmp"))
+            .context("open patch.tmp")?;
+        fs::create_dir_all(entry_dir.join("Logs\\Patch"))
+            .context("create_dir_all Logs\\Patch in entry")?;
+        let chunk1 = pattern_bytes(5 * 1024 * 1024, 0x3A);
+        let chunk1_hash = sha256_bytes(&chunk1);
+        fs::write(entry_dir.join("Logs\\Patch\\chunk1.bin"), &chunk1)
+            .context("write chunk1.bin")?;
+        // Wait past the 3.5s retreat drain timeout + poll interval so try_update_retreat
+        // genuinely hits BlockedByLockedNonLog and enters its 15s retry backoff.
+        thread::sleep(Duration::from_millis(5000));
+        let s_blk = get_status(&disc)?;
+        if s_blk.entry_mode != "hot" || !s_blk.update_retreat_state.is_empty() {
+            bail!(
+                "expected locked patch.tmp to block Update Retreat, but mode={} retreat={}",
+                s_blk.entry_mode,
+                s_blk.update_retreat_state
+            );
+        }
+        drop(tmp_handle);
+
+        // 3. Keep an exclusive-locked small (< 5 MiB) .log open; after the 15s backoff expires,
+        //    a fresh 5 MiB burst triggers safe Update Retreat -> ColdUpdating!
+        let log_handle = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(entry_dir.join("launcher.log"))
+            .context("open launcher.log")?;
+        // Wait for the 15s backoff from the blocked retreat to clear, then emit a fresh 5 MiB burst.
+        thread::sleep(Duration::from_secs(16));
+        let chunk2 = pattern_bytes(5 * 1024 * 1024, 0x7C);
+        let chunk2_hash = sha256_bytes(&chunk2);
+        fs::write(entry_dir.join("Logs\\Patch\\chunk2.bin"), &chunk2)
+            .context("write chunk2.bin")?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut retreated = false;
+        while Instant::now() < deadline {
+            let st = get_status(&disc)?;
+            if st.entry_mode == "cold" && st.update_retreat_state == "cold_updating" {
+                retreated = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+        if !retreated {
+            let st = get_status(&disc)?;
+            bail!(
+                "Update Retreat did not enter cold_updating (mode={}, retreat={}, dirty={})",
+                st.entry_mode,
+                st.update_retreat_state,
+                st.dirty_pending
+            );
+        }
+        drop(log_handle);
+        if sha256_file(&cold_dir.join("Logs\\Patch\\chunk1.bin"))
+            .context("sha256 cold chunk1.bin")? != chunk1_hash
+            || sha256_file(&cold_dir.join("Logs\\Patch\\chunk2.bin"))
+                .context("sha256 cold chunk2.bin")? != chunk2_hash
+        {
+            bail!("cold_store SHA-256 mismatch after Update Retreat flush");
+        }
+
+        // 4. Path A: Cold quiet 8s with live tracked PID -> automatic return Hot.
+        let ret_deadline = Instant::now() + Duration::from_secs(16);
+        let mut returned_hot = false;
+        while Instant::now() < ret_deadline {
+            let st = get_status(&disc)?;
+            if st.entry_mode == "hot" && st.update_retreat_state.is_empty() {
+                returned_hot = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(400));
+        }
+        if !returned_hot {
+            let st = get_status(&disc)?;
+            bail!(
+                "Path A auto-return Hot did not complete (mode={}, retreat={})",
+                st.entry_mode,
+                st.update_retreat_state
+            );
+        }
+
+        // 5. Phase 12B: Cold transition activates Logs\Patch NTFS Junction, then one-click revoke removes it safely.
+        let (c_mc, b_mc) = send_ipc_request(&disc, "POST", "/api/actions/set-mode?policy=manual_cold&force=true")?;
+        if c_mc != 200 {
+            bail!("manual_cold failed HTTP {}: {}", c_mc, b_mc);
+        }
+        let s_cold = get_status(&disc)?;
+        if !s_cold.auto_passthrough_dirs.iter().any(|d| d.eq_ignore_ascii_case("Logs\\Patch")) {
+            bail!(
+                "expected Logs\\Patch in auto_passthrough_dirs, got {:?}",
+                s_cold.auto_passthrough_dirs
+            );
+        }
+        if !crate::entry::is_reparse_point(&sync_dir.join("Logs\\Patch")) {
+            bail!("sync_dir\\Logs\\Patch is not an NTFS Junction reparse point");
+        }
+        let (c_rev, b_rev) = send_ipc_post_json(
+            &disc,
+            "/api/actions/remove-auto-passthrough",
+            r#"{"dir":"Logs\\Patch"}"#,
+        )?;
+        if c_rev != 200 {
+            bail!("remove-auto-passthrough failed HTTP {}: {}", c_rev, b_rev);
+        }
+        let s_rev = get_status(&disc)?;
+        if !s_rev.auto_passthrough_dirs.is_empty() {
+            bail!("auto_passthrough_dirs not empty after revoke: {:?}", s_rev.auto_passthrough_dirs);
+        }
+        if crate::entry::is_reparse_point(&sync_dir.join("Logs\\Patch")) {
+            bail!("sync_dir\\Logs\\Patch still a reparse point after revoke");
+        }
+        if sha256_file(&cold_dir.join("Logs\\Patch\\chunk1.bin"))? != chunk1_hash {
+            bail!("cold_store file damaged after auto-passthrough revoke");
+        }
+
+        Ok("locked .tmp blocked retreat -> small .log tolerated & retreated to cold_updating (SHA-256 exact) -> Path A returned Hot -> Logs\\Patch auto-passthrough Junction activated & one-click revoked cleanly".to_string())
+    })();
+
+    let _ = stop_engine(&shutdown, handle);
+    let _ = unregister_sync_root(sync_dir);
+    res
+}
+
 pub fn run_scenario_test(
     hdd_sandbox: &Path,
     ssd_sync_root: &Path,
@@ -1428,6 +1604,7 @@ pub fn run_scenario_test(
         (6, "File Truncate (128K->4K->0B) & Cold Truncate", gate6_truncate_and_zero_byte_lifecycle),
         (7, "USN Sync Alignment & Orphan .tidecache.tmp Isolation", gate7_usn_sync_and_orphan_tmp_isolation),
         (9, "Hard-Kill (TerminateProcess) Hot+Dirty+Tmp Crash Recovery", gate9_hard_kill_hot_dirty_and_tmp_recovery),
+        (10, "Phase 12 Smart Auto-Switch, Update Retreat & Auto-Passthrough", gate10_phase12_smart_auto_switch),
     ];
 
     let mut passed = 0usize;

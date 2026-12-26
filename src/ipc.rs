@@ -196,6 +196,12 @@ pub struct StatusSnapshot {
     pub entry_last_switch_error: Option<String>,
     #[serde(default)]
     pub entry_blocked_items: Vec<String>,
+    #[serde(default)]
+    pub smart_auto_hot: bool,
+    #[serde(default)]
+    pub update_retreat_state: String,
+    #[serde(default)]
+    pub auto_passthrough_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -979,6 +985,63 @@ fn handle_connection(
             );
             write_json(&mut stream, 200, "OK", &body);
         }
+        ("POST", "/api/actions/remove-auto-passthrough") => {
+            #[derive(Deserialize, Default)]
+            struct RemoveAutoPtReq {
+                #[serde(default)]
+                dir: String,
+            }
+            let parsed_body: RemoveAutoPtReq = if !body_str.trim().is_empty() {
+                serde_json::from_str(body_str.trim()).unwrap_or_default()
+            } else {
+                RemoveAutoPtReq::default()
+            };
+            let dir = if !parsed_body.dir.trim().is_empty() {
+                parsed_body.dir
+            } else {
+                parse_query_param(query, "dir").unwrap_or_default()
+            };
+            let dir = dir.trim().to_string();
+            if dir.is_empty() {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    r#"{"accepted":false,"action":"remove-auto-passthrough","error":"dir is required"}"#,
+                );
+                return;
+            }
+            let Some(ctrl) = entry else {
+                write_json(
+                    &mut stream,
+                    409,
+                    "Conflict",
+                    r#"{"accepted":false,"action":"remove-auto-passthrough","error":"entry_path is not configured on this instance"}"#,
+                );
+                return;
+            };
+            match ctrl.remove_auto_passthrough(&dir) {
+                Ok(removed) => {
+                    let dirs_json = serde_json::to_string(&ctrl.auto_passthrough_dirs())
+                        .unwrap_or_else(|_| "[]".into());
+                    let dir_json = serde_json::to_string(&dir).unwrap_or_else(|_| "\"\"".into());
+                    let body = format!(
+                        r#"{{"accepted":true,"action":"remove-auto-passthrough","dir":{},"removed":{},"auto_passthrough_dirs":{}}}"#,
+                        dir_json, removed, dirs_json
+                    );
+                    write_json(&mut stream, 200, "OK", &body);
+                }
+                Err(e) => {
+                    let msg = serde_json::to_string(&format!("{:#}", e))
+                        .unwrap_or_else(|_| "\"error\"".into());
+                    let body = format!(
+                        r#"{{"accepted":false,"action":"remove-auto-passthrough","error":{}}}"#,
+                        msg
+                    );
+                    write_json(&mut stream, 500, "Internal Server Error", &body);
+                }
+            }
+        }
         ("POST", "/api/actions/restart") => {
             if metrics.trigger_restart() {
                 write_json(
@@ -1198,6 +1261,9 @@ mod tests {
                 entry_switch_seq: 0,
                 entry_last_switch_error: None,
                 entry_blocked_items: vec![],
+                smart_auto_hot: false,
+                update_retreat_state: String::new(),
+                auto_passthrough_dirs: vec![],
             }
         }
     }
@@ -1546,6 +1612,105 @@ mod tests {
         assert!(!st3.entry_dirty_blocked);
         assert!(st3.entry_last_switch_error.is_none());
         assert!(st3.entry_blocked_items.is_empty());
+
+        srv.stop();
+        let _ = std::fs::remove_dir(&entry_dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_ipc_remove_auto_passthrough_and_phase12_status_fields() {
+        struct Phase12Provider {
+            ctrl: Arc<EntryController>,
+        }
+        impl StatusProvider for Phase12Provider {
+            fn snapshot(&self) -> StatusSnapshot {
+                let mut snap = DummyProvider.snapshot();
+                snap.smart_auto_hot = self.ctrl.smart_auto_hot();
+                snap.update_retreat_state = self.ctrl.update_retreat_state().as_str().to_string();
+                snap.auto_passthrough_dirs = self.ctrl.auto_passthrough_dirs();
+                snap
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_ipc_phase12_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        std::fs::create_dir_all(cold_dir.join("Logs")).unwrap();
+        std::fs::create_dir_all(sync_dir.join("Logs")).unwrap();
+        std::fs::write(cold_dir.join("Logs\\app.bin"), b"keep").unwrap();
+
+        let dirty = crate::writeback::DirtyTracker::new();
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let access = Arc::new(crate::eviction::AccessTracker::new(0));
+        let rules = Arc::new(crate::rules::SharedRules::new(
+            crate::rules::RuleEngine::empty(),
+        ));
+        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let fetch = crate::fetch_engine::FetchEngine::new(
+            cold_dir.clone(),
+            1,
+            0,
+            access,
+            rules,
+            tbw,
+            false,
+        );
+        let mut cfg = crate::config::EntrySection::default();
+        cfg.auto_passthrough_threshold_mb = 1;
+        let ctrl = EntryController::new(
+            entry_dir.clone(),
+            cold_dir.clone(),
+            sync_dir.clone(),
+            cfg,
+            Arc::clone(&dirty),
+            fetch,
+            Arc::clone(&metrics),
+            None,
+            None,
+        );
+        ctrl.init_on_startup().unwrap();
+        ctrl.auto_passthrough()
+            .record_writeback("Logs\\app.bin", 2 * 1024 * 1024);
+        let _ = ctrl.set_policy(crate::entry::EntryControlPolicy::ManualHot, false);
+        let _ = ctrl.set_policy(crate::entry::EntryControlPolicy::ManualCold, false);
+
+        let srv = IpcServer::start_with_entry(
+            sync_dir.clone(),
+            cold_dir.clone(),
+            Arc::clone(&metrics),
+            None,
+            Arc::new(Phase12Provider {
+                ctrl: Arc::clone(&ctrl),
+            }),
+            Some(Arc::clone(&ctrl)),
+            false,
+        )
+        .unwrap();
+
+        let (c0, b0) = send_ipc_request(&srv.discovery, "GET", "/api/status").unwrap();
+        assert_eq!(c0, 200);
+        let s0: StatusSnapshot = serde_json::from_str(&b0).unwrap();
+        assert!(s0.smart_auto_hot);
+        assert_eq!(s0.auto_passthrough_dirs, vec!["Logs".to_string()]);
+
+        let (c1, b1) = send_ipc_post_json(
+            &srv.discovery,
+            "/api/actions/remove-auto-passthrough",
+            r#"{"dir":"Logs"}"#,
+        )
+        .unwrap();
+        assert_eq!(c1, 200);
+        let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+        assert_eq!(v1["accepted"], true);
+        assert_eq!(v1["removed"], true);
+        assert!(ctrl.auto_passthrough_dirs().is_empty());
+        assert_eq!(std::fs::read(cold_dir.join("Logs\\app.bin")).unwrap(), b"keep");
 
         srv.stop();
         let _ = std::fs::remove_dir(&entry_dir);

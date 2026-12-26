@@ -189,6 +189,18 @@ impl Default for MountSection {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_retreat_write_mb() -> u64 {
+    48
+}
+
+fn default_auto_passthrough_threshold_mb() -> u64 {
+    256
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EntrySection {
@@ -196,6 +208,16 @@ pub struct EntrySection {
     pub default_mode: String,
     /// Auto-switch Cold -> Hot when any GUI process inside `entry_path` or `cold_store` creates a window.
     pub auto_hot_on_launch: bool,
+    /// Phase 12 smart mode: start launchers & games fast on Hot, auto-retreat to Cold on update
+    /// write storms, and auto-return to Hot once Cold writes settle.
+    #[serde(default = "default_true")]
+    pub smart_auto_hot: bool,
+    /// Hot-mode 10-second sliding-window dirty write threshold (MiB) triggering Update Retreat (0 disables).
+    #[serde(default = "default_retreat_write_mb")]
+    pub retreat_write_mb: u64,
+    /// Cumulative writeback threshold (MiB) with zero CFAPI read hits for auto-passthrough promotion (0 disables).
+    #[serde(default = "default_auto_passthrough_threshold_mb")]
+    pub auto_passthrough_threshold_mb: u64,
     /// Path-aware `globset` patterns (`*` single segment, `**` recursive, case-insensitive)
     /// of in-directory executables that MUST NOT trigger auto-hot (basename-only patterns
     /// match at any depth; patterns containing `/` or `\` match relative paths).
@@ -214,12 +236,14 @@ impl Default for EntrySection {
         Self {
             default_mode: "cold".to_string(),
             auto_hot_on_launch: true,
+            smart_auto_hot: true,
+            retreat_write_mb: default_retreat_write_mb(),
+            auto_passthrough_threshold_mb: default_auto_passthrough_threshold_mb(),
             ignore_exes: vec![
-                "*updater*.exe".to_string(),
-                "*patch*.exe".to_string(),
-                "*setup*.exe".to_string(),
                 "*unins*.exe".to_string(),
+                "*卸载*.exe".to_string(),
                 "*crash*.exe".to_string(),
+                "*bugreport*.exe".to_string(),
             ],
             auto_cold_delay_secs: 30,
             passthrough_dirs: Vec::new(),
@@ -455,12 +479,18 @@ rules_file = "%APPDATA%\\TideCache\\rules.toml"
 default_mode = "cold"
 # Auto-switch Cold -> Hot when an in-directory GUI process opens its first window
 auto_hot_on_launch = true
+# Smart mode: start launchers/games fast on Hot, auto-retreat to Cold on update write storms, return to Hot when settled
+smart_auto_hot = true
+# Hot-mode 10s sliding-window dirty write threshold (MiB) triggering Update Retreat (0 disables)
+retreat_write_mb = 48
+# Pure-write directory auto-passthrough threshold in MiB (0 disables)
+auto_passthrough_threshold_mb = 256
 # Path-aware globs (globset: * single segment, ** recursive, case-insensitive) that must NOT trigger auto-hot.
-# Patterns without "/" match executable basename at any depth; patterns with "/" match relative paths.
-ignore_exes = ["*updater*.exe", "*patch*.exe", "*setup*.exe", "*unins*.exe", "*crash*.exe"]
+# Engine has zero hardcoded hidden lists; edit or clear freely.
+ignore_exes = ["*unins*.exe", "*卸载*.exe", "*crash*.exe", "*bugreport*.exe"]
 # Seconds after all tracked in-directory processes exit before auto-returning Hot -> Cold (0 disables)
 auto_cold_delay_secs = 30
-# Relative subdirectories or path-aware globs (*, **, ?, e.g. "**/Game/Logs") permanently bypassed to HDD via NTFS Junctions inside sync_root
+# Additional manual subdirectories or path-aware globs (*, **, ?) permanently bypassed to HDD via NTFS Junctions inside sync_root
 passthrough_dirs = []
 # Optional (requires Administrator): use NTFS USN Journal to accelerate post-update sync
 use_usn_sync = false
@@ -787,9 +817,12 @@ paths = ["Saved/"]
         assert_eq!(tpl.entry.default_mode, "cold");
         assert!(tpl.entry.auto_hot_on_launch);
         assert_eq!(tpl.entry.auto_cold_delay_secs, 30);
-        assert_eq!(tpl.entry.ignore_exes.len(), 5);
+        assert_eq!(tpl.entry.ignore_exes.len(), 4);
         assert!(tpl.entry.passthrough_dirs.is_empty());
         assert!(!tpl.entry.use_usn_sync);
+        assert!(tpl.entry.smart_auto_hot);
+        assert_eq!(tpl.entry.retreat_write_mb, 48);
+        assert_eq!(tpl.entry.auto_passthrough_threshold_mb, 256);
 
         let custom = r#"
 [mount]
@@ -804,6 +837,9 @@ ignore_exes = ["*launcher*.exe", "tools/patch.exe"]
 auto_cold_delay_secs = 15
 passthrough_dirs = ["Logs", "Replays/Temp"]
 use_usn_sync = true
+smart_auto_hot = false
+retreat_write_mb = 64
+auto_passthrough_threshold_mb = 512
 "#;
         let cfg = TideConfig::from_toml_str(custom).unwrap();
         assert_eq!(cfg.entry.default_mode, "hot");
@@ -812,6 +848,9 @@ use_usn_sync = true
         assert_eq!(cfg.entry.auto_cold_delay_secs, 15);
         assert_eq!(cfg.entry.passthrough_dirs, vec!["Logs", "Replays/Temp"]);
         assert!(cfg.entry.use_usn_sync);
+        assert!(!cfg.entry.smart_auto_hot);
+        assert_eq!(cfg.entry.retreat_write_mb, 64);
+        assert_eq!(cfg.entry.auto_passthrough_threshold_mb, 512);
 
         let ov = MountCliOverrides {
             entry_path: Some(PathBuf::from(r"F:\OverrideEntry")),

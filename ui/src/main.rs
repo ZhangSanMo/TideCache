@@ -323,6 +323,7 @@ struct RulesSummary {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(default)]
 struct StatusSnapshot {
     pid: u32,
     uptime_secs: u64,
@@ -396,6 +397,12 @@ struct StatusSnapshot {
     entry_last_switch_error: Option<String>,
     #[serde(default)]
     entry_blocked_items: Vec<String>,
+    #[serde(default)]
+    smart_auto_hot: bool,
+    #[serde(default)]
+    update_retreat_state: String,
+    #[serde(default)]
+    auto_passthrough_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -525,6 +532,8 @@ struct ConfigEditor {
     sync_root: String,
     ignore_exes: String,
     passthrough_dirs: String,
+    smart_auto_hot: bool,
+    show_advanced_entry: bool,
     profile: String,
     max_cache_gb: String,
     daily_budget_gb: String,
@@ -588,6 +597,9 @@ enum Message {
     CfgSyncRootChanged(String),
     CfgIgnoreExesChanged(String),
     CfgPassthroughDirsChanged(String),
+    CfgSmartAutoHotChanged(bool),
+    ToggleAdvancedEntryDrawer,
+    RemoveAutoPassthrough(String),
     CfgProfileSelected(String),
     CfgMaxCacheGbChanged(String),
     CfgTbwBudgetGbChanged(String),
@@ -921,8 +933,10 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
         entry_path: status.map(|s| s.entry_path.clone()).unwrap_or_default(),
         cold_store: status.map(|s| s.cold_store.clone()).unwrap_or_default(),
         sync_root: status.map(|s| s.sync_root.clone()).unwrap_or_default(),
-        ignore_exes: "*updater*.exe, *patch*.exe, *setup*.exe, *unins*.exe, *crash*.exe".into(),
+        ignore_exes: "*unins*.exe, *卸载*.exe, *crash*.exe, *bugreport*.exe".into(),
         passthrough_dirs: String::new(),
+        smart_auto_hot: status.map(|s| s.smart_auto_hot).unwrap_or(true),
+        show_advanced_entry: false,
         profile: status
             .map(|s| s.profile.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
@@ -956,6 +970,9 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
             }
             if let Some(v) = val.get("mount").and_then(|c| c.get("sync_root")).and_then(|x| x.as_str()) {
                 ed.sync_root = v.to_string();
+            }
+            if let Some(v) = val.get("entry").and_then(|c| c.get("smart_auto_hot")).and_then(|x| x.as_bool()) {
+                ed.smart_auto_hot = v;
             }
             if let Some(arr) = val.get("entry").and_then(|c| c.get("ignore_exes")).and_then(|x| x.as_array()) {
                 let list: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
@@ -1086,6 +1103,7 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
         if !entry.contains_key("default_mode") {
             entry.insert("default_mode".into(), toml::Value::String("cold".into()));
         }
+        entry.insert("smart_auto_hot".into(), toml::Value::Boolean(ed.smart_auto_hot));
         let ignore_list: Vec<toml::Value> = ed
             .ignore_exes
             .split([',', '\n'])
@@ -1203,6 +1221,37 @@ fn http_req(disc: &InstanceDiscovery, method: &str, path: &str) -> Result<(u16, 
     let req = format!(
         "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         method, path, disc.port, disc.token
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(0);
+    Ok((code, body.to_string()))
+}
+
+fn http_post_json(
+    disc: &InstanceDiscovery,
+    path: &str,
+    json_body: &str,
+) -> Result<(u16, String), String> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], disc.port));
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_millis(1200))
+        .map_err(|e| format!("IPC connect failed: {}", e))?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        path,
+        disc.port,
+        disc.token,
+        json_body.len(),
+        json_body
     );
     s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     let mut raw = String::new();
@@ -2353,6 +2402,42 @@ impl TideUi {
                 self.cfg_ed.error = None;
                 Task::none()
             }
+            Message::CfgSmartAutoHotChanged(v) => {
+                self.cfg_ed.smart_auto_hot = v;
+                self.cfg_ed.error = None;
+                Task::none()
+            }
+            Message::ToggleAdvancedEntryDrawer => {
+                self.cfg_ed.show_advanced_entry = !self.cfg_ed.show_advanced_entry;
+                Task::none()
+            }
+            Message::RemoveAutoPassthrough(dir) => {
+                let lang = self.lang;
+                let Some(disc) = self.discovery.clone() else {
+                    self.toast = Some((
+                        lang.tr("No active TideCache connection", "未连接到 TideCache 后台服务")
+                            .to_string(),
+                        true,
+                    ));
+                    return Task::none();
+                };
+                let payload = serde_json::json!({ "dir": dir }).to_string();
+                Task::perform(
+                    async move {
+                        match http_post_json(&disc, "/api/actions/remove-auto-passthrough", &payload) {
+                            Ok((200, _)) => match lang {
+                                Lang::Zh => format!("已撤销自动直通并加入排除名单：{}", dir),
+                                Lang::En => format!("Revoked auto-passthrough and excluded: {}", dir),
+                            },
+                            Ok((code, body)) => {
+                                format!("remove-auto-passthrough HTTP {}: {}", code, body)
+                            }
+                            Err(e) => format!("remove-auto-passthrough failed: {}", e),
+                        }
+                    },
+                    Message::ActionDone,
+                )
+            }
             Message::ToggleRuntimeDebugLog => {
                 let lang = self.lang;
                 let Some(disc) = self.discovery.clone() else {
@@ -3135,7 +3220,39 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
         header_row = header_row
             .push(mode_badge)
             .push(row![auto_btn, hot_btn, cold_btn].spacing(4));
-        if is_switching {
+        if !s.update_retreat_state.is_empty() {
+            let (rt_fg, rt_bg, rt_txt) = match s.update_retreat_state.as_str() {
+                "retreating" => (
+                    ACCENT_AMBER,
+                    Color::from_rgb(0.99, 0.96, 0.89),
+                    lang.tr(
+                        "Update write detected · Retreating to Cold...",
+                        "检测到更新写入 · 正在安全退冷...",
+                    ),
+                ),
+                "cold_updating" => (
+                    ACCENT_BLUE,
+                    Color::from_rgb(0.91, 0.95, 1.0),
+                    lang.tr(
+                        "Updating · Cold 0-TBW Guard",
+                        "更新写入中 · 冷盘 0-TBW 保护",
+                    ),
+                ),
+                _ => (
+                    ACCENT_GREEN,
+                    Color::from_rgb(0.91, 0.97, 0.93),
+                    lang.tr(
+                        "Writes settled · Returning to Hot...",
+                        "写入已停止，即将自动切回热盘...",
+                    ),
+                ),
+            };
+            header_row = header_row.push(
+                container(text(rt_txt).size(11).color(rt_fg))
+                    .padding([3, 8])
+                    .style(badge_style(rt_bg, rt_fg)),
+            );
+        } else if is_switching {
             let sw_txt = if s.entry_switching == "to_hot" {
                 lang.tr("Aligning -> Hot...", "正在对齐切热盘...")
             } else {
@@ -3833,6 +3950,122 @@ fn view_config<'a>(
         .to_string()
     };
 
+    // Phase 12C: Smart Auto-Switch segmented control + collapsed-by-default advanced drawer.
+    let smart_btn = button(
+        text(lang.tr(
+            "Smart Auto-Switch (Recommended)",
+            "智能热启与更新退冷（推荐）",
+        ))
+        .size(12),
+    )
+    .padding([5, 12])
+    .style(if cfg_ed.smart_auto_hot {
+        button::primary
+    } else {
+        button::secondary
+    })
+    .on_press(Message::CfgSmartAutoHotChanged(true));
+    let classic_btn = button(
+        text(lang.tr("Classic List Mode", "传统名单模式")).size(12),
+    )
+    .padding([5, 12])
+    .style(if !cfg_ed.smart_auto_hot {
+        button::primary
+    } else {
+        button::secondary
+    })
+    .on_press(Message::CfgSmartAutoHotChanged(false));
+    let smart_row = row![
+        text(lang.tr("Smart Auto-Switch:", "自动冷热识别："))
+            .size(12)
+            .color(TEXT_SECONDARY),
+        smart_btn,
+        classic_btn,
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
+    let smart_desc = text(lang.tr(
+        "Auto-hots apps on launch; safely retreats to Cold during heavy updates to protect SSD TBW, then returns Hot once settled.",
+        "自动放行目录内程序热启；检测到大量更新写入时自动安全退冷防损耗，更新完毕后自动切回。",
+    ))
+    .size(11)
+    .color(TEXT_MUTED);
+
+    let auto_pt_count = s.auto_passthrough_dirs.len();
+    let drawer_arrow = if cfg_ed.show_advanced_entry { "▾" } else { "▸" };
+    let drawer_label = match lang {
+        Lang::Zh => format!(
+            "{} 手动补充与自动直通（已自动直通 {} 个目录）",
+            drawer_arrow, auto_pt_count
+        ),
+        Lang::En => format!(
+            "{} Manual Rules & Auto-Passthrough ({} auto-detected)",
+            drawer_arrow, auto_pt_count
+        ),
+    };
+    let drawer_toggle = button(text(drawer_label).size(12).color(TEXT_SECONDARY))
+        .padding([5, 10])
+        .style(button::secondary)
+        .on_press(Message::ToggleAdvancedEntryDrawer);
+
+    let mut advanced_drawer_col = column![drawer_toggle].spacing(8);
+    if cfg_ed.show_advanced_entry {
+        let mut pt_section = column![
+            text(lang.tr(
+                "Auto-passthrough write-only directories (click × to revoke and exclude):",
+                "引擎已自动直通的纯写目录（点击 × 撤销并永久排除）：",
+            ))
+            .size(11)
+            .color(TEXT_SECONDARY),
+        ]
+        .spacing(6);
+        if s.auto_passthrough_dirs.is_empty() {
+            pt_section = pt_section.push(
+                text(lang.tr(
+                    "None yet — automatically detected when pure writes reach 256 MB with 0 reads.",
+                    "暂无自动直通目录（单目录纯写入满 256 MB 且无读取命中时自动识别）。",
+                ))
+                .size(11)
+                .color(TEXT_MUTED),
+            );
+        } else {
+            for chunk in s.auto_passthrough_dirs.chunks(4) {
+                let mut chip_row = row![].spacing(6).align_y(iced::Alignment::Center);
+                for dir in chunk {
+                    let chip = container(
+                        row![
+                            text(dir.as_str()).size(11).color(ACCENT_BLUE),
+                            button(text("×").size(11).color(TEXT_SECONDARY))
+                                .padding([0, 4])
+                                .style(button::text)
+                                .on_press(Message::RemoveAutoPassthrough(dir.clone())),
+                        ]
+                        .spacing(4)
+                        .align_y(iced::Alignment::Center),
+                    )
+                    .padding([3, 8])
+                    .style(badge_style(Color::from_rgb(0.91, 0.95, 1.0), ACCENT_BLUE));
+                    chip_row = chip_row.push(chip);
+                }
+                pt_section = pt_section.push(chip_row);
+            }
+        }
+        advanced_drawer_col = advanced_drawer_col
+            .push(pt_section)
+            .push(field_row(
+                lang.tr("Extra ignore_exes (globs, comma-separated)", "手动补充忽略程序 (ignore_exes，逗号分隔)"),
+                "*unins*.exe, *卸载*.exe, *crash*.exe, *bugreport*.exe",
+                &cfg_ed.ignore_exes,
+                Message::CfgIgnoreExesChanged,
+            ))
+            .push(field_row(
+                lang.tr("Extra passthrough_dirs (globs, comma-separated)", "手动补充冷盘直通目录 (passthrough_dirs，逗号分隔)"),
+                "Logs, **/Game/Logs, Replays",
+                &cfg_ed.passthrough_dirs,
+                Message::CfgPassthroughDirsChanged,
+            ));
+    }
+
     let mut cfg_col = column![
         cfg_header,
         profile_row,
@@ -3852,18 +4085,9 @@ fn view_config<'a>(
             ),
         ]
         .spacing(12),
-        field_row(
-            lang.tr("Auto-hot ignore_exes (globs, comma-separated)", "自动热切换忽略程序 (ignore_exes，逗号分隔)"),
-            "*updater*.exe, *patch*.exe, *setup*.exe",
-            &cfg_ed.ignore_exes,
-            Message::CfgIgnoreExesChanged,
-        ),
-        field_row(
-            lang.tr("Pure-cold passthrough_dirs (globs, comma-separated)", "纯冷盘直通子目录 (passthrough_dirs，逗号分隔)"),
-            "Logs, **/Game/Logs, Replays",
-            &cfg_ed.passthrough_dirs,
-            Message::CfgPassthroughDirsChanged,
-        ),
+        smart_row,
+        smart_desc,
+        advanced_drawer_col,
         text(lang.tr(
             "Watermarks (70/85/95%), SSD free-space guard (<10 GB emergency reclaim), churn damping, and scan cadence are managed automatically (advanced overrides remain supported in config.toml).",
             "水位滞回 (70/85/95%)、SSD 物理剩余空间红线 (<10 GB 紧急回收)、回流防抖驻留及扫描周期均由引擎自动管理（高级参数仍可在 config.toml 中覆写）。"
@@ -4678,5 +4902,45 @@ paths = ["images/"]
 
         ed.cold_store = r"F:\Games_Cold".into();
         assert!(validate_three_paths(&ed, Lang::Zh).is_ok());
+    }
+
+    #[test]
+    fn phase12_config_editor_smart_auto_hot_and_snapshot_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_ui_phase12_test_{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        // Default editor has smart_auto_hot = true, collapsed drawer, and slimmed ignore_exes.
+        let mut ed = load_config_into_editor(&tmp, None);
+        assert!(ed.smart_auto_hot);
+        assert!(!ed.show_advanced_entry);
+        assert!(ed.ignore_exes.contains("*unins*.exe"));
+        assert!(!ed.ignore_exes.contains("*updater*.exe"));
+
+        // Save smart_auto_hot = false and reload.
+        ed.entry_path = r"F:\Games".into();
+        ed.cold_store = r"F:\Games_Cold".into();
+        ed.sync_root = r"E:\TideCacheRoot\Games".into();
+        ed.smart_auto_hot = false;
+        save_config_toml(&tmp, &ed).unwrap();
+
+        let reloaded = load_config_into_editor(&tmp, None);
+        assert!(!reloaded.smart_auto_hot);
+        let _ = std::fs::remove_file(&tmp);
+
+        // StatusSnapshot deserializes Phase 12C fields cleanly.
+        let snap: StatusSnapshot = serde_json::from_str(
+            r#"{
+                "smart_auto_hot": true,
+                "update_retreat_state": "cold_updating",
+                "auto_passthrough_dirs": ["Logs\\Patch", "Replays"]
+            }"#,
+        )
+        .unwrap();
+        assert!(snap.smart_auto_hot);
+        assert_eq!(snap.update_retreat_state, "cold_updating");
+        assert_eq!(snap.auto_passthrough_dirs, vec!["Logs\\Patch", "Replays"]);
     }
 }

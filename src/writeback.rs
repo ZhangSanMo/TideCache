@@ -35,6 +35,76 @@ struct DirtyEntry {
 }
 
 const SELF_WRITE_SUPPRESS_TTL: Duration = Duration::from_secs(3);
+const WRITE_STORM_WINDOW: Duration = Duration::from_secs(10);
+pub const RETREAT_SMALL_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024; // 5 MiB
+
+#[derive(Default)]
+struct WriteStormWindow {
+    samples: VecDeque<(Instant, u64)>,
+    window_bytes: u64,
+    /// Tracks the last observed file size of currently dirty files so repeated `MODIFIED`
+    /// events on the same growing file only contribute their incremental byte delta.
+    tracked_sizes: HashMap<String, u64>,
+}
+
+impl WriteStormWindow {
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(ts, bytes)) = self.samples.front() {
+            if now.duration_since(ts) > WRITE_STORM_WINDOW {
+                self.samples.pop_front();
+                self.window_bytes = self.window_bytes.saturating_sub(bytes);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record_bytes(&mut self, bytes: u64, now: Instant) {
+        self.prune(now);
+        if bytes == 0 {
+            return;
+        }
+        self.samples.push_back((now, bytes));
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+    }
+
+    fn record_file_size(&mut self, norm_key: &str, new_size: u64, now: Instant) {
+        if self.tracked_sizes.len() >= 4096 && !self.tracked_sizes.contains_key(norm_key) {
+            self.tracked_sizes.clear();
+        }
+        let delta = match self.tracked_sizes.get_mut(norm_key) {
+            Some(prev) => {
+                let d = if new_size >= *prev {
+                    new_size - *prev
+                } else {
+                    new_size
+                };
+                *prev = new_size;
+                d
+            }
+            None => {
+                self.tracked_sizes.insert(norm_key.to_string(), new_size);
+                new_size
+            }
+        };
+        self.record_bytes(delta, now);
+    }
+
+    fn clear_file_size(&mut self, norm_key: &str) {
+        self.tracked_sizes.remove(norm_key);
+    }
+
+    fn current_bytes(&mut self, now: Instant) -> u64 {
+        self.prune(now);
+        self.window_bytes
+    }
+
+    fn reset(&mut self) {
+        self.samples.clear();
+        self.window_bytes = 0;
+        self.tracked_sizes.clear();
+    }
+}
 
 #[derive(Default)]
 struct SelfWriteSuppressor {
@@ -85,6 +155,7 @@ pub struct DirtyTracker {
     pending_deletes: Mutex<HashMap<String, (String, Instant)>>,
     pending_renames: Mutex<Vec<(String, String, Instant)>>,
     self_cold_writes: Mutex<SelfWriteSuppressor>,
+    write_storm: Mutex<WriteStormWindow>,
     pub writebacks_completed: AtomicU64,
     pub writeback_errors: AtomicU64,
     pub writebacks_deferred_locked: AtomicU64,
@@ -95,6 +166,7 @@ pub struct DirtyTracker {
     pub renames_propagated: AtomicU64,
     pub watcher_overflows: AtomicU64,
     cold_health_cb: std::sync::OnceLock<Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>>,
+    writeback_flushed_cb: std::sync::OnceLock<Arc<dyn Fn(&str, u64) + Send + Sync>>,
 }
 
 impl DirtyTracker {
@@ -104,6 +176,7 @@ impl DirtyTracker {
             pending_deletes: Mutex::new(HashMap::new()),
             pending_renames: Mutex::new(Vec::new()),
             self_cold_writes: Mutex::new(SelfWriteSuppressor::default()),
+            write_storm: Mutex::new(WriteStormWindow::default()),
             writebacks_completed: AtomicU64::new(0),
             writeback_errors: AtomicU64::new(0),
             writebacks_deferred_locked: AtomicU64::new(0),
@@ -114,6 +187,7 @@ impl DirtyTracker {
             renames_propagated: AtomicU64::new(0),
             watcher_overflows: AtomicU64::new(0),
             cold_health_cb: std::sync::OnceLock::new(),
+            writeback_flushed_cb: std::sync::OnceLock::new(),
         })
     }
 
@@ -122,6 +196,139 @@ impl DirtyTracker {
         cb: Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>,
     ) {
         let _ = self.cold_health_cb.set(cb);
+    }
+
+    pub fn set_writeback_flushed_cb(&self, cb: Arc<dyn Fn(&str, u64) + Send + Sync>) {
+        let _ = self.writeback_flushed_cb.set(cb);
+    }
+
+    fn report_writeback_flushed(&self, rel_path: &str, bytes_written: u64) {
+        if bytes_written > 0 {
+            if let Some(cb) = self.writeback_flushed_cb.get() {
+                cb(rel_path, bytes_written);
+            }
+        }
+    }
+
+    /// Record observed size of a dirty file in Hot mode into the 10s sliding write-storm window.
+    pub fn record_hot_dirty_size(&self, rel_path: &str, new_size: u64) {
+        let key = Self::normalize(rel_path);
+        if key.is_empty() || key.ends_with(".tidecache.tmp") {
+            return;
+        }
+        self.write_storm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_file_size(&key, new_size, Instant::now());
+    }
+
+    /// Directly add dirty write bytes into the 10s sliding write-storm window (used by tests/direct callers).
+    pub fn record_hot_write_bytes(&self, bytes: u64) {
+        self.write_storm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_bytes(bytes, Instant::now());
+    }
+
+    /// Total dirty write bytes recorded within the last 10 seconds.
+    pub fn hot_write_window_bytes(&self) -> u64 {
+        self.write_storm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .current_bytes(Instant::now())
+    }
+
+    /// Clear the 10s sliding write-storm window (e.g. after Update Retreat or mode switch).
+    pub fn reset_hot_write_window(&self) {
+        self.write_storm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+    }
+
+    /// Returns `true` when `rel_path` is a small `.log` file (`< 5 MiB`) inside `sync_root`,
+    /// which is allowed to stay open on `sync_root` during Phase 12 Update Retreat.
+    pub fn is_small_log_file(sync_root: &Path, rel_path: &str) -> bool {
+        let lower = rel_path.to_ascii_lowercase();
+        if !lower.ends_with(".log") {
+            return false;
+        }
+        match fs::metadata(sync_root.join(rel_path)) {
+            Ok(m) => m.is_file() && m.len() < RETREAT_SMALL_LOG_MAX_BYTES,
+            Err(_) => false,
+        }
+    }
+
+    /// Count of pending dirty/delete/rename operations excluding small open `.log` files (`< 5 MiB`).
+    pub fn non_log_pending_count(&self, sync_root: &Path) -> usize {
+        let d = {
+            let guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .filter(|e| !Self::is_small_log_file(sync_root, &e.orig_rel))
+                .count()
+        };
+        let del = self
+            .pending_deletes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let ren = self
+            .pending_renames
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        d + del + ren
+    }
+
+    /// Sample up to `limit` non-log pending paths for diagnostic logging when Update Retreat is blocked.
+    pub fn sample_non_log_pending_paths(&self, sync_root: &Path, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(limit);
+        {
+            let guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let mut items: Vec<&str> = guard
+                .values()
+                .filter(|e| !Self::is_small_log_file(sync_root, &e.orig_rel))
+                .map(|e| e.orig_rel.as_str())
+                .collect();
+            items.sort_unstable();
+            for p in items {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(p.to_string());
+            }
+        }
+        {
+            let del = self
+                .pending_deletes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut items: Vec<&str> = del.values().map(|(orig, _)| orig.as_str()).collect();
+            items.sort_unstable();
+            for p in items {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(format!("[del] {}", p));
+            }
+        }
+        {
+            let ren = self
+                .pending_renames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (old_rel, new_rel, _) in ren.iter() {
+                if out.len() >= limit {
+                    return out;
+                }
+                out.push(format!("[ren] {} -> {}", old_rel, new_rel));
+            }
+        }
+        out
     }
 
     fn report_cold_health(&self, err: Option<(Option<i32>, String)>) {
@@ -339,11 +546,24 @@ impl DirtyTracker {
     }
 
     pub fn clear_if_unchanged(&self, norm_key: &str, expected_ts: Instant) {
-        let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(norm_key) {
-            if entry.dirty_at == expected_ts {
-                guard.remove(norm_key);
+        let removed = {
+            let mut guard = self.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(norm_key) {
+                if entry.dirty_at == expected_ts {
+                    guard.remove(norm_key);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
+        };
+        if removed {
+            self.write_storm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_file_size(norm_key);
         }
     }
 
@@ -902,10 +1122,12 @@ fn drain_and_classify_raw_events(
         // where cldflt.sys leaves InSyncState == IN_SYNC).
         if let Ok(meta) = fs::metadata(&full_path) {
             if meta.is_file() {
-                if !is_placeholder_in_sync(&full_path).unwrap_or(false) {
+                let dirty = !is_placeholder_in_sync(&full_path).unwrap_or(false)
+                    || sync_diverged_from_cold(&meta, &cold_store.join(rel_name));
+                if dirty {
+                    tracker.record_hot_dirty_size(rel_name, meta.len());
                     return true;
                 }
-                return sync_diverged_from_cold(&meta, &cold_store.join(rel_name));
             }
         }
         false
@@ -978,6 +1200,7 @@ fn process_pending_ops(
                     tracker
                         .writeback_bytes_written
                         .fetch_add(bytes_written, Ordering::Relaxed);
+                    tracker.report_writeback_flushed(&orig_rel, bytes_written);
                 }
                 tracker.report_cold_health(None);
                 if let Some(cb) = on_cold_change {
@@ -1472,6 +1695,23 @@ fn flush_one_file_with_buf(
     };
 
     let cold_path = cold_store.join(rel_path);
+    // Phase 12 Hardening 3 (4x3 Matrix 3B-After): if a small (< 5 MiB) .log file tolerated
+    // across an Update Retreat flushes late while cold_store already holds a strictly newer
+    // copy (> 1s newer mtime), skip overwriting the newer cold log.
+    if DirtyTracker::is_small_log_file(sync_root, rel_path) {
+        if let (Some(sync_mt), Ok(cold_meta)) = (pre_mtime_sys, fs::metadata(&cold_path)) {
+            if let Ok(cold_mt) = cold_meta.modified() {
+                if cold_mt > sync_mt + Duration::from_secs(1) {
+                    crate::tc_debug!(
+                        "WRITEBACK",
+                        "skipping stale small .log flush for {} (cold_store mtime is newer)",
+                        rel_path
+                    );
+                    return Ok(FlushOutcome::Flushed(0));
+                }
+            }
+        }
+    }
     if let Some(parent) = cold_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1769,6 +2009,78 @@ mod tests {
         fs::write(&sync, b"hello world + appended").unwrap();
         let sync_meta_appended = fs::metadata(&sync).unwrap();
         assert!(sync_diverged_from_cold(&sync_meta_appended, &cold));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase12_write_storm_window_and_non_log_pending() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_phase12_wb_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let tracker = DirtyTracker::new();
+        // Incremental delta tracking: repeated MODIFIED on same file must NOT double-count.
+        tracker.record_hot_dirty_size("patch\\chunk1.pak", 10 * 1024 * 1024);
+        tracker.record_hot_dirty_size("patch\\chunk1.pak", 10 * 1024 * 1024);
+        assert_eq!(tracker.hot_write_window_bytes(), 10 * 1024 * 1024);
+        tracker.record_hot_dirty_size("patch\\chunk1.pak", 25 * 1024 * 1024);
+        assert_eq!(tracker.hot_write_window_bytes(), 25 * 1024 * 1024);
+        tracker.record_hot_dirty_size("patch\\chunk2.pak", 24 * 1024 * 1024);
+        assert_eq!(tracker.hot_write_window_bytes(), 49 * 1024 * 1024);
+        tracker.reset_hot_write_window();
+        assert_eq!(tracker.hot_write_window_bytes(), 0);
+
+        // Small .log (< 5 MiB) is allowed during Update Retreat; large .log and .tmp are NOT.
+        let small_log = base.join("launcher.log");
+        fs::write(&small_log, vec![b'a'; 1024]).unwrap();
+        let tmp_file = base.join("patch.tmp");
+        fs::write(&tmp_file, vec![b'b'; 1024]).unwrap();
+        let big_log = base.join("huge.log");
+        fs::write(&big_log, vec![b'c'; (RETREAT_SMALL_LOG_MAX_BYTES + 1024) as usize]).unwrap();
+
+        tracker.mark_dirty("launcher.log");
+        assert_eq!(tracker.non_log_pending_count(&base), 0);
+        tracker.mark_dirty("patch.tmp");
+        assert_eq!(tracker.non_log_pending_count(&base), 1);
+        tracker.mark_dirty("huge.log");
+        assert_eq!(tracker.non_log_pending_count(&base), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_phase12_small_log_stale_flush_does_not_overwrite_newer_cold_log() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_phase12_log_guard_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let sync_dir = base.join("sync");
+        let cold_dir = base.join("cold");
+        fs::create_dir_all(&sync_dir).unwrap();
+        fs::create_dir_all(&cold_dir).unwrap();
+
+        let sync_log = sync_dir.join("launcher.log");
+        let cold_log = cold_dir.join("launcher.log");
+        fs::write(&sync_log, b"old sync log").unwrap();
+        fs::write(&cold_log, b"newer cold log").unwrap();
+
+        let now = std::time::SystemTime::now();
+        let older = now - Duration::from_secs(10);
+        File::options()
+            .write(true)
+            .open(&sync_log)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+
+        let out = flush_one_file(&sync_dir, &cold_dir, "launcher.log", false).unwrap();
+        assert_eq!(out, FlushOutcome::Flushed(0));
+        assert_eq!(fs::read(&cold_log).unwrap(), b"newer cold log");
 
         let _ = fs::remove_dir_all(&base);
     }

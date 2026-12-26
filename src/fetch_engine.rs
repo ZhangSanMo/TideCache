@@ -697,6 +697,7 @@ pub struct FetchEngine {
     rules: Arc<SharedRules>,
     tbw: Arc<TbwBudget>,
     cold_health_cb: std::sync::OnceLock<Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>>,
+    read_hit_cb: std::sync::OnceLock<Arc<dyn Fn(&str) + Send + Sync>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stopped: AtomicBool,
 }
@@ -752,6 +753,7 @@ impl FetchEngine {
             rules,
             tbw,
             cold_health_cb: std::sync::OnceLock::new(),
+            read_hit_cb: std::sync::OnceLock::new(),
             workers: Mutex::new(Vec::with_capacity(num_workers)),
             stopped: AtomicBool::new(false),
         });
@@ -791,6 +793,10 @@ impl FetchEngine {
         cb: Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>,
     ) {
         let _ = self.cold_health_cb.set(cb);
+    }
+
+    pub fn set_read_hit_cb(&self, cb: Arc<dyn Fn(&str) + Send + Sync>) {
+        let _ = self.read_hit_cb.set(cb);
     }
 
     pub fn stats(&self) -> &FetchStats {
@@ -2177,6 +2183,9 @@ impl FetchEngine {
             job_transferred,
             confirmed_spec_for_caller,
         );
+        if let Some(cb) = self.read_hit_cb.get() {
+            cb(&job.rel_path);
+        }
 
         res
     }

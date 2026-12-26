@@ -167,4 +167,31 @@ Verified `cargo test --lib` (**73 passed, 0 failed**, 1 ignored), `cargo build -
 8. **Gate 8 (Small-VHDX `disk_guard` vs TBW Hard Freeze)**: On a 64 MiB NTFS VHDX (`max_cache_mb=500`, `min_residency_secs=3600`, `daily_budget_mb=1` → `TBW HARD`), hydrated `pinned.pin` and `dirty_edit.bin` oldest (`6 MiB` total, `low_bytes = 3 MiB`) so `< 5%` free space forced eviction to actively confront and skip both while dehydrating `normal_a.bin` to `0 B`, with byte-exact re-hydration afterward.
 9. **Gate 9 (Hard-Kill `TerminateProcess` Hot + Dirty + `.tmp` Disaster)**: Hard-killed real child `mount` in Hot mode with un-flushed new `crash_dirty.sav`, modified existing `existing_dirty.bin`, and leftover `.tidecache.tmp`; restart rescued both dirty files (SHA-256 exact), self-healed `Hot → Cold`, and post-recovery `Cold → Hot` reconcile confirmed `.tmp` isolation.
 
+## Phase 12: Smart Auto-Switch, Update Retreat & Auto-Passthrough (Completed)
+
+Design spec: [`docs/phase12-smart-auto-switch-plan.md`](phase12-smart-auto-switch-plan.md). Active invariants live in [`docs/architecture.md`](architecture.md).
+
+Verified `cargo test` (**86 passed, 0 failed**, 2 ignored), `cargo test --manifest-path ui/Cargo.toml` (**15 passed, 0 failed**), `cargo build --release` (core + UI, **0 warnings**, release binaries synced in `target/release/`), interactive desktop `tidecache-cli.exe phase11-test` (**6/6 PASS**, 21.02s, 49,176 concurrent reads with 0 errors), and interactive desktop live CFAPI `tidecache-cli.exe scenario-test --gate 10` (**PASS**, 31.79s):
+
+1. **Phase 12A (Smart Auto-Hot, Write-Storm Update Retreat & 3-Path Auto-Return)**: Slimmed default `ignore_exes` (no hidden engine blacklist); added `smart_auto_hot` (default `true`), `retreat_write_mb` (default `48`), `WriteStormWindow` (10s incremental delta), safe `Hot → Cold` Update Retreat (`non_log_pending == 0`, `< 5 MiB` `.log` tolerated, 15s backoff on locked `.tmp`), and Path A (8s Cold quiet) / Path B (new process + 2s quiet) / Path C (all PIDs exited → stay Cold) auto-return. Permanent **`scenario-test --gate 10`** verified locked `patch.tmp` blocking retreat (15s backoff) → locked small `launcher.log` tolerated & 5 MiB burst retreating to `cold_updating` (SHA-256 exact) → 8s quiet Path A `Hot` return.
+2. **Phase 12B (Auto-Passthrough for Pure-Write Dirs & One-Click Revoke)**: Bounded 512-entry `AutoPassthroughManager` with ancestor read-hit & core-asset taint propagation, idle `Hot → Cold` NTFS Junction activation, `%LOCALAPPDATA%\TideCache\state\auto_passthrough.json` persistence, and `POST /api/actions/remove-auto-passthrough` one-click revoke + permanent exclude. Verified in **`scenario-test --gate 10`** (`Logs\Patch` auto-promotion to NTFS Junction and safe shell removal preserving `cold_store` data).
+3. **Phase 12C (Minimalist UI & Live Micro-Feedback)**: Replaced exposed glob inputs in `view_config` with a Smart Auto-Switch segmented control + collapsed-by-default drawer (`▸ 手动补充与自动直通`) with Pill/Tag revoke chips; added unobtrusive bilingual retreat/updating/returning status badges in `view_overview`.
+
+### 4 × 3 Lifecycle-Window × Game-Launch Concurrency Matrix (Verified & Hardened)
+
+Standard regression audit matrix for TideCache's 4 multi-millisecond/multi-second lifecycle windows vs. game launches occurring **before / during / after** each window:
+
+| Lifecycle Window | Game Launched **Before** | Game Launched **During** (in-flight window) | Game Launched **After** |
+|---|---|---|---|
+| **1. Startup (`init_on_startup` / `pre_reconcile`)** | **Safe**: Plan A startup scan tracks pre-existing launchers/games (slimmed `ignore_exes`); active patcher hits 48 MiB retreat into 0-TBW `ColdUpdating`. | **Safe**: `transition_lock` serializes pre-reconcile & `try_auto_hot`; 12B auto-passthrough never runs during startup pre-reconcile. | **Safe**: 0 ms Auto-Hot without `*updater*`/`*patch*` false-positive blocks. |
+| **2. `Cold → Hot` Align (`try_auto_hot` / `try_auto_return_hot`)** | **Safe**: In `ColdUpdating`, new game triggers **Path B** (2s quiet fast return). | **Safe (Hardened)**: `transition_lock` prevents concurrent junction flips; monotonic `cold_write_seq` / `returning_cold_seq` causal guard inside `try_auto_return_hot` reverts to `ColdUpdating` if Cold writes resume while queued in `ReturningHot` (verified by unit test). | **Safe**: `WriteStormWindow` resets on retreat, preventing false re-retreat. |
+| **3A. Idle `Hot → Cold` Flush (`try_auto_cold` + 12B)** | **N/A**: Non-empty `active_pids` skips idle auto-cold. | **Safe**: Post-flush `active_pids.is_empty() && epoch` TOCTOU check aborts flip before `apply_pending_auto_passthrough_locked()`. | **Safe**: Auto-passthrough junction creation runs inside `transition_lock` and checks for un-flushed dirty files first. |
+| **3B. Update Retreat `Hot → Cold` (`try_update_retreat`)** | **Safe**: Game-generated `>= 48 MiB / 10s` locked writes are blocked safely (`non_log_pending > 0`, 15s backoff, verified in Gate 10); closed chunks auto-return in 8s and promote to 12B auto-passthrough at `256 MiB` pure write. | **Safe (Hardened)**: `try_update_retreat` snapshots `pre_flush_pids` before draining and aborts (`AbortedByActivity`) before `flip_to_cold_locked()` if policy changed or a brand-new live managed PID launched mid-flush (verified by unit test). | **Safe (Hardened)**: Path B/A returns Hot cleanly; `flush_one_file` skips overwriting a newer `cold_store` `< 5 MiB` `.log` (`cold_mt > sync_mt + 1s`, verified by unit test). |
+
+**Concurrency hardenings & permanent CFAPI regression gate (Implemented & Verified)**:
+1. **3B-During (`entry.rs`)**: `pre_flush_pids` snapshot + `retreat_aborted_by_new_activity` (`AbortedByActivity`) — covered by `test_phase12_matrix_hardenings_new_pid_and_returning_cold_burst`.
+2. **2-During (`entry.rs`)**: `cold_write_seq` / `returning_cold_seq` causal guard under `transition_lock` — covered by `test_phase12_matrix_hardenings_new_pid_and_returning_cold_burst`.
+3. **3B-After (`writeback.rs`)**: Stale `< 5 MiB` `.log` overwrite guard (`cold_mt > sync_mt + 1s`) — covered by `test_phase12_small_log_stale_flush_does_not_overwrite_newer_cold_log`.
+4. **Permanent Live CFAPI Gate (`scenario_test.rs`)**: `tidecache-cli scenario-test --gate 10` (`gate10_phase12_smart_auto_switch`, **PASS in 31.79s**).
+
 

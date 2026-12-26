@@ -1,3 +1,4 @@
+pub mod auto_passthrough;
 pub mod bench;
 pub mod callback;
 pub mod config;

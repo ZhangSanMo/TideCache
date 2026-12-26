@@ -16,7 +16,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 
 - **CFAPI & Win32 gotchas** — read [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) for Session 0 interactive `ScheduledTask` dispatch (`explorer.exe` owner fallback), `CfExecute` sizing/`cf_exec_locks`, `CANCEL_FETCH_DATA` ordering, placeholder attributes, sparse-unit WAF, `ReadDirectoryChangesW` / `ColdStoreWatcher` rules, `FSCTL_SET_REPARSE_POINT` / `SetWinEventHook`, `FILE_FLAG_NO_BUFFERING`, and `x86_64-pc-windows-gnu` dependency pins.
 - **Cross-module invariants** — read [`docs/architecture.md`](docs/architecture.md) for Cold-default `EntryController` (three-path validation, policy arbitration, foolproofing gates), hydration/`RamReadCache`, targeted invalidation, write-back/`SelfWriteSuppressor`, live reconcile, S3-FIFO/heat-state defaults, tiered TBW throttling, IPC (`reload-rules`, `set-mode`), `cold_store_health`, and telemetry.
-- **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase, checking verified acceptance/benchmark baselines (Phases 0–11), or locating archived proposals in `docs/archive/`.
+- **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase, checking verified acceptance/benchmark baselines (Phases 0–12, including the 4×3 lifecycle-window × game-launch concurrency matrix), or locating archived proposals in `docs/archive/`.
 - **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, `tidecache-cli.exe`, `tidecache-tray.exe`, or `tidecache-ui.exe`.
 - **Process attribution** — read [`docs/process-attribution.md`](docs/process-attribution.md) when changing `CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO` callback extraction, `ProcessTracker` / `top_fetch_processes`, or cold-scan defense boundaries.
 
@@ -26,6 +26,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 - Build:
   - Engine + tray: `cargo build --release` -> `target/release/tidecache-cli.exe`, `target/release/tidecache-tray.exe` (`autobins = false`; library crate remains `tidecache`).
   - UI: `cargo build --release --manifest-path ui/Cargo.toml` -> `ui/target/release/tidecache-ui.exe` (`ui/build.rs` embeds `ui/assets/tidecache.ico` as a raw AMD64 COFF `.rsrc` object without `windres.exe`/`rc.exe`; sync to `target/release/tidecache-ui.exe` when packaging).
+- Concurrency matrix gate: Whenever modifying `entry.rs`, `writeback.rs`, `reconcile.rs`, or `auto_passthrough.rs`, audit the **4 × 3 lifecycle-window × game-launch timing matrix** (startup pre-reconcile, `Cold -> Hot` align, idle `Hot -> Cold` flush, update-retreat `Hot -> Cold` × game launched before / during / after each window) documented in [`docs/architecture.md`](docs/architecture.md) and [`docs/roadmap.md`](docs/roadmap.md).
 - Unit tests (0 B disk wear): `cargo test` and `cargo test --manifest-path ui/Cargo.toml`.
 - Verify (from an interactive desktop session; if `(Get-Process -Id $PID).SessionId -eq 0`, wrap with the self-cleaning interactive `ScheduledTask` recipe in [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md)):
   - `tidecache-cli poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024`
@@ -37,5 +38,5 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
   - `tidecache-cli phase7-test --sandbox-dir E:\TideCache\.sandbox_poc`
   - `tidecache-cli phase8-test --sandbox-dir E:\TideCache\.sandbox_p8`
   - `tidecache-cli phase11-test`
-  - `tidecache-cli scenario-test [--vhdx-sync-root V:\sync_guard] [--gate <1..9>]`
+  - `tidecache-cli scenario-test [--vhdx-sync-root V:\sync_guard] [--gate <1..10>]`
   - `tidecache-cli bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256`
