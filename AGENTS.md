@@ -19,6 +19,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 - **Phase gates & history** — read [`docs/roadmap.md`](docs/roadmap.md) when planning a new phase, checking verified acceptance/benchmark baselines (Phases 0–12, including the 4×3 lifecycle-window × game-launch concurrency matrix), or locating archived proposals in `docs/archive/`.
 - **Phase 8 spec** — read [`docs/phase8-logging-ui-plan.md`](docs/phase8-logging-ui-plan.md) when changing logging, `config.toml`, `tidecache-cli.exe`, `tidecache-tray.exe`, or `tidecache-ui.exe`.
 - **Process attribution** — read [`docs/process-attribution.md`](docs/process-attribution.md) when changing `CF_CONNECT_FLAG_REQUIRE_PROCESS_INFO` callback extraction, `ProcessTracker` / `top_fetch_processes`, or cold-scan defense boundaries.
+- **Local agent skills** — stored at `%USERPROFILE%\.agents\skills\<name>\SKILL.md` (not under this repo). Check `ask-matt` to route workflows, or read matching skills on demand (e.g., `diagnosing-bugs`, `code-review`, `tdd`, `to-spec`, `to-tickets`, `writing-for-agents` when editing docs/skills).
 
 ## Build & verify
 
