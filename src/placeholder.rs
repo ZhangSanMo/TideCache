@@ -2,32 +2,32 @@ use anyhow::{bail, Context, Result};
 use std::mem::size_of;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
-use windows::core::PCWSTR;
+use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, NO_ERROR};
 use windows::Win32::Storage::CloudFilters::{
     CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder, CfGetPlaceholderInfo,
-    CfSetInSyncState, CfUpdatePlaceholder, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE,
-    CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA, CF_IN_SYNC_STATE_IN_SYNC,
-    CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_PLACEHOLDER_BASIC_INFO,
+    CfGetPlaceholderStateFromAttributeTag, CfSetInSyncState, CfUpdatePlaceholder,
+    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA,
+    CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_PLACEHOLDER_BASIC_INFO,
     CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
     CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
-    CF_PLACEHOLDER_INFO_BASIC, CF_SET_IN_SYNC_FLAG_NONE, CF_UPDATE_FLAG_DEHYDRATE,
-    CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_NONE,
+    CF_PLACEHOLDER_INFO_BASIC, CF_PLACEHOLDER_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE,
+    CF_UPDATE_FLAG_DEHYDRATE, CF_UPDATE_FLAG_MARK_IN_SYNC, CF_UPDATE_FLAG_NONE,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetCompressedFileSizeW, GetFileAttributesW, SetFileAttributesW,
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_NO_RECALL,
-    FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_MODE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
-    INVALID_FILE_SIZE, OPEN_EXISTING,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    INVALID_FILE_ATTRIBUTES, INVALID_FILE_SIZE, OPEN_EXISTING,
 };
 use windows::Win32::System::Ioctl::{
     FILE_ALLOCATED_RANGE_BUFFER, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_READ_FILE_USN_DATA,
 };
 use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 use crate::sync_root::{to_wide, to_wide_path};
 use crate::writeback::DirtyTracker;
@@ -306,6 +306,86 @@ pub fn is_placeholder_in_sync(path: &Path) -> Result<bool> {
             }
         }
     }
+}
+
+/// `PHCM_EXPOSE_PLACEHOLDERS` from `ntifs.h`: makes directory enumeration (`FindFirstFileExW`)
+/// return the raw `FILE_ATTRIBUTE_REPARSE_POINT` flag and `IO_REPARSE_TAG_CLOUD_*` in
+/// `WIN32_FIND_DATAW.dwReserved0` for the current thread so `CfGetPlaceholderStateFromAttributeTag`
+/// can determine `CF_PLACEHOLDER_STATE_IN_SYNC` with zero per-file `CreateFileW` syscalls.
+const PHCM_EXPOSE_PLACEHOLDERS: i8 = 2;
+
+type SetThreadPlaceholderCompatFn = unsafe extern "system" fn(i8) -> i8;
+
+fn resolve_set_thread_placeholder_compat() -> Option<SetThreadPlaceholderCompatFn> {
+    use std::sync::OnceLock;
+    static FN_PTR: OnceLock<Option<SetThreadPlaceholderCompatFn>> = OnceLock::new();
+    *FN_PTR.get_or_init(|| unsafe {
+        let ntdll = to_wide("ntdll.dll");
+        let hmod = GetModuleHandleW(PCWSTR(ntdll.as_ptr())).ok()?;
+        let proc = GetProcAddress(
+            hmod,
+            PCSTR(b"RtlSetThreadPlaceholderCompatibilityMode\0".as_ptr()),
+        )?;
+        Some(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            SetThreadPlaceholderCompatFn,
+        >(proc))
+    })
+}
+
+/// Thread-scoped RAII guard that enables `PHCM_EXPOSE_PLACEHOLDERS` and restores the previous
+/// mode on drop. If the ntdll API is unavailable or returns an error (`< 0`), `is_active()` is
+/// `false` and callers gracefully fall back to handle-based `is_placeholder_in_sync`.
+pub struct PlaceholderExposeGuard {
+    prev_mode: Option<i8>,
+    set_fn: Option<SetThreadPlaceholderCompatFn>,
+}
+
+impl PlaceholderExposeGuard {
+    pub fn enter() -> Self {
+        let Some(f) = resolve_set_thread_placeholder_compat() else {
+            return Self {
+                prev_mode: None,
+                set_fn: None,
+            };
+        };
+        let prev = unsafe { f(PHCM_EXPOSE_PLACEHOLDERS) };
+        if prev < 0 {
+            Self {
+                prev_mode: None,
+                set_fn: None,
+            }
+        } else {
+            Self {
+                prev_mode: Some(prev),
+                set_fn: Some(f),
+            }
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.prev_mode.is_some()
+    }
+}
+
+impl Drop for PlaceholderExposeGuard {
+    fn drop(&mut self) {
+        if let (Some(f), Some(prev)) = (self.set_fn, self.prev_mode) {
+            unsafe {
+                let _ = f(prev);
+            }
+        }
+    }
+}
+
+/// Determine whether a file enumerated under `PHCM_EXPOSE_PLACEHOLDERS` is an `IN_SYNC` Cloud
+/// Files placeholder purely from `WIN32_FIND_DATAW.(dwFileAttributes, dwReserved0)` — zero
+/// `CreateFileW` / `CfGetPlaceholderInfo` syscalls. Plain (non-placeholder) files and
+/// `NOT_IN_SYNC` placeholders both return `false`.
+#[inline]
+pub fn is_in_sync_from_find_data(file_attributes: u32, reparse_tag: u32) -> bool {
+    let state = unsafe { CfGetPlaceholderStateFromAttributeTag(file_attributes, reparse_tag) };
+    (state.0 & CF_PLACEHOLDER_STATE_IN_SYNC.0) != 0
 }
 
 /// Query the UTF-8 `FileIdentity` stored in a Cloud Files placeholder without hydrating it.

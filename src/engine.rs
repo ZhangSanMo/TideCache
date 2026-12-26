@@ -571,7 +571,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 Some(p) => fe_inv.invalidate_path(p),
                 None => fe_inv.invalidate_all(),
             });
-        Some(WritebackService::start(
+        Some(WritebackService::start_with_options(
             sync_root.clone(),
             cold_store.clone(),
             dirty_tracker.clone(),
@@ -579,6 +579,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             args.verbose,
             Some(on_change),
             Some(Arc::clone(&access_tracker)),
+            true,
         )?)
     } else {
         None
@@ -650,6 +651,23 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     } else {
         None
     };
+
+    if let Some(ref mut wb) = wb_service {
+        let auto_hot_on_launch = cfg.entry.auto_hot_on_launch;
+        let wait_while: Option<Arc<dyn Fn() -> bool + Send + Sync>> =
+            entry_controller.as_ref().map(|ec| {
+                let ec = Arc::clone(ec);
+                Arc::new(move || {
+                    ec.switching_state() == "to_hot"
+                        || (auto_hot_on_launch
+                            && ec.mode() == crate::entry::EntryMode::Cold
+                            && ec.policy() == crate::entry::EntryControlPolicy::Auto
+                            && ec.active_pid_count() > 0
+                            && ec.last_switch_error().is_none())
+                }) as Arc<dyn Fn() -> bool + Send + Sync>
+            });
+        wb.spawn_startup_recovery(wait_while);
+    }
 
     let mut cold_watcher = if cfg.reconcile.watch_cold_store {
         let fe_inv = Arc::clone(&fetch_engine_ref);

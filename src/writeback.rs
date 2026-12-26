@@ -1,30 +1,35 @@
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, MoveFileExW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
+    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, MoveFileExW, ReadDirectoryChangesW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED,
     FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
-    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FIND_FIRST_EX_LARGE_FETCH, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::IO::CancelIoEx;
 
 use crate::placeholder::{
-    convert_to_in_sync_placeholder, get_placeholder_identity, is_placeholder_in_sync,
-    probe_convert_lock, read_file_usn, set_in_sync_with_usn, update_placeholder_identity,
+    convert_to_in_sync_placeholder, get_placeholder_identity, is_in_sync_from_find_data,
+    is_placeholder_in_sync, probe_convert_lock, read_file_usn, set_in_sync_with_usn,
+    update_placeholder_identity, PlaceholderExposeGuard,
 };
-use crate::sync_root::to_wide_path;
+use crate::sync_root::{to_wide, to_wide_path};
 
 #[derive(Clone)]
 struct DirtyEntry {
@@ -809,6 +814,8 @@ impl WritebackFlushHandle {
 }
 
 pub struct WritebackService {
+    sync_root: PathBuf,
+    tracker: Arc<DirtyTracker>,
     stop_flag: Arc<AtomicBool>,
     watcher_done: Arc<AtomicBool>,
     raw_events: Arc<(Mutex<RawEventQueue>, Condvar)>,
@@ -827,6 +834,29 @@ impl WritebackService {
         verbose: bool,
         on_cold_change: Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
         access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
+    ) -> Result<Self> {
+        Self::start_with_options(
+            sync_root,
+            cold_store,
+            tracker,
+            debounce_ms,
+            verbose,
+            on_cold_change,
+            access_tracker,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_options(
+        sync_root: PathBuf,
+        cold_store: PathBuf,
+        tracker: Arc<DirtyTracker>,
+        debounce_ms: u64,
+        verbose: bool,
+        on_cold_change: Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
+        access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
+        defer_recovery: bool,
     ) -> Result<Self> {
         let root_wide = to_wide_path(&sync_root);
         let handle = unsafe {
@@ -890,39 +920,70 @@ impl WritebackService {
                 );
             })?;
 
-        // Run leftover NOT_IN_SYNC crash-recovery scan asynchronously *after* the
-        // ReadDirectoryChangesW watcher is active so startup/IPC connects instantly
-        // even on 100k+ file Sync Roots without missing live writes.
-        let recovery_stop = Arc::clone(&stop_flag);
-        let recovery_tracker = Arc::clone(&tracker);
-        let recovery_sync_root = sync_root;
-        let recovery_thread = thread::Builder::new()
-            .name("tidecache-recovery".to_string())
-            .spawn(move || {
-                let recovered = scan_dirty_placeholders_cancellable(
-                    &recovery_sync_root,
-                    &recovery_tracker,
-                    &recovery_stop,
-                );
-                if recovered > 0 {
-                    crate::tc_info!(
-                        "WRITEBACK",
-                        "startup recovery queued {} leftover NOT_IN_SYNC file(s)",
-                        recovered
-                    );
-                }
-            })
-            .ok();
-
-        Ok(Self {
+        let mut svc = Self {
+            sync_root,
+            tracker,
             stop_flag,
             watcher_done,
             raw_events,
             dir_handle_raw: raw_handle,
             watcher_thread: Some(watcher_thread),
             flusher_thread: Some(flusher_thread),
-            recovery_thread,
-        })
+            recovery_thread: None,
+        };
+        if !defer_recovery {
+            svc.spawn_startup_recovery(None);
+        }
+        Ok(svc)
+    }
+
+    /// Launch the asynchronous leftover `NOT_IN_SYNC` startup crash-recovery scan.
+    /// When `wait_while` is provided and returns `true` (e.g., while an initial `Cold -> Hot`
+    /// `pre-Hot alignment` reconcile is in flight), recovery yields in 50 ms steps (up to 30 s,
+    /// cancellable via `stop_flag`) so startup `Cold -> Hot` never contends with recovery I/O.
+    pub fn spawn_startup_recovery(
+        &mut self,
+        wait_while: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) {
+        if self.recovery_thread.is_some() {
+            return;
+        }
+        let recovery_stop = Arc::clone(&self.stop_flag);
+        let recovery_tracker = Arc::clone(&self.tracker);
+        let recovery_sync_root = self.sync_root.clone();
+        self.recovery_thread = thread::Builder::new()
+            .name("tidecache-recovery".to_string())
+            .spawn(move || {
+                if let Some(ref pred) = wait_while {
+                    let wait_start = Instant::now();
+                    let max_wait = Duration::from_secs(30);
+                    while pred() && wait_start.elapsed() < max_wait {
+                        if recovery_stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                if recovery_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let t0 = Instant::now();
+                let recovered = scan_dirty_placeholders_cancellable(
+                    &recovery_sync_root,
+                    &recovery_tracker,
+                    &recovery_stop,
+                );
+                let elapsed_ms = t0.elapsed().as_millis();
+                if recovered > 0 {
+                    crate::tc_info!(
+                        "WRITEBACK",
+                        "startup recovery queued {} leftover NOT_IN_SYNC file(s) in {}ms",
+                        recovered,
+                        elapsed_ms
+                    );
+                }
+            })
+            .ok();
     }
 
     pub fn flush_handle(&self) -> WritebackFlushHandle {
@@ -977,12 +1038,19 @@ impl Drop for WritebackService {
     }
 }
 
+const DIRTY_SCAN_WORKERS: usize = 4;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
 /// Walk Sync Root without triggering hydration and queue any `NOT_IN_SYNC` or plain files.
 /// Used on startup crash recovery and after `ReadDirectoryChangesW` buffer overflow.
+///
+/// Uses 4 worker threads + thread-scoped `PHCM_EXPOSE_PLACEHOLDERS` (`FindFirstFileExW` +
+/// `CfGetPlaceholderStateFromAttributeTag`) to check `CF_PLACEHOLDER_STATE_IN_SYNC` with zero
+/// per-file `CreateFileW` syscalls, falling back automatically to handle-based
+/// `is_placeholder_in_sync` if `RtlSetThreadPlaceholderCompatibilityMode` is unavailable.
 pub fn scan_dirty_placeholders(sync_root: &Path, tracker: &DirtyTracker) -> usize {
-    let mut found = 0usize;
-    scan_dirty_recursive(sync_root, sync_root, tracker, None, &mut found);
-    found
+    scan_dirty_placeholders_impl(sync_root, tracker, None)
 }
 
 fn scan_dirty_placeholders_cancellable(
@@ -990,21 +1058,216 @@ fn scan_dirty_placeholders_cancellable(
     tracker: &DirtyTracker,
     stop_flag: &AtomicBool,
 ) -> usize {
-    let mut found = 0usize;
-    scan_dirty_recursive(sync_root, sync_root, tracker, Some(stop_flag), &mut found);
-    found
+    scan_dirty_placeholders_impl(sync_root, tracker, Some(stop_flag))
 }
 
-fn scan_dirty_recursive(
+fn scan_dirty_placeholders_impl(
     sync_root: &Path,
-    cur: &Path,
     tracker: &DirtyTracker,
     stop_flag: Option<&AtomicBool>,
+) -> usize {
+    if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+        return 0;
+    }
+    if !sync_root.exists() {
+        return 0;
+    }
+
+    struct ScanQueueState {
+        pending: VecDeque<(PathBuf, String)>,
+        active: usize,
+    }
+
+    let queue = (
+        Mutex::new(ScanQueueState {
+            pending: VecDeque::from([(sync_root.to_path_buf(), String::new())]),
+            active: 0,
+        }),
+        Condvar::new(),
+    );
+    let total_found = AtomicUsize::new(0);
+
+    thread::scope(|s| {
+        for _ in 0..DIRTY_SCAN_WORKERS {
+            s.spawn(|| {
+                let expose_guard = PlaceholderExposeGuard::enter();
+                let fast_mode = expose_guard.is_active();
+                let mut local_subdirs: Vec<(PathBuf, String)> = Vec::new();
+                let mut local_found = 0usize;
+
+                loop {
+                    let next_item = {
+                        let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                                break None;
+                            }
+                            if let Some(item) = q.pending.pop_front() {
+                                q.active += 1;
+                                break Some(item);
+                            }
+                            if q.active == 0 {
+                                break None;
+                            }
+                            q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+
+                    let Some((cur_dir, rel_prefix)) = next_item else {
+                        break;
+                    };
+
+                    local_subdirs.clear();
+                    if fast_mode {
+                        scan_dirty_dir_fast(
+                            &cur_dir,
+                            &rel_prefix,
+                            tracker,
+                            stop_flag,
+                            &mut local_subdirs,
+                            &mut local_found,
+                        );
+                    } else {
+                        scan_dirty_dir_fallback(
+                            &cur_dir,
+                            &rel_prefix,
+                            tracker,
+                            stop_flag,
+                            &mut local_subdirs,
+                            &mut local_found,
+                        );
+                    }
+
+                    {
+                        let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                        q.active -= 1;
+                        if !stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                            for sd in local_subdirs.drain(..) {
+                                q.pending.push_back(sd);
+                            }
+                        } else {
+                            local_subdirs.clear();
+                        }
+                        queue.1.notify_all();
+                    }
+                }
+
+                if local_found > 0 {
+                    total_found.fetch_add(local_found, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+
+    total_found.load(Ordering::Relaxed)
+}
+
+fn build_find_pattern(dir: &Path) -> Vec<u16> {
+    let raw = dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    let mut pattern = if trimmed.starts_with(r"\\?\") || trimmed.starts_with(r"\\.\") {
+        trimmed.to_string()
+    } else if let Some(unc) = trimmed.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{}", unc)
+    } else {
+        format!(r"\\?\{}", trimmed)
+    };
+    pattern.push_str(r"\*");
+    to_wide(&pattern)
+}
+
+fn scan_dirty_dir_fast(
+    cur: &Path,
+    rel_prefix: &str,
+    tracker: &DirtyTracker,
+    stop_flag: Option<&AtomicBool>,
+    out_subdirs: &mut Vec<(PathBuf, String)>,
     found: &mut usize,
 ) {
-    if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-        return;
+    let pattern = build_find_pattern(cur);
+    let mut fd = WIN32_FIND_DATAW::default();
+    let handle = match unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            (&mut fd as *mut WIN32_FIND_DATAW).cast(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    } {
+        Ok(h) => h,
+        Err(_) => return,
+    };
+
+    loop {
+        if stop_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            break;
+        }
+        let name_len = fd
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(fd.cFileName.len());
+        let name_slice = &fd.cFileName[..name_len];
+        let is_dot = (name_len == 1 && name_slice[0] == b'.' as u16)
+            || (name_len == 2 && name_slice[0] == b'.' as u16 && name_slice[1] == b'.' as u16);
+
+        if !is_dot && name_len > 0 {
+            let attrs = fd.dwFileAttributes;
+            let tag = fd.dwReserved0;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+
+            if is_dir {
+                // Skip NTFS junctions (e.g., auto-passthrough dirs) and symlinks,
+                // while still recursing into Cloud Files directory placeholders.
+                let is_link_or_junction = is_reparse
+                    && (tag == IO_REPARSE_TAG_MOUNT_POINT || tag == IO_REPARSE_TAG_SYMLINK);
+                if !is_link_or_junction {
+                    let file_name = OsString::from_wide(name_slice);
+                    let name_str = file_name.to_string_lossy();
+                    let rel_str = if rel_prefix.is_empty() {
+                        name_str.into_owned()
+                    } else {
+                        format!("{}\\{}", rel_prefix, name_str)
+                    };
+                    out_subdirs.push((cur.join(&file_name), rel_str));
+                }
+            } else {
+                let is_symlink = is_reparse && tag == IO_REPARSE_TAG_SYMLINK;
+                if !is_symlink && !is_in_sync_from_find_data(attrs, tag) {
+                    let file_name = OsString::from_wide(name_slice);
+                    let name_str = file_name.to_string_lossy();
+                    let rel_str = if rel_prefix.is_empty() {
+                        name_str.into_owned()
+                    } else {
+                        format!("{}\\{}", rel_prefix, name_str)
+                    };
+                    tracker.mark_dirty(&rel_str);
+                    *found += 1;
+                }
+            }
+        }
+
+        if unsafe { FindNextFileW(handle, &mut fd) }.is_err() {
+            break;
+        }
     }
+
+    unsafe {
+        let _ = FindClose(handle);
+    }
+}
+
+fn scan_dirty_dir_fallback(
+    cur: &Path,
+    rel_prefix: &str,
+    tracker: &DirtyTracker,
+    stop_flag: Option<&AtomicBool>,
+    out_subdirs: &mut Vec<(PathBuf, String)>,
+    found: &mut usize,
+) {
     let Ok(rd) = fs::read_dir(cur) else {
         return;
     };
@@ -1018,17 +1281,19 @@ fn scan_dirty_recursive(
         if ft.is_symlink() {
             continue;
         }
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        let rel_str = if rel_prefix.is_empty() {
+            name_str.into_owned()
+        } else {
+            format!("{}\\{}", rel_prefix, name_str)
+        };
         let path = entry.path();
         if ft.is_dir() {
-            scan_dirty_recursive(sync_root, &path, tracker, stop_flag, found);
-        } else if ft.is_file() {
-            if let Ok(rel_path) = path.strip_prefix(sync_root) {
-                let rel_str = rel_path.to_string_lossy().replace('/', "\\");
-                if !is_placeholder_in_sync(&path).unwrap_or(true) {
-                    tracker.mark_dirty(&rel_str);
-                    *found += 1;
-                }
-            }
+            out_subdirs.push((path, rel_str));
+        } else if ft.is_file() && !is_placeholder_in_sync(&path).unwrap_or(true) {
+            tracker.mark_dirty(&rel_str);
+            *found += 1;
         }
     }
 }
@@ -2445,5 +2710,244 @@ mod tests {
         );
         assert_eq!(fs::read(cold_store.join("Game_26.db")).unwrap(), b"payload-v1");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_scan_dirty_placeholders_parallel_fast_path_and_skips_junction() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_fast_dirty_scan_{}",
+            std::process::id()
+        ));
+        let sync_root = base.join("sync");
+        let external = base.join("external_passthrough");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(sync_root.join("a\\b")).unwrap();
+        fs::create_dir_all(sync_root.join("c")).unwrap();
+        fs::create_dir_all(&external).unwrap();
+
+        fs::write(sync_root.join("root.txt"), b"r").unwrap();
+        fs::write(sync_root.join("a\\b\\deep.dat"), b"d").unwrap();
+        fs::write(sync_root.join("c\\sibling.log"), b"s").unwrap();
+        fs::write(external.join("should_not_scan.bin"), b"ext").unwrap();
+
+        // Create an NTFS junction inside sync_root pointing to external dir (simulates auto-passthrough).
+        let junc = sync_root.join("passthrough_dir");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc.to_string_lossy(),
+                &external.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J should succeed");
+
+        let guard = PlaceholderExposeGuard::enter();
+        assert!(
+            guard.is_active(),
+            "RtlSetThreadPlaceholderCompatibilityMode should be available on Windows 10+"
+        );
+        drop(guard);
+
+        let tracker = DirtyTracker::new();
+        let found = scan_dirty_placeholders(&sync_root, &tracker);
+        assert_eq!(found, 3, "should detect all 3 plain files and skip junction");
+        assert!(tracker.is_dirty("root.txt"));
+        assert!(tracker.is_dirty("a\\b\\deep.dat"));
+        assert!(tracker.is_dirty("c\\sibling.log"));
+        assert!(!tracker.is_dirty("passthrough_dir\\should_not_scan.bin"));
+
+        let _ = fs::remove_dir(&junc);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_spawn_startup_recovery_staggers_until_gate_clears() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_recovery_stagger_{}",
+            std::process::id()
+        ));
+        let sync_root = base.join("sync");
+        let cold_store = base.join("cold");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sync_root).unwrap();
+        fs::create_dir_all(&cold_store).unwrap();
+        fs::write(sync_root.join("leftover.sav"), b"save-data").unwrap();
+
+        let tracker = Arc::new(DirtyTracker::new());
+        let mut svc = WritebackService::start_with_options(
+            sync_root.clone(),
+            cold_store.clone(),
+            Arc::clone(&tracker),
+            60_000, // keep pending in tracker so we can observe queued dirty item
+            false,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+
+        let gate_busy = Arc::new(AtomicBool::new(true));
+        let gate_ref = Arc::clone(&gate_busy);
+        svc.spawn_startup_recovery(Some(Arc::new(move || gate_ref.load(Ordering::Acquire))));
+
+        // While gate_busy is true, recovery must NOT queue leftover.sav.
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            tracker.pending_len(),
+            0,
+            "startup recovery must wait while pre-Hot alignment gate is busy"
+        );
+
+        // Once gate clears, recovery scans and queues leftover.sav promptly.
+        gate_busy.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !tracker.is_dirty("leftover.sav") {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            tracker.is_dirty("leftover.sav"),
+            "startup recovery should queue leftover.sav once gate clears"
+        );
+
+        svc.stop();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore]
+    fn verify_fast_dirty_scan_real_cfapi_4_states() {
+        let base = PathBuf::from(format!(
+            r"E:\TideCache\logs\_cfapi_dirty_probe_{}",
+            std::process::id()
+        ));
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(cold_dir.join("sub")).unwrap();
+        fs::write(cold_dir.join("sub\\dehydrated_insync.bin"), b"cold-payload-1234").unwrap();
+
+        crate::sync_root::register_sync_root(&sync_dir).unwrap();
+        let run_result = std::panic::catch_unwind(|| {
+            // 1. Dehydrated IN_SYNC placeholder (inside a cloud placeholder directory `sub`)
+            let _ = crate::placeholder::sync_placeholders(&cold_dir, &sync_dir).unwrap();
+            let p_dehydrated = sync_dir.join("sub\\dehydrated_insync.bin");
+            assert!(
+                is_placeholder_in_sync(&p_dehydrated).unwrap(),
+                "dehydrated placeholder must be IN_SYNC"
+            );
+
+            // 2. Hydrated IN_SYNC placeholder
+            let p_hydrated = sync_dir.join("sub\\hydrated_insync.bin");
+            fs::write(&p_hydrated, b"hydrated-insync-data").unwrap();
+            convert_to_in_sync_placeholder(&p_hydrated, "sub\\hydrated_insync.bin").unwrap();
+            assert!(
+                is_placeholder_in_sync(&p_hydrated).unwrap(),
+                "hydrated placeholder must be IN_SYNC"
+            );
+
+            // 3. Modified NOT_IN_SYNC placeholder (via explicit CfSetInSyncState + write)
+            let p_modified = sync_dir.join("sub\\modified_not_insync.bin");
+            fs::write(&p_modified, b"v1-data").unwrap();
+            convert_to_in_sync_placeholder(&p_modified, "sub\\modified_not_insync.bin").unwrap();
+            assert!(is_placeholder_in_sync(&p_modified).unwrap());
+            set_in_sync_with_usn(&p_modified, false, None).unwrap();
+            fs::write(&p_modified, b"v2-modified-data").unwrap();
+            assert!(
+                !is_placeholder_in_sync(&p_modified).unwrap(),
+                "modified placeholder must be NOT_IN_SYNC"
+            );
+
+            // 4. Direct game overwrite on hydrated IN_SYNC placeholder (NO manual CfSetInSyncState)
+            let p_direct_overwrite = sync_dir.join("sub\\direct_overwrite.sav");
+            fs::write(&p_direct_overwrite, b"save-v1").unwrap();
+            convert_to_in_sync_placeholder(&p_direct_overwrite, "sub\\direct_overwrite.sav").unwrap();
+            assert!(is_placeholder_in_sync(&p_direct_overwrite).unwrap());
+            fs::write(&p_direct_overwrite, b"save-v2-game-write").unwrap();
+            let direct_old = is_placeholder_in_sync(&p_direct_overwrite).unwrap();
+            assert!(!direct_old, "cldflt must auto-clear IN_SYNC on direct write");
+
+            // 5. 1-byte append on hydrated IN_SYNC placeholder (NO manual CfSetInSyncState)
+            let p_append = sync_dir.join("sub\\append_1byte.log");
+            fs::write(&p_append, b"line1").unwrap();
+            convert_to_in_sync_placeholder(&p_append, "sub\\append_1byte.log").unwrap();
+            assert!(is_placeholder_in_sync(&p_append).unwrap());
+            {
+                let mut f = fs::OpenOptions::new().append(true).open(&p_append).unwrap();
+                f.write_all(b"!").unwrap();
+                f.sync_all().unwrap();
+            }
+            let append_old_in_sync = is_placeholder_in_sync(&p_append).unwrap();
+
+            // 6. Read-only hydrated IN_SYNC placeholder
+            let p_readonly = sync_dir.join("sub\\readonly_insync.pak");
+            fs::write(&p_readonly, b"immutable-pak").unwrap();
+            convert_to_in_sync_placeholder(&p_readonly, "sub\\readonly_insync.pak").unwrap();
+            let mut perms = fs::metadata(&p_readonly).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(&p_readonly, perms).unwrap();
+            assert!(is_placeholder_in_sync(&p_readonly).unwrap());
+
+            // 7. Brand-new plain (non-placeholder) file
+            let p_plain = sync_dir.join("sub\\plain_new.bin");
+            fs::write(&p_plain, b"brand-new-plain").unwrap();
+            assert!(
+                !is_placeholder_in_sync(&p_plain).unwrap(),
+                "plain file must be NOT_IN_SYNC"
+            );
+
+            // Run fast zero-handle parallel dirty scan and verify 100% match with CfGetPlaceholderInfo
+            let tracker = DirtyTracker::new();
+            let found = scan_dirty_placeholders(&sync_dir, &tracker);
+            println!(
+                "CFAPI 7-state probe: found={} dehydrated_dirty={} hydrated_dirty={} readonly_dirty={} modified_dirty={} direct_overwrite_dirty={} append_dirty={} (append_old_in_sync={}) plain_dirty={}",
+                found,
+                tracker.is_dirty("sub\\dehydrated_insync.bin"),
+                tracker.is_dirty("sub\\hydrated_insync.bin"),
+                tracker.is_dirty("sub\\readonly_insync.pak"),
+                tracker.is_dirty("sub\\modified_not_insync.bin"),
+                tracker.is_dirty("sub\\direct_overwrite.sav"),
+                tracker.is_dirty("sub\\append_1byte.log"),
+                append_old_in_sync,
+                tracker.is_dirty("sub\\plain_new.bin"),
+            );
+            // Clear readonly before cleanup
+            let mut perms2 = fs::metadata(&p_readonly).unwrap().permissions();
+            perms2.set_readonly(false);
+            let _ = fs::set_permissions(&p_readonly, perms2);
+
+            let expected_found = if append_old_in_sync { 3 } else { 4 };
+            assert_eq!(found, expected_found, "must match CfGetPlaceholderInfo count exactly");
+            assert!(!tracker.is_dirty("sub\\dehydrated_insync.bin"));
+            assert!(!tracker.is_dirty("sub\\hydrated_insync.bin"));
+            assert!(!tracker.is_dirty("sub\\readonly_insync.pak"));
+            assert!(tracker.is_dirty("sub\\modified_not_insync.bin"));
+            assert!(tracker.is_dirty("sub\\direct_overwrite.sav"));
+            assert_eq!(tracker.is_dirty("sub\\append_1byte.log"), !append_old_in_sync);
+            assert!(tracker.is_dirty("sub\\plain_new.bin"));
+        });
+
+        let _ = crate::sync_root::unregister_sync_root(&sync_dir);
+        let _ = fs::remove_dir_all(&base);
+        if let Err(e) = run_result {
+            std::panic::resume_unwind(e);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_fast_dirty_scan_real_sync_root() {
+        let sync_root = Path::new(r"E:\TideCacheRoot");
+        assert!(sync_root.exists(), "E:\\TideCacheRoot must exist");
+        let tracker = DirtyTracker::new();
+        let t0 = Instant::now();
+        let found = scan_dirty_placeholders(sync_root, &tracker);
+        let elapsed_ms = t0.elapsed().as_millis();
+        println!(
+            "REAL_SYNC_ROOT_FAST_SCAN: elapsed_ms={} found={}",
+            elapsed_ms, found
+        );
     }
 }

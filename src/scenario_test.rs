@@ -1441,14 +1441,18 @@ fn gate10_phase12_smart_auto_switch(
             bail!("expected hot after track-pid auto_hot, got {}", s1.entry_mode);
         }
 
-        // 2. Exclusive-locked .tmp blocks Update Retreat even under a 5 MiB write burst.
-        let tmp_handle = OpenOptions::new()
+        // 2. Exclusive-locked large (>= 5 MiB) patch.tmp blocks Update Retreat even under a 5 MiB write burst.
+        let mut tmp_handle = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .share_mode(0)
             .open(entry_dir.join("patch.tmp"))
             .context("open patch.tmp")?;
+        tmp_handle
+            .write_all(&pattern_bytes(6 * 1024 * 1024, 0x5C))
+            .context("write 6 MiB to locked patch.tmp")?;
+        tmp_handle.flush().context("flush patch.tmp")?;
         fs::create_dir_all(entry_dir.join("Logs\\Patch"))
             .context("create_dir_all Logs\\Patch in entry")?;
         let chunk1 = pattern_bytes(5 * 1024 * 1024, 0x3A);
