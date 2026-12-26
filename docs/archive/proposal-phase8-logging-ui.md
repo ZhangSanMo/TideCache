@@ -1,6 +1,7 @@
 # Phase 8 Design & Handoff Plan: Logging, Config, Tray Daemon, IPC & Iced UI
 
-> Baseline: `main` at `dd4a6b9` (Phase 0–7 complete, 9/9 unit tests + Phase 1/2/4/5/6/7 suites PASS, 0 warnings).
+> Status: **Implemented, Verified & Archived** (Phases 8A–8D complete; superseded in part by Phases 9–12, e.g., `reconcile.interval_secs = 0`, `%LOCALAPPDATA%\TideCache\state\`, `[entry]`, and `[pin]`-only rules). Active runtime invariants now live in [`../architecture.md`](../architecture.md) and [`../roadmap.md`](../roadmap.md).
+> Historical baseline: `main` at `dd4a6b9` (Phase 0–7 complete, 9/9 unit tests + Phase 1/2/4/5/6/7 suites PASS, 0 warnings).
 > Decisions locked: **Config file (`config.toml`) is mandatory**; **UI stack is `iced` (native Rust)** isolated from the core daemon.
 
 ## 1. Non-Negotiable Constraints

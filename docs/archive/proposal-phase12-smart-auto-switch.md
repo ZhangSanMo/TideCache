@@ -1,5 +1,7 @@
 # Phase 12 Design Proposal: Hot-Start Smart Update Retreat, Auto-Passthrough & Minimalist UI
 
+> Status: **Implemented, Verified & Archived** (2026-12-25, Phases 12A + 12B + 12C + 4×3 concurrency hardenings + Gate 10; 2026-12-26 dogfooding hardening subsequently replaced `.log`-extension retreat heuristics with pure behavior-based `retreat_blocking_pending_count` and universal `SkippedStaleCold`). Active runtime invariants now live in [`../architecture.md`](../architecture.md) and [`../roadmap.md`](../roadmap.md).
+
 ## 1. 背景与核心诉求
 
 当前 Phase 11 的冷热入口（`Cold <-> Hot`）依赖两项手动维护的 glob 配置：

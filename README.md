@@ -3,40 +3,36 @@
 基于 Windows 原生 Cloud Files API（`cldapi.dll` + `cldflt.sys`）与 Rust 构建的 **HDD → SSD 冷热分层加速引擎**：
 
 - **零自定义内核驱动、零 UAC 提权**：直接依托原生 `cldflt.sys` 与 NTFS 稀疏占位符，规避驱动签名与反作弊拦截。
-- **默认冷入口（Zero-TBW 更新）与无感切热**：统一三路径模型（`entry_path` 固定 NTFS Junction、`cold_store` 机械盘源目录、`sync_root` SSD 热缓存），日常更新/校验直落 HDD（`0 B` SSD TBW），应用启动时经 `SetWinEventHook` 亚毫秒原子切换至 SSD 热加速，退出冷却后自动回冷并内置脏文件/活跃进程/断盘/并发防呆闸门。
+- **默认冷入口（Zero-TBW 更新）与智能冷热切换**：统一三路径模型（`entry_path` 固定 NTFS Junction、`cold_store` 机械盘源目录、`sync_root` SSD 热缓存），日常更新/校验直落 HDD（`0 B` SSD TBW）；应用/启动器经 `SetWinEventHook` 亚毫秒自动切热，热态遇到更新写风暴自动安全退冷，更完静默后自动回热，并对纯写入大目录（默认 `>= 256 MiB`）自动建直通 Junction。
 - **字节区间级局部水合（Partial Hydration）**：大体积资源包（如 10–50 GB `.pak`）仅将实际读取的热区间水合到 SSD，其余区间保持稀疏空洞。
-- **HDD 为唯一真相源 & 保护 SSD TBW**：内置 S3-FIFO（含 Ghost 队列与 `16 MiB` 局部脱水）、热度持久化、`4 KiB` 慢启动 + 等比预读上限、独立 `RamReadCache`（`512 KiB` HDD 分片）、分级 TBW 熔断（70% 软限 / 100% 硬限）、`NOT_CONTENT_INDEXED` 防索引以及脏文件双保险回写。
+- **HDD 为唯一真相源 & 保护 SSD TBW**：内置 S3-FIFO（含 Ghost 队列与 `16 MiB` 局部脱水）、热度持久化、`4 KiB` 慢启动 + 等比预读上限、独立 `RamReadCache`（`512 KiB` HDD 分片）、分级 TBW 熔断（70% 软限 / 100% 硬限）、`NOT_CONTENT_INDEXED` 防索引、零句柄 4 线程脏扫描与脏文件双保险回写。
+- **原生托盘常驻与双语监控面板**：`tidecache-tray.exe` 进程内托管引擎与本地 `127.0.0.1` HTTP/JSON IPC，`tidecache-ui.exe`（`iced` + `tiny-skia`）提供中英双语实时监控、策略控制与诊断包导出，关闭界面零驻留开销。
 
 ## 环境要求
 
 - Windows 10 20H2（Build 19042）及以上 / Windows 11，NTFS 分区，**普通用户交互桌面会话运行**（不支持 Session 0）
 - Rust `stable-x86_64-pc-windows-gnu`（或 `msvc`）
 
-## 编译与日常挂载
+## 编译与日常使用
 
 ```powershell
-# 1. 编译 Release
+# 1. 编译核心引擎 + 托盘程序（target/release/tidecache-cli.exe, tidecache-tray.exe）
 cargo build --release
 
-# 2. 注册并初始化 SSD Sync Root 占位符（假设 F:\Games 为机械盘冷源，E:\TideCacheRoot 为 SSD 缓存挂载点）
-.\target\release\tidecache-cli.exe register --sync-root E:\TideCacheRoot
-.\target\release\tidecache-cli.exe sync-placeholders --cold-store F:\Games --sync-root E:\TideCacheRoot
+# 2. 编译独立监控界面（ui/target/release/tidecache-ui.exe，可同步到 target/release/）
+cargo build --release --manifest-path ui/Cargo.toml
 
-# 3. 启动守护挂载（开启写回、事件驱动同步、50 GiB 水位淘汰、每日 20 GiB TBW 预算与规则引擎）
-.\target\release\tidecache-cli.exe mount `
-  --cold-store F:\Games `
-  --sync-root E:\TideCacheRoot `
-  --workers 4 `
-  --enable-writeback `
-  --reconcile-interval-secs 0 `
-  --max-cache-mb 51200 `
-  --high-watermark 85 `
-  --low-watermark 70 `
-  --emergency-watermark 95 `
-  --min-residency-secs 120 `
-  --daily-tbw-budget-mb 20480 `
-  --tbw-state-file F:\Games\.tidecache_tbw.state `
-  --rules-file .\rules.example.toml
+# 3. 首次初始化配置（%APPDATA%\TideCache\config.toml，配置 entry_path / cold_store / sync_root）
+.\target\release\tidecache-cli.exe init-config
+
+# 4. 启动托盘守护进程（或直接启动 tidecache-ui.exe 自动拉起托盘）
+.\target\release\tidecache-tray.exe
+
+# 5. 可选：查看状态 / 触发操作 / 安全退出 / 配置登录自启
+.\target\release\tidecache-cli.exe status
+.\target\release\tidecache-cli.exe trigger reconcile
+.\target\release\tidecache-cli.exe stop
+.\target\release\tidecache-cli.exe autostart install
 ```
 
 ## 实测性能（TOSHIBA HDWD120 2TB SATA HDD → KIOXIA-EXCERIA G2 NVMe SSD，`deb7b21`）
@@ -69,15 +65,18 @@ cargo build --release
 ## 集成验收与基准命令
 
 ```powershell
-# Phase 0–11 自动化门禁验收（严格限定在 .sandbox 目录内）
+# 单元测试（0 B 磁盘写入）
+cargo test
+cargo test --manifest-path ui/Cargo.toml
+
+# Phase 0–12 实机 CFAPI 门禁验收（需交互式桌面会话，严格限定在 .sandbox 目录内）
 .\target\release\tidecache-cli.exe poc-test --sandbox-dir E:\TideCache\.sandbox_poc --size-mb 1024
 .\target\release\tidecache-cli.exe phase1-test --sandbox-dir E:\TideCache\.sandbox_poc
-.\target\release\tidecache-cli.exe phase2-test --sandbox-dir E:\TideCache\.sandbox_poc
-.\target\release\tidecache-cli.exe phase4-test --sandbox-dir E:\TideCache\.sandbox_poc
 .\target\release\tidecache-cli.exe phase8-test --sandbox-dir E:\TideCache\.sandbox_p8
 .\target\release\tidecache-cli.exe phase11-test
+.\target\release\tidecache-cli.exe scenario-test --gate 10
 
-# Phase 3 真实磁盘基准测试（自动清理临时沙盒）
+# 真实磁盘基准测试（自动清理临时沙盒）
 .\target\release\tidecache-cli.exe bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256
 ```
 
@@ -86,5 +85,6 @@ cargo build --release
 - [跨模块架构与不变量](docs/architecture.md)
 - [分阶段路线图与验收门控](docs/roadmap.md)
 - [Cloud Files API 与工具链实战陷阱](docs/cfapi-gotchas.md)
+- [进程感知归因与冷扫治理](docs/process-attribution.md)
 - [Pin 规则配置模板](rules.example.toml)
 - [Agent 协作指南](AGENTS.md)

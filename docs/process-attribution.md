@@ -37,4 +37,4 @@ TideCache 通过 Windows Cloud Files API 原生标志 `CF_CONNECT_FLAG_REQUIRE_P
 
 1. **观测定位（本模块）**：通过 `diag-bundle.json` 确认具体进程以及 `<kernel/null>` / `<system:4>` 的真实写入占比。
 2. **OS 原生排除**：Windows Search 由 `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` 兜底；Windows Defender 或第三方备份/杀软直接将 `Sync Root` 加入对应软件排除列表。
-3. **目录物理隔离**：若存在确定性冷目录（归档游戏、录像、日志、安装包）的持续扫盘，优先配置 `[entry].passthrough_dirs`（NTFS Directory Junction，见 [`docs/architecture.md`](architecture.md) 与归档提案 [`docs/archive/proposal-zero-tbw-cold-passthrough.md`](archive/proposal-zero-tbw-cold-passthrough.md)），物理绕过 `cldflt.sys`，对所有进程（含内核驱动）天然 `0 B` TBW 且零 I/O 报错。
+3. **目录物理隔离**：若存在确定性冷目录（归档游戏、录像、日志、安装包）的持续扫盘，可通过 `[entry].passthrough_dirs` 手动直通，或由 Phase 12 `AutoPassthroughManager`（`auto_passthrough_threshold_mb`，默认 `256 MiB` 纯写入目录）自动转为 NTFS Directory Junction（见 [`docs/architecture.md`](architecture.md)），物理绕过 `cldflt.sys`，对所有进程（含内核驱动）天然 `0 B` TBW 且零 I/O 报错。
