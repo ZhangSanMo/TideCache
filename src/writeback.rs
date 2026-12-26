@@ -1237,8 +1237,10 @@ fn drain_and_classify_raw_events(
                             .map(|e| e.to_string_lossy().to_ascii_lowercase())
                             .unwrap_or_default();
                         let cold_exists = cold_store.join(rel_name).exists();
-                        crate::logging::record_event(
+                        crate::logging::record_event_dedup(
                             "probe_cold_stale_ssd_write",
+                            &format!("cold_stale_ssd_write:{}", DirtyTracker::normalize(rel_name)),
+                            crate::logging::DEFAULT_DEDUP_WINDOW,
                             serde_json::json!({
                                 "rel_path": rel_name,
                                 "ext": ext,
@@ -1302,8 +1304,15 @@ fn process_pending_ops(
         }
     }
 
-    // 2. Dirty file write-backs (small files first so saves/configs flush ahead of huge logs)
-    let mut ready = tracker.take_ready(debounce, ignore_backoff);
+    // 2. Dirty file write-backs (small files first so saves/configs flush ahead of huge logs).
+    // In Cold mode background ticks (non-flush), coalesce rapid residual writes (e.g. external
+    // updaters hammering SQLite DBs) over 15s to cut redundant HDD writeback churn ~10x.
+    let effective_debounce = if !ignore_backoff && tracker.is_cold_mode() {
+        debounce.max(Duration::from_secs(15))
+    } else {
+        debounce
+    };
+    let mut ready = tracker.take_ready(effective_debounce, ignore_backoff);
     if ready.len() > 1 {
         ready.sort_by_key(|(_, orig_rel, _)| {
             fs::metadata(sync_root.join(orig_rel))
@@ -2376,6 +2385,65 @@ mod tests {
         tracker.record_cfapi_read_bytes(512 * 1024);
         assert_eq!(tracker.cfapi_read_window_bytes(), 1536 * 1024);
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_cold_mode_residual_debounce_coalescing() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_cold_debounce_{}",
+            std::process::id()
+        ));
+        let sync_root = base.join("sync");
+        let cold_store = base.join("cold");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&sync_root).unwrap();
+        fs::create_dir_all(&cold_store).unwrap();
+
+        let sync_file = sync_root.join("Game_26.db");
+        fs::write(&sync_file, b"payload-v1").unwrap();
+
+        let tracker = DirtyTracker::new();
+        let cold_flag = Arc::new(AtomicBool::new(true));
+        tracker.set_cold_mode_flag(cold_flag);
+        tracker.mark_dirty("Game_26.db");
+
+        // Normal background tick (ignore_backoff=false) in Cold mode must hold back
+        // a freshly dirty file even when base debounce is 0ms (coalesced to 15s).
+        let mut copy_buf = vec![0u8; 4096];
+        process_pending_ops(
+            &sync_root,
+            &cold_store,
+            &tracker,
+            Duration::from_millis(0),
+            false,
+            false,
+            &None,
+            &None,
+            &mut copy_buf,
+        );
+        assert_eq!(
+            tracker.pending_len(),
+            1,
+            "Cold-mode background tick should coalesce fresh residual write"
+        );
+        assert!(!cold_store.join("Game_26.db").exists());
+
+        // Explicit flush (ignore_backoff=true) must bypass the 15s Cold coalesce and write
+        // to cold_store immediately (note: in a non-CFAPI temp dir CfConvertToPlaceholder
+        // returns ERROR_INVALID_FUNCTION after the cold write succeeds, so verify the cold file).
+        process_pending_ops(
+            &sync_root,
+            &cold_store,
+            &tracker,
+            Duration::from_millis(0),
+            true,
+            false,
+            &None,
+            &None,
+            &mut copy_buf,
+        );
+        assert_eq!(fs::read(cold_store.join("Game_26.db")).unwrap(), b"payload-v1");
         let _ = fs::remove_dir_all(&base);
     }
 }

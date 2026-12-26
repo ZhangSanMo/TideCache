@@ -2064,6 +2064,10 @@ impl EntryController {
             || is_path_inside(exe_path, &self.sync_root)
     }
 
+    pub fn is_direct_sync_root_path(&self, exe_path: &Path) -> bool {
+        is_path_inside(exe_path, &self.sync_root)
+    }
+
     pub fn is_ignored_exe(&self, exe_path: &Path) -> bool {
         let matcher = self
             .ignore_matcher
@@ -3642,6 +3646,37 @@ unsafe extern "system" fn entry_win_event_proc(
                 .unwrap_or_else(|| exe_path.display().to_string());
             st.controller.record_ignored_exe(&exe_name);
             return;
+        }
+        // Detect processes launched directly from sync_root while in Cold mode
+        // (strong signal that an external launcher cached sync_root instead of entry_path).
+        if st.controller.mode() == EntryMode::Cold
+            && st.controller.is_direct_sync_root_path(&exe_path)
+        {
+            let exe_name = exe_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| exe_path.display().to_string());
+            let dedup_key = format!("sync_root_bypass:{}", exe_name.to_ascii_lowercase());
+            crate::logging::record_event_dedup(
+                "entry_sync_root_bypass",
+                &dedup_key,
+                crate::logging::DEFAULT_DEDUP_WINDOW,
+                serde_json::json!({
+                    "pid": pid,
+                    "exe": exe_name,
+                    "exe_path": exe_path.display().to_string(),
+                    "policy": st.controller.policy().as_str(),
+                }),
+            );
+            crate::tc_log_dedup!(
+                crate::logging::LogLevel::Warn,
+                "ENTRY",
+                &dedup_key,
+                "Process {} (pid={}) launched directly from sync_root while in Cold mode ({}) — check if external launcher saved sync_root instead of entry_path",
+                exe_name,
+                pid,
+                exe_path.display()
+            );
         }
         // Immediately register PID + bump epoch (microsecond leaf lock) so any in-flight
         // auto-cold aborts before flipping, then offload reconcile/flip to the async worker

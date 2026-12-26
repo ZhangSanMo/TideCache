@@ -202,6 +202,16 @@ pub struct StatusSnapshot {
     pub update_retreat_state: String,
     #[serde(default)]
     pub auto_passthrough_dirs: Vec<String>,
+    #[serde(default)]
+    pub cold_penetration_active: bool,
+    #[serde(default)]
+    pub cold_penetration_bytes: u64,
+    #[serde(default)]
+    pub cold_penetration_requests: u64,
+    #[serde(default)]
+    pub cold_penetration_process: Option<String>,
+    #[serde(default)]
+    pub cold_penetration_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1264,6 +1274,11 @@ mod tests {
                 smart_auto_hot: false,
                 update_retreat_state: String::new(),
                 auto_passthrough_dirs: vec![],
+                cold_penetration_active: false,
+                cold_penetration_bytes: 0,
+                cold_penetration_requests: 0,
+                cold_penetration_process: None,
+                cold_penetration_pid: None,
             }
         }
     }

@@ -403,6 +403,16 @@ struct StatusSnapshot {
     update_retreat_state: String,
     #[serde(default)]
     auto_passthrough_dirs: Vec<String>,
+    #[serde(default)]
+    cold_penetration_active: bool,
+    #[serde(default)]
+    cold_penetration_bytes: u64,
+    #[serde(default)]
+    cold_penetration_requests: u64,
+    #[serde(default)]
+    cold_penetration_process: Option<String>,
+    #[serde(default)]
+    cold_penetration_pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -531,7 +541,9 @@ struct ConfigEditor {
     cold_store: String,
     sync_root: String,
     ignore_exes: String,
+    ignore_exes_draft: String,
     passthrough_dirs: String,
+    passthrough_dirs_draft: String,
     smart_auto_hot: bool,
     show_advanced_entry: bool,
     profile: String,
@@ -540,6 +552,82 @@ struct ConfigEditor {
     profiles: Vec<ProfilePreset>,
     pin_presets: Vec<PinPreset>,
     error: Option<String>,
+}
+
+impl ConfigEditor {
+    /// Flushes any uncommitted tag-editor draft inputs into their CSV fields so
+    /// clicking "Save Config" never drops text the user typed without pressing Enter.
+    fn flush_tag_drafts(&mut self) {
+        if !self.ignore_exes_draft.trim().is_empty() {
+            self.ignore_exes = append_csv_tags(&self.ignore_exes, &self.ignore_exes_draft);
+            self.ignore_exes_draft.clear();
+        }
+        if !self.passthrough_dirs_draft.trim().is_empty() {
+            self.passthrough_dirs =
+                append_csv_tags(&self.passthrough_dirs, &self.passthrough_dirs_draft);
+            self.passthrough_dirs_draft.clear();
+        }
+    }
+}
+
+fn parse_csv_tags(csv: &str) -> Vec<String> {
+    csv.split(|c| c == ',' || c == '，')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn append_csv_tags(csv: &str, raw_input: &str) -> String {
+    let mut items = parse_csv_tags(csv);
+    for candidate in parse_csv_tags(raw_input) {
+        if !items
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(&candidate))
+        {
+            items.push(candidate);
+        }
+    }
+    items.join(", ")
+}
+
+fn remove_csv_tag(csv: &str, idx: usize) -> (String, Option<String>) {
+    let mut items = parse_csv_tags(csv);
+    let removed = if idx < items.len() {
+        Some(items.remove(idx))
+    } else {
+        None
+    };
+    (items.join(", "), removed)
+}
+
+fn estimate_tag_units(tag: &str) -> usize {
+    let text_units: usize = tag
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum();
+    // Account for horizontal chip padding + trailing " ×" button + inter-chip gap.
+    text_units + 6
+}
+
+fn pack_tag_rows(items: &[String], max_row_units: usize) -> Vec<Vec<(usize, String)>> {
+    let mut rows: Vec<Vec<(usize, String)>> = Vec::new();
+    let mut cur_row: Vec<(usize, String)> = Vec::new();
+    let mut cur_units = 0usize;
+    let limit = max_row_units.max(12);
+    for (idx, item) in items.iter().enumerate() {
+        let u = estimate_tag_units(item);
+        if !cur_row.is_empty() && cur_units + u > limit {
+            rows.push(std::mem::take(&mut cur_row));
+            cur_units = 0;
+        }
+        cur_row.push((idx, item.clone()));
+        cur_units += u;
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+    rows
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -595,8 +683,14 @@ enum Message {
     CfgEntryPathChanged(String),
     CfgColdStoreChanged(String),
     CfgSyncRootChanged(String),
-    CfgIgnoreExesChanged(String),
-    CfgPassthroughDirsChanged(String),
+    CfgIgnoreExesDraftChanged(String),
+    CfgIgnoreExesAdd,
+    CfgIgnoreExesRemove(usize),
+    CfgIgnoreExesEdit(usize),
+    CfgPassthroughDirsDraftChanged(String),
+    CfgPassthroughDirsAdd,
+    CfgPassthroughDirsRemove(usize),
+    CfgPassthroughDirsEdit(usize),
     CfgSmartAutoHotChanged(bool),
     ToggleAdvancedEntryDrawer,
     RemoveAutoPassthrough(String),
@@ -934,7 +1028,9 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
         cold_store: status.map(|s| s.cold_store.clone()).unwrap_or_default(),
         sync_root: status.map(|s| s.sync_root.clone()).unwrap_or_default(),
         ignore_exes: "*unins*.exe, *卸载*.exe, *crash*.exe, *bugreport*.exe".into(),
+        ignore_exes_draft: String::new(),
         passthrough_dirs: String::new(),
+        passthrough_dirs_draft: String::new(),
         smart_auto_hot: status.map(|s| s.smart_auto_hot).unwrap_or(true),
         show_advanced_entry: false,
         profile: status
@@ -2392,13 +2488,76 @@ impl TideUi {
                 self.cfg_ed.error = None;
                 Task::none()
             }
-            Message::CfgIgnoreExesChanged(v) => {
-                self.cfg_ed.ignore_exes = v;
+            Message::CfgIgnoreExesDraftChanged(v) => {
+                self.cfg_ed.ignore_exes_draft = v;
                 self.cfg_ed.error = None;
                 Task::none()
             }
-            Message::CfgPassthroughDirsChanged(v) => {
-                self.cfg_ed.passthrough_dirs = v;
+            Message::CfgIgnoreExesAdd => {
+                if !self.cfg_ed.ignore_exes_draft.trim().is_empty() {
+                    self.cfg_ed.ignore_exes =
+                        append_csv_tags(&self.cfg_ed.ignore_exes, &self.cfg_ed.ignore_exes_draft);
+                    self.cfg_ed.ignore_exes_draft.clear();
+                    self.cfg_ed.error = None;
+                }
+                Task::none()
+            }
+            Message::CfgIgnoreExesRemove(idx) => {
+                let (updated, _) = remove_csv_tag(&self.cfg_ed.ignore_exes, idx);
+                self.cfg_ed.ignore_exes = updated;
+                self.cfg_ed.error = None;
+                Task::none()
+            }
+            Message::CfgIgnoreExesEdit(idx) => {
+                // Commit any in-progress draft first so switching chips never loses text.
+                if !self.cfg_ed.ignore_exes_draft.trim().is_empty() {
+                    self.cfg_ed.ignore_exes =
+                        append_csv_tags(&self.cfg_ed.ignore_exes, &self.cfg_ed.ignore_exes_draft);
+                    self.cfg_ed.ignore_exes_draft.clear();
+                }
+                let (updated, removed) = remove_csv_tag(&self.cfg_ed.ignore_exes, idx);
+                self.cfg_ed.ignore_exes = updated;
+                if let Some(item) = removed {
+                    self.cfg_ed.ignore_exes_draft = item;
+                }
+                self.cfg_ed.error = None;
+                Task::none()
+            }
+            Message::CfgPassthroughDirsDraftChanged(v) => {
+                self.cfg_ed.passthrough_dirs_draft = v;
+                self.cfg_ed.error = None;
+                Task::none()
+            }
+            Message::CfgPassthroughDirsAdd => {
+                if !self.cfg_ed.passthrough_dirs_draft.trim().is_empty() {
+                    self.cfg_ed.passthrough_dirs = append_csv_tags(
+                        &self.cfg_ed.passthrough_dirs,
+                        &self.cfg_ed.passthrough_dirs_draft,
+                    );
+                    self.cfg_ed.passthrough_dirs_draft.clear();
+                    self.cfg_ed.error = None;
+                }
+                Task::none()
+            }
+            Message::CfgPassthroughDirsRemove(idx) => {
+                let (updated, _) = remove_csv_tag(&self.cfg_ed.passthrough_dirs, idx);
+                self.cfg_ed.passthrough_dirs = updated;
+                self.cfg_ed.error = None;
+                Task::none()
+            }
+            Message::CfgPassthroughDirsEdit(idx) => {
+                if !self.cfg_ed.passthrough_dirs_draft.trim().is_empty() {
+                    self.cfg_ed.passthrough_dirs = append_csv_tags(
+                        &self.cfg_ed.passthrough_dirs,
+                        &self.cfg_ed.passthrough_dirs_draft,
+                    );
+                    self.cfg_ed.passthrough_dirs_draft.clear();
+                }
+                let (updated, removed) = remove_csv_tag(&self.cfg_ed.passthrough_dirs, idx);
+                self.cfg_ed.passthrough_dirs = updated;
+                if let Some(item) = removed {
+                    self.cfg_ed.passthrough_dirs_draft = item;
+                }
                 self.cfg_ed.error = None;
                 Task::none()
             }
@@ -2481,6 +2640,7 @@ impl TideUi {
                 )
             }
             Message::SaveConfig => {
+                self.cfg_ed.flush_tag_drafts();
                 let path = self.active_config_path();
                 let path_check = if self.setup_mode {
                     validate_setup_paths(&self.cfg_ed, self.lang)
@@ -2512,6 +2672,7 @@ impl TideUi {
                 Task::none()
             }
             Message::SaveAndRestartConfig => {
+                self.cfg_ed.flush_tag_drafts();
                 let path = self.active_config_path();
                 if let Err(e) = validate_three_paths(&self.cfg_ed, self.lang) {
                     self.cfg_ed.error = Some(e.clone());
@@ -2826,7 +2987,7 @@ impl TideUi {
             let mut steps_col = column![].spacing(6);
             for (i, label) in steps.iter().enumerate() {
                 let (marker, color) = if i < active_idx {
-                    ("✓", ACCENT_GREEN)
+                    ("√", ACCENT_GREEN)
                 } else if i == active_idx {
                     ("●", accent)
                 } else {
@@ -3220,6 +3381,28 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
         header_row = header_row
             .push(mode_badge)
             .push(row![auto_btn, hot_btn, cold_btn].spacing(4));
+        if s.cold_penetration_active {
+            let proc_name = s
+                .cold_penetration_process
+                .as_deref()
+                .unwrap_or("unknown");
+            let mb = s.cold_penetration_bytes as f64 / (1024.0 * 1024.0);
+            let warn_txt = match lang {
+                Lang::Zh => format!(
+                    "⚠ 冷模式穿透: {} ({:.1} MiB) · 请检查启动器是否直指缓存目录",
+                    proc_name, mb
+                ),
+                Lang::En => format!(
+                    "⚠ Cold bypass: {} ({:.1} MiB) · Check launcher path",
+                    proc_name, mb
+                ),
+            };
+            header_row = header_row.push(
+                container(text(warn_txt).size(11).color(ACCENT_AMBER))
+                    .padding([3, 8])
+                    .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
+            );
+        }
         if !s.update_retreat_state.is_empty() {
             let (rt_fg, rt_bg, rt_txt) = match s.update_retreat_state.as_str() {
                 "retreating" => (
@@ -3619,12 +3802,22 @@ fn view_trends(series: &[TimeSeriesPoint], lang: Lang) -> Element<'_, Message> {
     scrollable(content).height(Length::Fill).into()
 }
 
-/// Workaround for `iced_tiny_skia` 0.13 ignoring `Text::Paragraph.clip_bounds`
-/// (`clip_bounds: _, // TODO` in `iced_tiny_skia/src/engine.rs`).
-/// Wrapping `text_input` in `with_layer` forces a real `tiny_skia::Mask` clip so
-/// long input text never bleeds outside the input box into adjacent widgets.
+/// Workaround for two `iced_tiny_skia` / `iced_graphics` 0.13 bugs on `text_input`:
+/// 1. `iced_tiny_skia` ignores `Text::Paragraph.clip_bounds` (`clip_bounds: _, // TODO`),
+///    so wrapping in `with_layer` forces a real `tiny_skia::Mask` clip.
+/// 2. `iced_graphics::text::Text::visible_bounds()` intersects `clip_bounds` BEFORE
+///    shifting `y` by `-height / 2.0` for `Vertical::Center` paragraphs, causing partial
+///    damage tracking to only repaint the middle ~50% strip of a horizontally scrolled or
+///    edited `text_input` and leaving frozen ghost strokes at the top/bottom edges.
+///    Tracking a monotonic `revision` counter and emitting a full-bounds transparent
+///    damage-sentinel quad whenever input events occur forces a clean full-box repaint.
 struct ClipLayer<'a, Message> {
     content: Element<'a, Message>,
+}
+
+#[derive(Debug, Default)]
+struct ClipLayerState {
+    revision: u64,
 }
 
 fn clip_layer<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
@@ -3648,7 +3841,9 @@ impl<'a, Message> iced::advanced::Widget<Message, Theme, Renderer> for ClipLayer
         renderer: &Renderer,
         limits: &iced::advanced::layout::Limits,
     ) -> iced::advanced::layout::Node {
-        self.content.as_widget().layout(tree, renderer, limits)
+        self.content
+            .as_widget()
+            .layout(&mut tree.children[0], renderer, limits)
     }
 
     fn draw(
@@ -3663,45 +3858,66 @@ impl<'a, Message> iced::advanced::Widget<Message, Theme, Renderer> for ClipLayer
     ) {
         use iced::advanced::Renderer as _;
         if let Some(clipped) = layout.bounds().intersection(viewport) {
+            let rev = tree.state.downcast_ref::<ClipLayerState>().revision;
             renderer.with_layer(clipped, |renderer| {
+                if clipped.width.is_normal() && clipped.height.is_normal() {
+                    renderer.fill_quad(
+                        iced::advanced::renderer::Quad {
+                            bounds: clipped,
+                            ..Default::default()
+                        },
+                        Background::Color(Color::from_rgba(
+                            ((rev % 255) as f32) / 255.0,
+                            0.0,
+                            0.0,
+                            0.0,
+                        )),
+                    );
+                }
                 self.content.as_widget().draw(
-                    tree, renderer, theme, style, layout, cursor, &clipped,
+                    &tree.children[0],
+                    renderer,
+                    theme,
+                    style,
+                    layout,
+                    cursor,
+                    &clipped,
                 );
             });
         }
     }
 
     fn tag(&self) -> iced::advanced::widget::tree::Tag {
-        self.content.as_widget().tag()
+        iced::advanced::widget::tree::Tag::of::<ClipLayerState>()
     }
 
     fn state(&self) -> iced::advanced::widget::tree::State {
-        self.content.as_widget().state()
+        iced::advanced::widget::tree::State::new(ClipLayerState::default())
     }
 
     fn children(&self) -> Vec<iced::advanced::widget::Tree> {
-        self.content.as_widget().children()
+        vec![iced::advanced::widget::Tree::new(&self.content)]
     }
 
     fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
-        self.content.as_widget().diff(tree);
+        tree.diff_children(std::slice::from_ref(&self.content));
     }
 
     fn operate(
         &self,
-        state: &mut iced::advanced::widget::Tree,
+        tree: &mut iced::advanced::widget::Tree,
         layout: iced::advanced::Layout<'_>,
         renderer: &Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
         self.content
             .as_widget()
-            .operate(state, layout, renderer, operation);
+            .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
     fn on_event(
         &mut self,
-        state: &mut iced::advanced::widget::Tree,
+        tree: &mut iced::advanced::widget::Tree,
         event: iced::Event,
         layout: iced::advanced::Layout<'_>,
         cursor: iced::mouse::Cursor,
@@ -3710,35 +3926,153 @@ impl<'a, Message> iced::advanced::Widget<Message, Theme, Renderer> for ClipLayer
         shell: &mut iced::advanced::Shell<'_, Message>,
         viewport: &Rectangle,
     ) -> iced::event::Status {
-        self.content.as_widget_mut().on_event(
-            state, event, layout, cursor, renderer, clipboard, shell, viewport,
-        )
+        let should_bump_pre = matches!(
+            event,
+            iced::Event::Keyboard(_)
+                | iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
+        );
+        let status = self.content.as_widget_mut().on_event(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if should_bump_pre || status == iced::event::Status::Captured {
+            let st = tree.state.downcast_mut::<ClipLayerState>();
+            st.revision = st.revision.wrapping_add(1);
+        }
+        status
     }
 
     fn mouse_interaction(
         &self,
-        state: &iced::advanced::widget::Tree,
+        tree: &iced::advanced::widget::Tree,
         layout: iced::advanced::Layout<'_>,
         cursor: iced::mouse::Cursor,
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> iced::mouse::Interaction {
-        self.content
-            .as_widget()
-            .mouse_interaction(state, layout, cursor, viewport, renderer)
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
     }
 
     fn overlay<'b>(
         &'b mut self,
-        state: &'b mut iced::advanced::widget::Tree,
+        tree: &'b mut iced::advanced::widget::Tree,
         layout: iced::advanced::Layout<'_>,
         renderer: &Renderer,
         translation: iced::Vector,
     ) -> Option<iced::advanced::overlay::Element<'b, Message, Theme, Renderer>> {
-        self.content
-            .as_widget_mut()
-            .overlay(state, layout, renderer, translation)
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            translation,
+        )
     }
+}
+
+fn tag_list_editor<'a>(
+    label: String,
+    empty_hint: &'a str,
+    input_placeholder: &'a str,
+    csv_value: &str,
+    draft: &'a str,
+    lang: Lang,
+    on_draft_change: fn(String) -> Message,
+    on_add: Message,
+    on_edit: fn(usize) -> Message,
+    on_remove: fn(usize) -> Message,
+) -> Element<'a, Message> {
+    let items = parse_csv_tags(csv_value);
+    let mut tray_col = column![].spacing(6);
+    if items.is_empty() {
+        tray_col = tray_col.push(text(empty_hint).size(11).color(TEXT_MUTED));
+    } else {
+        for packed_row in pack_tag_rows(&items, 72) {
+            let mut r = row![].spacing(6).align_y(iced::Alignment::Center);
+            for (idx, item) in packed_row {
+                let chip = container(
+                    row![
+                        button(text(item).size(11).color(TEXT_PRIMARY))
+                            .padding([1, 2])
+                            .style(button::text)
+                            .on_press(on_edit(idx)),
+                        button(text("×").size(11).color(TEXT_MUTED))
+                            .padding([1, 3])
+                            .style(button::text)
+                            .on_press(on_remove(idx)),
+                    ]
+                    .spacing(2)
+                    .align_y(iced::Alignment::Center),
+                )
+                .padding([2, 7])
+                .style(badge_style(
+                    Color::from_rgb(0.95, 0.96, 0.98),
+                    Color::from_rgb(0.80, 0.84, 0.90),
+                ));
+                r = r.push(chip);
+            }
+            tray_col = tray_col.push(r);
+        }
+    }
+
+    let tray = container(tray_col)
+        .padding([8, 10])
+        .width(Length::Fill)
+        .style(|_theme: &Theme| container::Style {
+            background: Some(Background::Color(Color::from_rgb(0.98, 0.99, 1.0))),
+            border: Border {
+                color: Color::from_rgb(0.86, 0.89, 0.93),
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..Default::default()
+        });
+
+    let add_row = row![
+        clip_layer(
+            text_input(input_placeholder, draft)
+                .on_input(on_draft_change)
+                .on_submit(on_add.clone())
+                .size(12)
+                .padding(6),
+        ),
+        button(text(lang.tr("+ Add", "+ 添加")).size(12))
+            .padding([5, 10])
+            .style(button::secondary)
+            .on_press(on_add),
+    ]
+    .spacing(6)
+    .align_y(iced::Alignment::Center);
+
+    column![
+        row![
+            text(label).size(12).color(TEXT_SECONDARY),
+            Space::with_width(Length::Fill),
+            text(lang.tr(
+                "Click tag to edit · × to remove",
+                "点击标签可修改 · 点 × 删除",
+            ))
+            .size(10)
+            .color(TEXT_MUTED),
+        ]
+        .align_y(iced::Alignment::Center),
+        tray,
+        add_row,
+    ]
+    .spacing(5)
+    .width(Length::Fill)
+    .into()
 }
 
 fn field_row<'a>(
@@ -3992,7 +4326,7 @@ fn view_config<'a>(
     .color(TEXT_MUTED);
 
     let auto_pt_count = s.auto_passthrough_dirs.len();
-    let drawer_arrow = if cfg_ed.show_advanced_entry { "▾" } else { "▸" };
+    let drawer_arrow = if cfg_ed.show_advanced_entry { "▲" } else { "▼" };
     let drawer_label = match lang {
         Lang::Zh => format!(
             "{} 手动补充与自动直通（已自动直通 {} 个目录）",
@@ -4050,19 +4384,48 @@ fn view_config<'a>(
                 pt_section = pt_section.push(chip_row);
             }
         }
+        let ignore_count = parse_csv_tags(&cfg_ed.ignore_exes).len();
+        let pt_manual_count = parse_csv_tags(&cfg_ed.passthrough_dirs).len();
         advanced_drawer_col = advanced_drawer_col
             .push(pt_section)
-            .push(field_row(
-                lang.tr("Extra ignore_exes (globs, comma-separated)", "手动补充忽略程序 (ignore_exes，逗号分隔)"),
-                "*unins*.exe, *卸载*.exe, *crash*.exe, *bugreport*.exe",
+            .push(tag_list_editor(
+                match lang {
+                    Lang::Zh => format!("手动补充忽略程序 (ignore_exes，共 {} 项)", ignore_count),
+                    Lang::En => format!("Extra ignore_exes ({} patterns)", ignore_count),
+                },
+                lang.tr("No manual ignore patterns.", "暂无手动忽略程序规则。"),
+                lang.tr(
+                    "Add glob (e.g. *unins*.exe) and press Enter — commas supported",
+                    "输入规则按回车添加（如 *unins*.exe，支持逗号批量添加）",
+                ),
                 &cfg_ed.ignore_exes,
-                Message::CfgIgnoreExesChanged,
+                &cfg_ed.ignore_exes_draft,
+                lang,
+                Message::CfgIgnoreExesDraftChanged,
+                Message::CfgIgnoreExesAdd,
+                Message::CfgIgnoreExesEdit,
+                Message::CfgIgnoreExesRemove,
             ))
-            .push(field_row(
-                lang.tr("Extra passthrough_dirs (globs, comma-separated)", "手动补充冷盘直通目录 (passthrough_dirs，逗号分隔)"),
-                "Logs, **/Game/Logs, Replays",
+            .push(tag_list_editor(
+                match lang {
+                    Lang::Zh => format!(
+                        "手动补充冷盘直通目录 (passthrough_dirs，共 {} 项)",
+                        pt_manual_count
+                    ),
+                    Lang::En => format!("Extra passthrough_dirs ({} patterns)", pt_manual_count),
+                },
+                lang.tr("No manual passthrough directories.", "暂无手动冷盘直通目录。"),
+                lang.tr(
+                    "Add dir glob (e.g. Logs, **/Game/Logs) and press Enter",
+                    "输入目录规则按回车添加（如 Logs, **/Game/Logs，支持逗号批量添加）",
+                ),
                 &cfg_ed.passthrough_dirs,
-                Message::CfgPassthroughDirsChanged,
+                &cfg_ed.passthrough_dirs_draft,
+                lang,
+                Message::CfgPassthroughDirsDraftChanged,
+                Message::CfgPassthroughDirsAdd,
+                Message::CfgPassthroughDirsEdit,
+                Message::CfgPassthroughDirsRemove,
             ));
     }
 
@@ -4942,5 +5305,80 @@ paths = ["images/"]
         assert!(snap.smart_auto_hot);
         assert_eq!(snap.update_retreat_state, "cold_updating");
         assert_eq!(snap.auto_passthrough_dirs, vec!["Logs\\Patch", "Replays"]);
+    }
+
+    #[test]
+    fn ui_source_avoids_glyphs_missing_from_microsoft_yahei_ui() {
+        // Microsoft YaHei UI (msyh.ttc) lacks these Unicode geometric/dingbat glyphs,
+        // causing iced/cosmic-text to render tofu boxes (□) on Windows.
+        const FORBIDDEN_MISSING_GLYPHS: &[char] = &[
+            '\u{25B8}', // ▸
+            '\u{25BE}', // ▾
+            '\u{25B6}', // ▶
+            '\u{25C0}', // ◀
+            '\u{25BA}', // ►
+            '\u{2713}', // ✓
+            '\u{2714}', // ✔
+            '\u{2715}', // ✕
+            '\u{2716}', // ✖
+        ];
+        // Scan only non-test code (everything before `#[cfg(test)]`).
+        let src = include_str!("main.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        for &ch in FORBIDDEN_MISSING_GLYPHS {
+            assert!(
+                !prod_src.contains(ch),
+                "ui/src/main.rs contains glyph U+{:04X} ({}) which is missing in Microsoft YaHei UI",
+                ch as u32,
+                ch
+            );
+        }
+    }
+
+    #[test]
+    fn tag_list_helpers_parse_append_dedup_remove_and_wrap() {
+        let initial = "*update*.exe, *卸载*.exe";
+        // Supports both ASCII and Chinese commas, trims, and deduplicates case-insensitively.
+        let added = append_csv_tags(initial, " *UPDATE*.exe，TenioDL.exe, , tcls_core.exe ");
+        assert_eq!(
+            parse_csv_tags(&added),
+            vec!["*update*.exe", "*卸载*.exe", "TenioDL.exe", "tcls_core.exe"]
+        );
+
+        let (after_rm, removed) = remove_csv_tag(&added, 2);
+        assert_eq!(removed.as_deref(), Some("TenioDL.exe"));
+        assert_eq!(
+            parse_csv_tags(&after_rm),
+            vec!["*update*.exe", "*卸载*.exe", "tcls_core.exe"]
+        );
+
+        // Packing wraps cleanly when items exceed max_row_units.
+        let items: Vec<String> = vec![
+            "*update*.exe".into(),
+            "*patch*.exe".into(),
+            "ExceptionReport.exe".into(),
+            "**/Game/Saved/Logs/CrashReport".into(),
+        ];
+        let rows = pack_tag_rows(&items, 42);
+        assert!(rows.len() >= 2, "expected multiple rows, got {:?}", rows);
+        let flat: Vec<usize> = rows.iter().flatten().map(|(i, _)| *i).collect();
+        assert_eq!(flat, vec![0, 1, 2, 3]);
+
+        // Flushing drafts commits uncommitted text before saving.
+        let mut ed = ConfigEditor {
+            ignore_exes: "*unins*.exe".into(),
+            ignore_exes_draft: "TenioDL.exe".into(),
+            passthrough_dirs: "Logs".into(),
+            passthrough_dirs_draft: "Replays，Cache".into(),
+            ..Default::default()
+        };
+        ed.flush_tag_drafts();
+        assert!(ed.ignore_exes_draft.is_empty());
+        assert!(ed.passthrough_dirs_draft.is_empty());
+        assert_eq!(parse_csv_tags(&ed.ignore_exes), vec!["*unins*.exe", "TenioDL.exe"]);
+        assert_eq!(
+            parse_csv_tags(&ed.passthrough_dirs),
+            vec!["Logs", "Replays", "Cache"]
+        );
     }
 }

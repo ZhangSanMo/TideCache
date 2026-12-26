@@ -211,9 +211,24 @@ pub fn normalize_process_label(image_path: &str, command_line: Option<&str>) -> 
     base
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ColdPenetrationSnapshot {
+    pub active: bool,
+    pub bytes: u64,
+    pub requests: u64,
+    pub process: Option<String>,
+    pub pid: Option<u32>,
+}
+
 struct ProcessTracker {
     key_to_id: HashMap<String, u16>,
     entries: Vec<ProcessAccum>,
+    cold_penetration_bytes: u64,
+    cold_penetration_requests: u64,
+    cold_penetration_last_proc: Option<String>,
+    cold_penetration_last_pid: Option<u32>,
+    cold_penetration_last_at: Option<Instant>,
+    cold_penetration_last_log: Option<Instant>,
 }
 
 impl ProcessTracker {
@@ -235,6 +250,12 @@ impl ProcessTracker {
         Self {
             key_to_id: HashMap::new(),
             entries,
+            cold_penetration_bytes: 0,
+            cold_penetration_requests: 0,
+            cold_penetration_last_proc: None,
+            cold_penetration_last_pid: None,
+            cold_penetration_last_at: None,
+            cold_penetration_last_log: None,
         }
     }
 
@@ -293,6 +314,42 @@ impl ProcessTracker {
                 acc.last_pid = pid;
             }
             acc.last_seen_ms = crate::logging::unix_now_ms();
+        }
+    }
+
+    fn record_cold_penetration(
+        &mut self,
+        caller_id: u16,
+        pid: Option<u32>,
+        xfer_bytes: u64,
+    ) -> Option<(String, Option<u32>, u64, u64)> {
+        let idx = (caller_id as usize).min(self.entries.len().saturating_sub(1));
+        let label = self
+            .entries
+            .get(idx)
+            .map(|a| a.label.clone())
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let eff_pid = pid.or_else(|| self.entries.get(idx).and_then(|a| a.last_pid));
+        let now = Instant::now();
+        self.cold_penetration_bytes = self.cold_penetration_bytes.saturating_add(xfer_bytes);
+        self.cold_penetration_requests = self.cold_penetration_requests.saturating_add(1);
+        self.cold_penetration_last_proc = Some(label.clone());
+        self.cold_penetration_last_pid = eff_pid;
+        self.cold_penetration_last_at = Some(now);
+        let should_log = self
+            .cold_penetration_last_log
+            .map(|t| now.duration_since(t) >= Duration::from_secs(30))
+            .unwrap_or(true);
+        if should_log {
+            self.cold_penetration_last_log = Some(now);
+            Some((
+                label,
+                eff_pid,
+                self.cold_penetration_bytes,
+                self.cold_penetration_requests,
+            ))
+        } else {
+            None
         }
     }
 
@@ -698,6 +755,7 @@ pub struct FetchEngine {
     tbw: Arc<TbwBudget>,
     cold_health_cb: std::sync::OnceLock<Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>>,
     read_hit_cb: std::sync::OnceLock<Arc<dyn Fn(&str, u64) + Send + Sync>>,
+    cold_mode_flag: std::sync::OnceLock<Arc<AtomicBool>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stopped: AtomicBool,
 }
@@ -754,6 +812,7 @@ impl FetchEngine {
             tbw,
             cold_health_cb: std::sync::OnceLock::new(),
             read_hit_cb: std::sync::OnceLock::new(),
+            cold_mode_flag: std::sync::OnceLock::new(),
             workers: Mutex::new(Vec::with_capacity(num_workers)),
             stopped: AtomicBool::new(false),
         });
@@ -797,6 +856,41 @@ impl FetchEngine {
 
     pub fn set_read_hit_cb(&self, cb: Arc<dyn Fn(&str, u64) + Send + Sync>) {
         let _ = self.read_hit_cb.set(cb);
+    }
+
+    /// Share the EntryController Cold-mode flag so FetchEngine can detect and report
+    /// Cold-mode hydration penetration (processes bypassing `entry_path` to read `sync_root` directly).
+    pub fn set_cold_mode_flag(&self, flag: Arc<AtomicBool>) {
+        let _ = self.cold_mode_flag.set(flag);
+    }
+
+    pub fn is_cold_mode(&self) -> bool {
+        self.cold_mode_flag
+            .get()
+            .map(|f| f.load(Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
+    /// Snapshot of Cold-mode hydration penetration telemetry for IPC/UI live warning badge.
+    pub fn cold_penetration_snapshot(&self) -> ColdPenetrationSnapshot {
+        let in_cold = self.is_cold_mode();
+        let pt = self
+            .process_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = in_cold
+            && pt.cold_penetration_bytes > 0
+            && pt
+                .cold_penetration_last_at
+                .map(|t| t.elapsed() < Duration::from_secs(60))
+                .unwrap_or(false);
+        ColdPenetrationSnapshot {
+            active,
+            bytes: pt.cold_penetration_bytes,
+            requests: pt.cold_penetration_requests,
+            process: pt.cold_penetration_last_proc.clone(),
+            pid: pt.cold_penetration_last_pid,
+        }
     }
 
     pub fn stats(&self) -> &FetchStats {
@@ -879,10 +973,39 @@ impl FetchEngine {
         xfer_bytes: u64,
         confirmed_spec_bytes: u64,
     ) {
-        self.process_tracker
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record(caller_id, pid, req_bytes, xfer_bytes, confirmed_spec_bytes);
+        let cold_log = {
+            let mut pt = self
+                .process_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pt.record(caller_id, pid, req_bytes, xfer_bytes, confirmed_spec_bytes);
+            if xfer_bytes > 0 && self.is_cold_mode() {
+                pt.record_cold_penetration(caller_id, pid, xfer_bytes)
+            } else {
+                None
+            }
+        };
+        if let Some((proc_label, eff_pid, total_bytes, total_reqs)) = cold_log {
+            crate::tc_warn!(
+                "FETCH",
+                "cold-mode hydration penetration detected: proc={} pid={:?} cold_total={:.2} MiB ({} reqs) — process is bypassing entry_path and reading sync_root directly",
+                proc_label,
+                eff_pid,
+                total_bytes as f64 / (1024.0 * 1024.0),
+                total_reqs,
+            );
+            crate::logging::record_event_dedup(
+                "probe_cold_mode_hydration",
+                &proc_label,
+                crate::logging::DEFAULT_DEDUP_WINDOW,
+                serde_json::json!({
+                    "process": proc_label,
+                    "pid": eff_pid,
+                    "cold_total_bytes": total_bytes,
+                    "cold_total_requests": total_reqs,
+                }),
+            );
+        }
     }
 
     fn cf_exec_lock_for(&self, rel_path: &str) -> Arc<Mutex<()>> {
@@ -2855,5 +2978,43 @@ mod tests {
         let data = got.expect("wait_for_active_prefetch must return the slab inserted by prefetcher");
         assert_eq!(data.len(), 64);
         assert_eq!(data[0], 0xAB);
+    }
+
+    #[test]
+    fn test_cold_mode_hydration_penetration_tracking() {
+        let eng = make_test_engine(crate::rules::RuleEngine::empty(), 0);
+        let cold_flag = Arc::new(AtomicBool::new(false));
+        eng.set_cold_mode_flag(Arc::clone(&cold_flag));
+
+        let cid = eng.intern_process(
+            Some(4321),
+            Some(r"\Device\HarddiskVolume4\LOL\WeGame\tcls\TinyDL64.exe"),
+            None,
+        );
+
+        // Hot mode fetch must NOT trip cold penetration
+        eng.record_process_fetch(cid, Some(4321), 65536, 65536, 0);
+        let s0 = eng.cold_penetration_snapshot();
+        assert!(!s0.active);
+        assert_eq!(s0.bytes, 0);
+        assert_eq!(s0.requests, 0);
+
+        // Switch to Cold mode: direct sync_root hydration must be detected and attributed
+        cold_flag.store(true, Ordering::Release);
+        eng.record_process_fetch(cid, Some(4321), 131072, 131072, 0);
+        eng.record_process_fetch(cid, Some(4321), 65536, 65536, 0);
+        let s1 = eng.cold_penetration_snapshot();
+        assert!(s1.active);
+        assert_eq!(s1.bytes, 196608);
+        assert_eq!(s1.requests, 2);
+        assert_eq!(s1.process.as_deref(), Some("tinydl64.exe"));
+        assert_eq!(s1.pid, Some(4321));
+
+        // Returning to Hot mode clears `active` immediately while retaining cumulative telemetry
+        cold_flag.store(false, Ordering::Release);
+        let s2 = eng.cold_penetration_snapshot();
+        assert!(!s2.active);
+        assert_eq!(s2.bytes, 196608);
+        assert_eq!(s2.requests, 2);
     }
 }

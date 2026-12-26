@@ -26,6 +26,7 @@ pub struct EventLog {
     max_file_bytes: u64,
     max_files: usize,
     cur_size: u64,
+    dedup: HashMap<String, (Instant, u64)>,
 }
 
 impl EventLog {
@@ -36,6 +37,7 @@ impl EventLog {
             max_file_bytes: max_file_bytes.max(1024),
             max_files: max_files.max(1),
             cur_size,
+            dedup: HashMap::new(),
         }
     }
 
@@ -72,6 +74,51 @@ impl EventLog {
             }
         }
     }
+
+    /// Rate-limited variant of `record`: emits at most once per `window` for a given
+    /// `dedup_key`, attaching `"suppressed": N` to the next emitted object payload if
+    /// intermediate events were coalesced.
+    pub fn record_dedup(
+        &mut self,
+        event: &str,
+        dedup_key: &str,
+        window: Duration,
+        mut data: serde_json::Value,
+    ) {
+        let now = Instant::now();
+        let full_key = format!("{}::{}", event, dedup_key);
+        if let Some((last_emit, suppressed)) = self.dedup.get_mut(&full_key) {
+            if now.duration_since(*last_emit) < window {
+                *suppressed = suppressed.saturating_add(1);
+                return;
+            }
+            let prev_suppressed = *suppressed;
+            *last_emit = now;
+            *suppressed = 0;
+            if prev_suppressed > 0 {
+                if let Some(obj) = data.as_object_mut() {
+                    obj.insert(
+                        "suppressed".to_string(),
+                        serde_json::Value::from(prev_suppressed),
+                    );
+                }
+            }
+        } else {
+            if self.dedup.len() >= MAX_DEDUP_KEYS {
+                // Evict oldest slot to keep memory strictly bounded.
+                if let Some(oldest_key) = self
+                    .dedup
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.dedup.remove(&oldest_key);
+                }
+            }
+            self.dedup.insert(full_key, (now, 0));
+        }
+        self.record(event, data);
+    }
 }
 
 /// Initialize the global `events.jsonl` stream under `log_dir`.
@@ -89,6 +136,19 @@ pub fn record_event(event: &str, data: serde_json::Value) {
     if let Some(ev) = GLOBAL_EVENTS.get() {
         let mut guard = ev.lock().unwrap_or_else(|e| e.into_inner());
         guard.record(event, data);
+    }
+}
+
+/// Append a rate-limited structured event to the global `events.jsonl` stream.
+pub fn record_event_dedup(
+    event: &str,
+    dedup_key: &str,
+    window: Duration,
+    data: serde_json::Value,
+) {
+    if let Some(ev) = GLOBAL_EVENTS.get() {
+        let mut guard = ev.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record_dedup(event, dedup_key, window, data);
     }
 }
 
@@ -500,6 +560,39 @@ impl Logger {
         }
     }
 
+    /// Respawn the background file writer if it was previously stopped by `shutdown()`,
+    /// ensuring in-process engine restarts continue persisting logs to disk.
+    pub fn restart_writer_if_stopped(
+        &self,
+        path: PathBuf,
+        max_file_bytes: u64,
+        max_files: usize,
+        batch_interval: Duration,
+    ) {
+        let Some(ref shared) = self.writer else {
+            return;
+        };
+        let mut handle_guard = self
+            .writer_handle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if handle_guard.is_some() {
+            return;
+        }
+        {
+            let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = false;
+            st.urgent = !st.pending.is_empty();
+        }
+        let shared_bg = Arc::clone(shared);
+        let max_bytes = max_file_bytes.max(1024);
+        let max_files = max_files.max(1);
+        *handle_guard = thread::Builder::new()
+            .name("tidecache-log-writer".into())
+            .spawn(move || writer_loop(shared_bg, path, max_bytes, max_files, batch_interval))
+            .ok();
+    }
+
     /// Read recent structured log entries from the in-memory ring buffer (zero disk I/O).
     #[allow(dead_code)]
     pub fn recent(&self, max_level: LogLevel, limit: usize, query: Option<&str>) -> Vec<LogEntry> {
@@ -542,9 +635,24 @@ impl Drop for Logger {
 
 pub fn init_global(cfg: LoggerConfig) -> Arc<Logger> {
     GLOBAL_LEVEL.store(cfg.level as u8, Ordering::Relaxed);
+    let level = cfg.level;
+    let log_file = cfg.log_file.clone();
+    let max_file_bytes = cfg.max_file_bytes;
+    let max_files = cfg.max_files;
+    let batch_interval = cfg.batch_interval;
+    let mut created = false;
     let logger = GLOBAL_LOGGER
-        .get_or_init(|| Logger::new(cfg))
+        .get_or_init(|| {
+            created = true;
+            Logger::new(cfg)
+        })
         .clone();
+    if !created {
+        logger.set_level(level);
+        if let Some(path) = log_file {
+            logger.restart_writer_if_stopped(path, max_file_bytes, max_files, batch_interval);
+        }
+    }
     install_panic_hook();
     logger
 }
@@ -1051,6 +1159,96 @@ mod tests {
         }
         assert!(rotated_path(&path, 1).exists());
         assert!(!rotated_path(&path, 2).exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_logger_writer_restarts_after_shutdown() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_log_restart_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let log_path = tmp.join("tidecache.log");
+
+        let logger = Logger::new(LoggerConfig {
+            level: LogLevel::Info,
+            log_file: Some(log_path.clone()),
+            max_file_bytes: 64 * 1024,
+            max_files: 3,
+            batch_interval: Duration::from_millis(20),
+            stderr_level: LogLevel::Off,
+            ..Default::default()
+        });
+
+        logger.log(LogLevel::Info, "BOOT", "session-1 line".into());
+        logger.shutdown();
+
+        // Simulate in-process restart: respawn writer and verify subsequent lines reach disk.
+        logger.restart_writer_if_stopped(
+            log_path.clone(),
+            64 * 1024,
+            3,
+            Duration::from_millis(20),
+        );
+        logger.log(LogLevel::Info, "BOOT", "session-2 line".into());
+        logger.shutdown();
+
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert!(content.contains("session-1 line"));
+        assert!(content.contains("session-2 line"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_event_log_dedup_suppresses_burst_and_emits_count() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tidecache_event_dedup_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("events.jsonl");
+
+        let mut ev = EventLog::open(path.clone(), 64 * 1024, 2);
+        let window = Duration::from_millis(50);
+
+        for i in 0..10 {
+            ev.record_dedup(
+                "probe_cold_stale_ssd_write",
+                "game_26.db-journal",
+                window,
+                serde_json::json!({ "seq": i }),
+            );
+        }
+        // Only the first event in the burst should be written immediately.
+        let lines1: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines1.len(), 1);
+
+        // Wait for the dedup window to elapse and emit again.
+        std::thread::sleep(Duration::from_millis(70));
+        ev.record_dedup(
+            "probe_cold_stale_ssd_write",
+            "game_26.db-journal",
+            window,
+            serde_json::json!({ "seq": 10 }),
+        );
+        let lines2: Vec<String> = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines2.len(), 2);
+        let second: serde_json::Value = serde_json::from_str(&lines2[1]).unwrap();
+        assert_eq!(second["data"]["suppressed"], 9);
+        assert_eq!(second["data"]["seq"], 10);
 
         let _ = fs::remove_dir_all(&tmp);
     }

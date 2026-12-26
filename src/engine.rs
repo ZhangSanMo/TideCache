@@ -171,6 +171,7 @@ impl StatusProvider for EngineStatusProvider {
         let now_ms = unix_now_ms();
         let uptime_secs = now_ms.saturating_sub(self.metrics.started_at_ms) / 1000;
         let rules_sum: RulesSummary = self.rules.summary();
+        let cold_pen = self.fetch_engine.cold_penetration_snapshot();
         StatusSnapshot {
             pid: std::process::id(),
             uptime_secs,
@@ -393,6 +394,11 @@ impl StatusProvider for EngineStatusProvider {
                 .as_ref()
                 .map(|e| e.auto_passthrough_dirs())
                 .unwrap_or_default(),
+            cold_penetration_active: cold_pen.active,
+            cold_penetration_bytes: cold_pen.bytes,
+            cold_penetration_requests: cold_pen.requests,
+            cold_penetration_process: cold_pen.process,
+            cold_penetration_pid: cold_pen.pid,
         }
     }
 }
@@ -616,6 +622,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             ap_wb.record_writeback(rel_path, bytes);
         }));
         dirty_tracker.set_cold_mode_flag(ctrl.defer_cold_watcher_flag());
+        fetch_engine_ref.set_cold_mode_flag(ctrl.defer_cold_watcher_flag());
         let ec_stale = Arc::clone(&ctrl);
         dirty_tracker.set_stale_cold_skip_cb(Arc::new(move |rel_path| {
             ec_stale.record_cold_events(vec![(rel_path.to_string(), false)], false);

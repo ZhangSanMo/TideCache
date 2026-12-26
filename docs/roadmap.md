@@ -194,4 +194,11 @@ Standard regression audit matrix for TideCache's 4 multi-millisecond/multi-secon
 3. **3B-After (`writeback.rs`)**: Stale `< 5 MiB` `.log` overwrite guard (`cold_mt > sync_mt + 1s`) — covered by `test_phase12_small_log_stale_flush_does_not_overwrite_newer_cold_log`.
 4. **Permanent Live CFAPI Gate (`scenario_test.rs`)**: `tidecache-cli scenario-test --gate 10` (`gate10_phase12_smart_auto_switch`, **PASS in 31.79s**).
 
+### Post-Phase 12 Dogfooding Hardening (2026-12-26)
+
+Verified `cargo test --lib` (**92 passed, 0 failed**, 2 ignored), `cargo test --manifest-path ui/Cargo.toml` (**17 passed, 0 failed**), `cargo build --release` (core + UI, **0 warnings**, all 3 release binaries synced in `target/release/`):
+
+1. **Behavior-Based Retreat Gate & Universal Cold Stale-Overwrite Guard (`f32d7c1`)**: Replaced extension-based small-log heuristics with pure behavior-based `retreat_blocking_pending_count` (`DeferredLocked` + `>= 500 ms` quiescent + `< 5 MiB`), extended Cold-mode stale-overwrite skip (`FlushOutcome::SkippedStaleCold`) to all files, and added 3 read-only dogfooding probes (`probe_cold_stale_ssd_write`, `probe_retreat_io_profile`, `probe_mode_ping_pong_60s`).
+2. **P1 Logging Fixes (`src/logging.rs`, `src/writeback.rs`)**: Added `Logger::restart_writer_if_stopped` so in-process restarts respawn the writer thread and update log level; added 256-key bounded `EventLog::record_dedup` / `record_event_dedup` to suppress burst events (`probe_cold_stale_ssd_write`).
+3. **P0 Cold-Mode Penetration & Direct `sync_root` Bypass Defenses (`src/fetch_engine.rs`, `src/entry.rs`, `src/writeback.rs`, `src/ipc.rs`, `src/engine.rs`, `ui/src/main.rs`)**: Wired Cold-mode flag into `FetchEngine` (`ColdPenetrationSnapshot` + rate-limited `probe_cold_mode_hydration` + amber live warning badge in `tidecache-ui` naming offending process/PID), added `EntryController::is_direct_sync_root_path` (`entry_sync_root_bypass`), coalesced Cold-mode background residual writeback debounce to `>= 15 s` (explicit flushes remain immediate), and added UI tag-list editor & Microsoft YaHei UI glyph guard tests.
 
