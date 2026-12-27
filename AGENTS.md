@@ -29,7 +29,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
   - UI: `cargo build --release --manifest-path ui/Cargo.toml` -> `ui/target/release/tidecache-ui.exe` (`ui/build.rs` embeds `ui/assets/tidecache.ico` as a raw AMD64 COFF `.rsrc` object; sync to `target/release/tidecache-ui.exe` when packaging).
 - Unit tests (0 B disk wear): `cargo test` and `cargo test --manifest-path ui/Cargo.toml`.
 - Live CFAPI suites (interactive desktop session; wrap with the `ScheduledTask` recipe in [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) when `SessionId == 0`):
-  - `tidecache-cli scenario-test [--vhdx-sync-root V:\sync_guard] [--gate <1..10>]`
+  - `tidecache-cli scenario-test [--vhdx-sync-root V:\sync_guard] [--gate <1..11>]`
   - `tidecache-cli bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256`
 
 ## Agent skills

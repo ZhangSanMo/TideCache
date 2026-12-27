@@ -445,7 +445,12 @@ fn gate2_cold_watcher_self_write_suppressor(
     // Hydrate BOTH hot_a.bin AND hot_b.bin so hot_b genuinely holds v1 on SSD before external edit
     let _ = fs::read(&sync_a)?;
     let _ = fs::read(&sync_b)?;
-    let phys_b_before = get_compressed_file_size(&sync_b)?;
+    let phys_dl = Instant::now() + Duration::from_secs(2);
+    let mut phys_b_before = get_compressed_file_size(&sync_b)?;
+    while phys_b_before < 64 * 1024 && Instant::now() < phys_dl {
+        thread::sleep(Duration::from_millis(50));
+        phys_b_before = get_compressed_file_size(&sync_b)?;
+    }
     if phys_b_before < 64 * 1024 || sha256_file(&sync_b)? != sha256_bytes(&data_b_v1) {
         let _ = stop_engine(&shutdown, handle);
         bail!(
@@ -1544,6 +1549,519 @@ fn gate10_concurrent_flips_dirty_drain_and_policy_arbitration(
     ))
 }
 
+fn switch_mode_async(disc: &InstanceDiscovery, policy: &str, force: bool) -> Result<(u16, String)> {
+    let body = format!(r#"{{"policy":"{}","force":{}}}"#, policy, force);
+    send_ipc_post_json(disc, "/api/actions/set-mode?async=true", &body)
+}
+
+fn wait_for_entry_mode(disc: &InstanceDiscovery, target_mode: &str, timeout: Duration) -> Result<StatusSnapshot> {
+    let dl = Instant::now() + timeout;
+    loop {
+        let st = get_status(disc)?;
+        if st.entry_mode == target_mode {
+            return Ok(st);
+        }
+        if Instant::now() >= dl {
+            bail!(
+                "timed out waiting for entry_mode={} (last mode={}, policy={}, active_pids={}, switching={})",
+                target_mode,
+                st.entry_mode,
+                st.entry_policy,
+                st.entry_active_pids,
+                st.entry_switching
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_for_switch_seq(disc: &InstanceDiscovery, prev_seq: u64, timeout: Duration) -> Result<StatusSnapshot> {
+    let dl = Instant::now() + timeout;
+    loop {
+        let st = get_status(disc)?;
+        if st.entry_switch_seq > prev_seq && st.entry_switching.is_empty() {
+            return Ok(st);
+        }
+        if Instant::now() >= dl {
+            bail!(
+                "timed out waiting for entry_switch_seq > {} (cur={}, switching={}, mode={})",
+                prev_seq,
+                st.entry_switch_seq,
+                st.entry_switching,
+                st.entry_mode
+            );
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+/// Gate 11: 3x3 Lifecycle-Window x Game-Launch Concurrency Matrix (real CFAPI E2E).
+///
+/// Covers all 9 cells of:
+///   Rows:    1) Startup (`init_on_startup` / pre-reconcile),
+///            2) `Cold -> Hot` alignment & flip,
+///            3) `Hot -> Cold` dirty-drain & flip
+///   Columns: Before / During / After game launch.
+fn gate11_3x3_lifecycle_concurrency_matrix(
+    cold_dir: &Path,
+    entry_dir: &Path,
+    sync_dir: &Path,
+) -> Result<String> {
+    prepare_fresh_sandbox(cold_dir, entry_dir, sync_dir)?;
+
+    let shared_data = pattern_bytes(128 * 1024, 0x81);
+    let shared_sha = sha256_bytes(&shared_data);
+    fs::write(cold_dir.join("shared_3x3.bin"), &shared_data)?;
+
+    let pen_data = pattern_bytes(64 * 1024, 0x82);
+    fs::write(cold_dir.join("penetration.bin"), &pen_data)?;
+
+    let after_hot_data = pattern_bytes(128 * 1024, 0x83);
+    let after_hot_sha = sha256_bytes(&after_hot_data);
+    fs::write(cold_dir.join("after_hot.bin"), &after_hot_data)?;
+
+    let after_cold_v1 = pattern_bytes(64 * 1024, 0x84);
+    fs::write(cold_dir.join("after_cold.bin"), &after_cold_v1)?;
+
+    let h2c_init = pattern_bytes(64 * 1024, 0x85);
+    fs::write(cold_dir.join("h2c_during.bin"), &h2c_init)?;
+
+    let current_exe = std::env::current_exe()?;
+    fs::copy(&current_exe, cold_dir.join("fake_game.exe"))?;
+    sync_placeholders(cold_dir, sync_dir)?;
+
+    // -------------------------------------------------------------------------
+    // Row 1 - Cell 1-Before: Game already running BEFORE engine startup on Hot junction
+    // -------------------------------------------------------------------------
+    set_junction_target(entry_dir, sync_dir)?;
+    let mut g_1b = std::process::Command::new(cold_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "3200"])
+        .spawn()
+        .context("1-Before: spawn pre-existing fake_game.exe")?;
+    thread::sleep(Duration::from_millis(350));
+
+    let cfg = make_base_config(entry_dir, cold_dir, sync_dir);
+    let (shutdown1, _ready1, disc1, handle1) = start_engine(cfg.clone())?;
+    let st_1b = get_status(&disc1)?;
+    if st_1b.entry_mode != "hot" || st_1b.entry_active_pids == 0 {
+        let _ = g_1b.kill();
+        let _ = g_1b.wait();
+        let _ = stop_engine(&shutdown1, handle1);
+        bail!(
+            "1-Before failed: expected Hot with active_pids>=1 on startup, got mode={}, active_pids={}",
+            st_1b.entry_mode,
+            st_1b.entry_active_pids
+        );
+    }
+    let _ = g_1b.wait();
+    if let Err(e) = wait_for_entry_mode(&disc1, "cold", Duration::from_secs(7)) {
+        let _ = stop_engine(&shutdown1, handle1);
+        return Err(e.context("1-Before: did not auto-return to Cold after pre-existing game exited"));
+    }
+    stop_engine(&shutdown1, handle1)?;
+
+    // -------------------------------------------------------------------------
+    // Row 1 - Cell 1-During: Game launches DURING startup / initial reconcile window
+    // -------------------------------------------------------------------------
+    let startup_0_data = pattern_bytes(16 * 1024, 0x91);
+    let startup_0_sha = sha256_bytes(&startup_0_data);
+    for i in 0..40u32 {
+        let payload = if i == 0 {
+            startup_0_data.clone()
+        } else {
+            pattern_bytes(4096, 0x91u8.wrapping_add(i as u8))
+        };
+        fs::write(cold_dir.join(format!("startup_{:02}.bin", i)), &payload)?;
+    }
+
+    let (shutdown, _ready, disc, handle) = start_engine(cfg)?;
+    let mut g_1d = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "1800"])
+        .spawn()
+        .context("1-During: spawn fake_game.exe during startup")?;
+    let st_1d = match wait_for_entry_mode(&disc, "hot", Duration::from_secs(6)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = g_1d.kill();
+            let _ = g_1d.wait();
+            let _ = stop_engine(&shutdown, handle);
+            return Err(e.context("1-During: Auto-Hot did not complete during startup"));
+        }
+    };
+    let read_1d = fs::read(entry_dir.join("startup_00.bin"))?;
+    let _ = g_1d.wait();
+    if sha256_bytes(&read_1d) != startup_0_sha || st_1d.fetch_errors > 0 || st_1d.entry_last_switch_error.is_some() {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "1-During failed: sha_ok={}, fetch_errors={}, switch_err={:?}",
+            sha256_bytes(&read_1d) == startup_0_sha,
+            st_1d.fetch_errors,
+            st_1d.entry_last_switch_error
+        );
+    }
+    if let Err(e) = wait_for_entry_mode(&disc, "cold", Duration::from_secs(7)) {
+        let _ = stop_engine(&shutdown, handle);
+        return Err(e.context("1-During: did not auto-return to Cold"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Row 1 - Cell 1-After: Game launches AFTER startup settled in Cold
+    // -------------------------------------------------------------------------
+    let st_pre_1a = get_status(&disc)?;
+    let prev_auto_hot = st_pre_1a.entry_auto_hot_count;
+    let mut g_1a = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "1500"])
+        .spawn()
+        .context("1-After: spawn fake_game.exe")?;
+    let st_1a = match wait_for_entry_mode(&disc, "hot", Duration::from_secs(4)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = g_1a.kill();
+            let _ = g_1a.wait();
+            let _ = stop_engine(&shutdown, handle);
+            return Err(e.context("1-After: Auto-Hot did not trigger"));
+        }
+    };
+    let _ = g_1a.wait();
+    if st_1a.entry_auto_hot_count <= prev_auto_hot {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "1-After failed: entry_auto_hot_count did not increment ({} -> {})",
+            prev_auto_hot,
+            st_1a.entry_auto_hot_count
+        );
+    }
+    if let Err(e) = wait_for_entry_mode(&disc, "cold", Duration::from_secs(7)) {
+        let _ = stop_engine(&shutdown, handle);
+        return Err(e.context("1-After: did not return to Cold"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Row 2 - Cell 2-Before: Cold-mode penetration BEFORE Cold -> Hot, then clean Auto-Hot
+    // -------------------------------------------------------------------------
+    let (c_mc, b_mc) = switch_mode(&disc, "manual_cold", false)?;
+    if c_mc != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("2-Before: ManualCold failed: HTTP {} {}", c_mc, b_mc);
+    }
+    let pen_read = fs::read(sync_dir.join("penetration.bin"))?;
+    if sha256_bytes(&pen_read) != sha256_bytes(&pen_data) {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("2-Before: direct sync_root penetration read SHA mismatch");
+    }
+    let st_pen = get_status(&disc)?;
+    if !st_pen.cold_penetration_active || st_pen.cold_penetration_requests == 0 || st_pen.cold_penetration_pid.is_none() {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "2-Before: Cold-Mode Penetration not recorded (active={}, reqs={}, pid={:?})",
+            st_pen.cold_penetration_active,
+            st_pen.cold_penetration_requests,
+            st_pen.cold_penetration_pid
+        );
+    }
+    let (c_au, b_au) = switch_mode(&disc, "auto", false)?;
+    if c_au != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("2-Before: switch back to auto failed: HTTP {} {}", c_au, b_au);
+    }
+    let mut g_2b = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "1400"])
+        .spawn()
+        .context("2-Before: spawn fake_game.exe")?;
+    let st_2b = match wait_for_entry_mode(&disc, "hot", Duration::from_secs(4)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = g_2b.kill();
+            let _ = g_2b.wait();
+            let _ = stop_engine(&shutdown, handle);
+            return Err(e.context("2-Before: failed to transition to Hot"));
+        }
+    };
+    let _ = g_2b.wait();
+    if st_2b.cold_penetration_active {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("2-Before: cold_penetration_active should be false once in Hot mode");
+    }
+    if let Err(e) = wait_for_entry_mode(&disc, "cold", Duration::from_secs(7)) {
+        let _ = stop_engine(&shutdown, handle);
+        return Err(e.context("2-Before: did not return to Cold"));
+    }
+
+    // -------------------------------------------------------------------------
+    // Row 2 - Cell 2-During: Concurrent game launch + reads DURING Cold -> Hot alignment/flip
+    // -------------------------------------------------------------------------
+    let c2h_last_data = pattern_bytes(16 * 1024, 0xA5);
+    let c2h_last_sha = sha256_bytes(&c2h_last_data);
+    for i in 0..40u32 {
+        let payload = if i == 39 {
+            c2h_last_data.clone()
+        } else {
+            pattern_bytes(4096, 0xA0u8.wrapping_add(i as u8))
+        };
+        fs::write(cold_dir.join(format!("c2h_{:02}.bin", i)), &payload)?;
+    }
+    thread::sleep(Duration::from_millis(200));
+
+    let stop_r = Arc::new(AtomicBool::new(false));
+    let r_errs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r_oks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+        let stop = Arc::clone(&stop_r);
+        let errs = Arc::clone(&r_errs);
+        let oks = Arc::clone(&r_oks);
+        let p = entry_dir.join("shared_3x3.bin");
+        readers.push(thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match fs::read(&p) {
+                    Ok(buf) if sha256_bytes(&buf) == shared_sha => {
+                        oks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        errs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }));
+    }
+
+    let prev_seq_2d = get_status(&disc)?.entry_switch_seq;
+    let (c_2d, b_2d) = switch_mode_async(&disc, "manual_hot", false)?;
+    if c_2d != 202 && c_2d != 200 {
+        stop_r.store(true, Ordering::Relaxed);
+        for w in readers {
+            let _ = w.join();
+        }
+        let _ = stop_engine(&shutdown, handle);
+        bail!("2-During: async ManualHot failed: HTTP {} {}", c_2d, b_2d);
+    }
+    let mut g_2d = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "1500"])
+        .spawn()
+        .context("2-During: spawn fake_game.exe during Cold->Hot flip")?;
+    let st_2d = wait_for_switch_seq(&disc, prev_seq_2d, Duration::from_secs(10));
+    stop_r.store(true, Ordering::Relaxed);
+    for w in readers {
+        let _ = w.join();
+    }
+    let _ = g_2d.wait();
+    let st_2d = match st_2d {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = stop_engine(&shutdown, handle);
+            return Err(e.context("2-During: Cold->Hot switch did not complete"));
+        }
+    };
+    let errs_2d = r_errs.load(Ordering::Relaxed);
+    let oks_2d = r_oks.load(Ordering::Relaxed);
+    let c2h_check = fs::read(entry_dir.join("c2h_39.bin"))?;
+    if st_2d.entry_mode != "hot"
+        || errs_2d > 0
+        || oks_2d == 0
+        || sha256_bytes(&c2h_check) != c2h_last_sha
+        || st_2d.entry_last_switch_error.is_some()
+    {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "2-During failed: mode={}, oks={}, errs={}, c2h_sha_ok={}, switch_err={:?}",
+            st_2d.entry_mode,
+            oks_2d,
+            errs_2d,
+            sha256_bytes(&c2h_check) == c2h_last_sha,
+            st_2d.entry_last_switch_error
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Row 2 - Cell 2-After: Read & pure 1.0x hydration AFTER Cold -> Hot completes
+    // -------------------------------------------------------------------------
+    // If try_auto_hot won transition_lock over manual_hot in 2-During, pin ManualHot now
+    // so 2-After never races with auto_cold_delay_secs.
+    if st_2d.entry_policy != "manual_hot" {
+        let (cmh, bmh) = switch_mode(&disc, "manual_hot", false)?;
+        if cmh != 200 {
+            let _ = stop_engine(&shutdown, handle);
+            bail!("2-After: ensure ManualHot failed: HTTP {} {}", cmh, bmh);
+        }
+    }
+    let st_2a_pre = get_status(&disc)?;
+    let ah_read = fs::read(entry_dir.join("after_hot.bin"))?;
+    let phys_dl = Instant::now() + Duration::from_secs(2);
+    let mut ah_phys = get_compressed_file_size(&sync_dir.join("after_hot.bin")).unwrap_or(0);
+    while ah_phys < 128 * 1024 && Instant::now() < phys_dl {
+        thread::sleep(Duration::from_millis(50));
+        ah_phys = get_compressed_file_size(&sync_dir.join("after_hot.bin")).unwrap_or(0);
+    }
+    let st_2a = get_status(&disc)?;
+    let xfer_delta = st_2a.fetch_xfer_bytes.saturating_sub(st_2a_pre.fetch_xfer_bytes);
+    if sha256_bytes(&ah_read) != after_hot_sha
+        || xfer_delta < 128 * 1024
+        || ah_phys < 128 * 1024
+        || st_2a.fetch_errors > 0
+        || st_2a.fetch_waf > 1.05
+    {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "2-After failed: sha_ok={}, xfer_delta={} B, phys={} B, mode={}, fetch_errors={}, waf={:.2}",
+            sha256_bytes(&ah_read) == after_hot_sha,
+            xfer_delta,
+            ah_phys,
+            st_2a.entry_mode,
+            st_2a.fetch_errors,
+            st_2a.fetch_waf
+        );
+    }
+    // -------------------------------------------------------------------------
+    // Row 3 - Cell 3-Before: Active game in Hot BEFORE Hot -> Cold (Auto skips & ManualCold 409)
+    // -------------------------------------------------------------------------
+    let (c_3b_auto, b_3b_auto) = switch_mode(&disc, "auto", false)?;
+    if c_3b_auto != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("3-Before: switch to auto failed: HTTP {} {}", c_3b_auto, b_3b_auto);
+    }
+    let mut g_3b = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "3600"])
+        .spawn()
+        .context("3-Before: spawn active fake_game.exe in Hot")?;
+    // Wait for SetWinEventHook to track PID, then wait past auto_cold_delay_secs (2s)
+    let pid_dl = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < pid_dl {
+        if get_status(&disc)?.entry_active_pids > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    thread::sleep(Duration::from_millis(2300));
+    let st_3b_idle = get_status(&disc)?;
+    let (c_3b_blk, b_3b_blk) = switch_mode(&disc, "manual_cold", false)?;
+    let st_3b_blk = get_status(&disc)?;
+    let _ = g_3b.wait();
+    if st_3b_idle.entry_mode != "hot"
+        || c_3b_blk != 409
+        || !st_3b_blk.entry_active_pid_blocked
+        || st_3b_blk.entry_mode != "hot"
+    {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "3-Before failed: idle_mode={}, manual_cold_http={} ({}), pid_blocked={}, post_mode={}",
+            st_3b_idle.entry_mode,
+            c_3b_blk,
+            b_3b_blk,
+            st_3b_blk.entry_active_pid_blocked,
+            st_3b_blk.entry_mode
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Row 3 - Cell 3-During: New game launches DURING Hot -> Cold dirty-drain flush (post-flush TOCTOU)
+    // -------------------------------------------------------------------------
+    let (c_3d_mh, b_3d_mh) = switch_mode(&disc, "manual_hot", false)?;
+    if c_3d_mh != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("3-During: ManualHot failed: HTTP {} {}", c_3d_mh, b_3d_mh);
+    }
+    // Stage 24 unlocked 512 KiB dirty files (12 MiB total) so wb.flush_now_sync genuinely
+    // spends hundreds of ms streaming + sync_all() to HDD while a new game launches mid-flush.
+    let h2c_new = pattern_bytes(512 * 1024, 0xBB);
+    let h2c_new_sha = sha256_bytes(&h2c_new);
+    for i in 0..24u32 {
+        fs::write(entry_dir.join(format!("h2c_during_{:02}.bin", i)), &h2c_new)?;
+    }
+    fs::write(entry_dir.join("h2c_during.bin"), &h2c_new)?;
+
+    let prev_seq_3d = get_status(&disc)?.entry_switch_seq;
+    let (c_3d_async, b_3d_async) = switch_mode_async(&disc, "manual_cold", false)?;
+    if c_3d_async != 202 && c_3d_async != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("3-During: async ManualCold failed: HTTP {} {}", c_3d_async, b_3d_async);
+    }
+    // Launch a new game immediately while wb.flush_now_sync is draining to HDD
+    let mut g_3d = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "2600"])
+        .spawn()
+        .context("3-During: spawn fake_game.exe mid-flush")?;
+
+    let st_3d = wait_for_switch_seq(&disc, prev_seq_3d, Duration::from_secs(15));
+    let _ = g_3d.wait();
+    let st_3d = match st_3d {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = stop_engine(&shutdown, handle);
+            return Err(e.context("3-During: async ManualCold did not finish"));
+        }
+    };
+    let h2c_cold_bytes = fs::read(cold_dir.join("h2c_during.bin"))?;
+    if st_3d.entry_mode != "hot"
+        || !st_3d.entry_active_pid_blocked
+        || sha256_bytes(&h2c_cold_bytes) != h2c_new_sha
+    {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "3-During post-flush TOCTOU guard failed: mode={}, pid_blocked={}, flushed_sha_ok={}, err={:?}",
+            st_3d.entry_mode,
+            st_3d.entry_active_pid_blocked,
+            sha256_bytes(&h2c_cold_bytes) == h2c_new_sha,
+            st_3d.entry_last_switch_error
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Row 3 - Cell 3-After: Clean Hot -> Cold, Cold-side update, then clean re-entry to Hot
+    // -------------------------------------------------------------------------
+    let (c_3a_cold, b_3a_cold) = switch_mode(&disc, "manual_cold", false)?;
+    if c_3a_cold != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("3-After: ManualCold after game exit failed: HTTP {} {}", c_3a_cold, b_3a_cold);
+    }
+    let after_cold_v2 = pattern_bytes(64 * 1024, 0xCC);
+    let after_cold_v2_sha = sha256_bytes(&after_cold_v2);
+    thread::sleep(Duration::from_millis(1200));
+    fs::write(cold_dir.join("after_cold.bin"), &after_cold_v2)?;
+    thread::sleep(Duration::from_millis(250));
+
+    let (c_3a_auto, b_3a_auto) = switch_mode(&disc, "auto", false)?;
+    if c_3a_auto != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("3-After: switch to auto failed: HTTP {} {}", c_3a_auto, b_3a_auto);
+    }
+    let mut g_3a = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "1500"])
+        .spawn()
+        .context("3-After: spawn fake_game.exe after Hot->Cold")?;
+    let st_3a = match wait_for_entry_mode(&disc, "hot", Duration::from_secs(4)) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = g_3a.kill();
+            let _ = g_3a.wait();
+            let _ = stop_engine(&shutdown, handle);
+            return Err(e.context("3-After: Auto-Hot re-entry failed"));
+        }
+    };
+    let ac_read = fs::read(entry_dir.join("after_cold.bin"))?;
+    let _ = g_3a.wait();
+    if sha256_bytes(&ac_read) != after_cold_v2_sha || st_3a.wb_errors > 0 || st_3a.fetch_errors > 0 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "3-After failed: v2_sha_ok={}, wb_errors={}, fetch_errors={}",
+            sha256_bytes(&ac_read) == after_cold_v2_sha,
+            st_3a.wb_errors,
+            st_3a.fetch_errors
+        );
+    }
+    if let Err(e) = wait_for_entry_mode(&disc, "cold", Duration::from_secs(7)) {
+        let _ = stop_engine(&shutdown, handle);
+        return Err(e.context("3-After: final Auto-Cold return failed"));
+    }
+
+    stop_engine(&shutdown, handle)?;
+
+    Ok(format!(
+        "3x3 matrix 9/9 PASS (1-Before/During/After startup, 2-Before pen/During {} reads 0 err/After waf={:.2}x, 3-Before 409/During post-flush TOCTOU/After v2 re-entry)",
+        oks_2d, st_2a.fetch_waf
+    ))
+}
+
 pub fn run_scenario_test(
     hdd_sandbox: &Path,
     ssd_sync_root: &Path,
@@ -1576,6 +2094,7 @@ pub fn run_scenario_test(
         (7, "Cold Incremental Sync, Offline Reconcile & Orphan .tidecache.tmp Isolation", gate7_cold_incremental_sync_and_orphan_tmp),
         (9, "Hard-Kill (TerminateProcess) Hot+Dirty+Tmp Crash Recovery", gate9_hard_kill_hot_dirty_and_tmp_recovery),
         (10, "Concurrent Flips, Dirty-Drain Gate & Policy Arbitration", gate10_concurrent_flips_dirty_drain_and_policy_arbitration),
+        (11, "3x3 Lifecycle-Window x Game-Launch Concurrency Matrix", gate11_3x3_lifecycle_concurrency_matrix),
     ];
 
     let mut passed = 0usize;
