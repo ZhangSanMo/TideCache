@@ -10,8 +10,6 @@ use crate::placeholder::{
     get_compressed_file_size, is_placeholder_in_sync, query_allocated_ranges,
     safe_dehydrate_placeholder,
 };
-use crate::rules::{CachePolicy, RuleEngine};
-use crate::tbw::TbwLevel;
 use crate::writeback::DirtyTracker;
 
 /// Region granularity for partial dehydration of large files (16 MiB, 4 KiB & 64 KiB aligned).
@@ -30,7 +28,7 @@ pub struct EvictionConfig {
     pub high_watermark_pct: u8,
     pub low_watermark_pct: u8,
     pub min_residency_secs: u64,
-    /// Emergency watermark (%) that still allows eviction even when TBW Hard budget is active.
+    /// Emergency watermark (%) for critical space pressure.
     pub emergency_watermark_pct: u8,
 }
 
@@ -552,10 +550,8 @@ pub struct EvictionStats {
     pub evicted_files: usize,
     pub region_evicted: usize,
     pub bytes_reclaimed: u64,
-    pub skipped_pinned: usize,
     pub skipped_dirty: usize,
     pub skipped_residency: usize,
-    pub skipped_tbw_frozen: usize,
     pub skipped_small_resident: usize,
     pub active_boosts: usize,
 }
@@ -587,36 +583,22 @@ struct Candidate {
 }
 
 /// Run watermark S3-FIFO eviction with region-level partial dehydration for large files
-/// (>= 64 MiB), physical SSD free-space safety guard, and TBW-level churn dampening.
+/// (>= 64 MiB) and physical SSD free-space safety guard.
 pub fn run_eviction_cycle(
     sync_root: &Path,
     config: &EvictionConfig,
     tracker: &AccessTracker,
     dirty: &DirtyTracker,
-    rules: &RuleEngine,
-    tbw_level: TbwLevel,
     verbose: bool,
 ) -> Result<EvictionStats> {
-    run_eviction_cycle_cancellable(
-        sync_root,
-        config,
-        tracker,
-        dirty,
-        rules,
-        tbw_level,
-        verbose,
-        None,
-    )
+    run_eviction_cycle_cancellable(sync_root, config, tracker, dirty, verbose, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_eviction_cycle_cancellable(
     sync_root: &Path,
     config: &EvictionConfig,
     tracker: &AccessTracker,
     dirty: &DirtyTracker,
-    rules: &RuleEngine,
-    tbw_level: TbwLevel,
     _verbose: bool,
     stop_flag: Option<&AtomicBool>,
 ) -> Result<EvictionStats> {
@@ -668,14 +650,7 @@ pub fn run_eviction_cycle_cancellable(
 
     stats.triggered = true;
 
-    let effective_min_res_secs = match tbw_level {
-        TbwLevel::Soft => config.min_residency_secs.saturating_mul(2),
-        _ => config.min_residency_secs,
-    };
-    let min_residency = Duration::from_secs(effective_min_res_secs);
-    let hard_freeze = !disk_low_emergency
-        && tbw_level == TbwLevel::Hard
-        && total_before < config.emergency_bytes();
+    let min_residency = Duration::from_secs(config.min_residency_secs);
 
     let access_map = tracker.snapshot();
     let mut live_phys_by_path: HashMap<PathBuf, u64> = HashMap::new();
@@ -691,17 +666,8 @@ pub fn run_eviction_cycle_cancellable(
             continue;
         }
 
-        let policy = rules.evaluate(&rel);
-        if policy == CachePolicy::Pin {
-            stats.skipped_pinned += 1;
-            continue;
-        }
         if dirty.is_dirty(&rel) || !is_placeholder_in_sync(&path).unwrap_or(false) {
             stats.skipped_dirty += 1;
-            continue;
-        }
-        if hard_freeze {
-            stats.skipped_tbw_frozen += 1;
             continue;
         }
 

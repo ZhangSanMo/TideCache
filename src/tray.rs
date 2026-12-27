@@ -46,7 +46,6 @@ const IDM_POLICY_HOT: usize = 1013;
 const IDM_POLICY_COLD: usize = 1014;
 const IDM_SYNC_NOW: usize = 1003;
 const IDM_RECLAIM_NOW: usize = 1004;
-const IDM_RELOAD_RULES: usize = 1005;
 const IDM_OPEN_SYNC_ROOT: usize = 1006;
 const IDM_OPEN_CONFIG: usize = 1007;
 const IDM_OPEN_LOGS: usize = 1008;
@@ -158,6 +157,7 @@ struct TrayState {
     taskbar_created_msg: u32,
     lang: TrayLang,
     tick_count: u32,
+    last_write_alert_seq: u64,
     quitting: bool,
     exit_reason: TrayExitReason,
 }
@@ -474,7 +474,6 @@ fn status_summary_line_from_snap(s: &crate::ipc::StatusSnapshot, lang: TrayLang)
     let used_gb = s.estimated_cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let max_gb = s.max_cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let tbw_gb = s.tbw_today_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-    let lim_gb = s.tbw_daily_limit_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     let health = lang.health_label(&s.cold_store_health);
     let tag = format_entry_state_tag(s, lang);
     let prefix = if tag.is_empty() {
@@ -487,15 +486,15 @@ fn status_summary_line_from_snap(s: &crate::ipc::StatusSnapshot, lang: TrayLang)
     } else {
         ""
     };
-    if s.max_cache_bytes > 0 && s.tbw_daily_limit_bytes > 0 {
+    if s.max_cache_bytes > 0 && s.tbw_today_bytes > 0 {
         match lang {
             TrayLang::Zh => format!(
-                "{}: 缓存 {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB{}",
-                prefix, used_gb, max_gb, tbw_gb, lim_gb, dirty_suffix
+                "{}: 缓存 {:.2}/{:.1} GB · 今日写入 {:.2} GB{}",
+                prefix, used_gb, max_gb, tbw_gb, dirty_suffix
             ),
             TrayLang::En => format!(
-                "{}: {:.2}/{:.1} GB · TBW {:.2}/{:.1} GB{}",
-                prefix, used_gb, max_gb, tbw_gb, lim_gb, dirty_suffix
+                "{}: {:.2}/{:.1} GB · Today {:.2} GB{}",
+                prefix, used_gb, max_gb, tbw_gb, dirty_suffix
             ),
         }
     } else if s.max_cache_bytes > 0 {
@@ -549,6 +548,47 @@ unsafe fn add_tray_icon(hwnd: HWND, st: &mut TrayState) {
 
 unsafe fn update_tray_icon(hwnd: HWND, st: &mut TrayState, force: bool) {
     let snap = st.ready.status_provider.snapshot();
+    if let Some(ref alert) = snap.write_alert {
+        if alert.seq > st.last_write_alert_seq {
+            st.last_write_alert_seq = alert.seq;
+            let mb = alert.current_bytes as f64 / (1024.0 * 1024.0);
+            let title = st.lang.tr(
+                "TideCache: Unusual Write Volume",
+                "TideCache: 目录写入量异常偏高",
+            );
+            let body = match st.lang {
+                TrayLang::Zh => {
+                    if alert.baseline_bytes > 0 {
+                        let base_mb = alert.baseline_bytes as f64 / (1024.0 * 1024.0);
+                        format!(
+                            "目录「{}」近期写入 {:.0} MB（平时约 {:.0} MB）。可打开面板选择“知道了”或“不再提示”。",
+                            alert.dir, mb, base_mb
+                        )
+                    } else {
+                        format!(
+                            "目录「{}」近期写入 {:.0} MB，明显高于平时。可打开面板选择“知道了”或“不再提示”。",
+                            alert.dir, mb
+                        )
+                    }
+                }
+                TrayLang::En => {
+                    if alert.baseline_bytes > 0 {
+                        let base_mb = alert.baseline_bytes as f64 / (1024.0 * 1024.0);
+                        format!(
+                            "Directory '{}' wrote {:.0} MB (usual ~{:.0} MB). Open Dashboard to dismiss or mute for this boot.",
+                            alert.dir, mb, base_mb
+                        )
+                    } else {
+                        format!(
+                            "Directory '{}' wrote {:.0} MB, much higher than usual. Open Dashboard to dismiss or mute for this boot.",
+                            alert.dir, mb
+                        )
+                    }
+                }
+            };
+            show_tray_warning_balloon(hwnd.0 as isize, title, &body);
+        }
+    }
     let key = icon_key_for_snapshot(&snap);
     let tip = status_summary_line_from_snap(&snap, st.lang);
     if !force && key == st.current_icon_key && tip == st.last_tip {
@@ -820,12 +860,6 @@ unsafe fn show_context_menu(hwnd: HWND) {
         false,
         false,
     );
-    add(
-        IDM_RELOAD_RULES,
-        lang.tr("Reload Rules", "重载缓存规则"),
-        false,
-        false,
-    );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     add(
         IDM_OPEN_SYNC_ROOT,
@@ -1071,13 +1105,6 @@ unsafe extern "system" fn tray_wnd_proc(
                         }
                     });
                 }
-                IDM_RELOAD_RULES => {
-                    TRAY_STATE.with(|cell| {
-                        if let Some(ref st) = *cell.borrow() {
-                            st.ready.metrics.trigger_reload_rules();
-                        }
-                    });
-                }
                 IDM_OPEN_SYNC_ROOT => {
                     TRAY_STATE.with(|cell| {
                         if let Some(ref st) = *cell.borrow() {
@@ -1252,6 +1279,7 @@ pub fn run_tray_loop(
             taskbar_created_msg,
             lang: TrayLang::load(),
             tick_count: 0,
+            last_write_alert_seq: 0,
             quitting: false,
             exit_reason: TrayExitReason::Quit,
         };
@@ -1325,7 +1353,6 @@ mod tests {
                 "fetch_req_bytes": 0,
                 "fetch_xfer_bytes": 0,
                 "fetch_waf": 1.0,
-                "fetch_dedup": 0,
                 "fetch_cancel_saved": 0,
                 "fetch_errors": 0,
                 "fetch_cancels": 0,
@@ -1336,15 +1363,12 @@ mod tests {
                 "dirty_pending": 0,
                 "tbw_today_bytes": 0,
                 "tbw_session_bytes": 0,
-                "tbw_daily_limit_bytes": 0,
-                "tbw_level": "normal",
                 "ghost_hits": 0,
                 "rehydration_churn": 0,
                 "reconcile_running": false,
                 "evict_running": false,
                 "last_reconcile": null,
-                "last_evict": null,
-                "rules": {"pin_extensions":[],"pin_paths":[]}
+                "last_evict": null
             }"#,
         )
         .unwrap();

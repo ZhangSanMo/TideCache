@@ -13,9 +13,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::entry::{EntryControlPolicy, EntryController, EntrySwitchOutcome};
-use crate::fetch_engine::{FetchSizeBucketDto, TopFetchPathDto, TopFetchProcessDto};
 use crate::logging::{unix_now_ms, LogLevel, Logger};
-use crate::metrics::{EvictionSummary, ReconcileSummary, RuntimeMetrics, TimeSeriesPoint};
+use crate::metrics::{EvictionSummary, ReconcileSummary, RuntimeMetrics};
 use crate::sync_root::provider_guid_for_path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,12 +28,6 @@ pub struct InstanceDiscovery {
     pub port: u16,
     pub token: String,
     pub started_at_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RulesSummary {
-    pub pin_extensions: Vec<String>,
-    pub pin_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,11 +59,9 @@ pub struct StatusSnapshot {
     pub last_scan_ts_ms: u64,
     pub fetch_requests: u64,
     pub fetch_aligned: u64,
-    pub fetch_seq_coalesced: u64,
     pub fetch_req_bytes: u64,
     pub fetch_xfer_bytes: u64,
     pub fetch_waf: f64,
-    pub fetch_dedup: u64,
     pub fetch_cancel_saved: u64,
     pub fetch_errors: u64,
     pub fetch_cancels: u64,
@@ -81,21 +72,12 @@ pub struct StatusSnapshot {
     pub dirty_pending: usize,
     pub tbw_today_bytes: u64,
     pub tbw_session_bytes: u64,
-    pub tbw_daily_limit_bytes: u64,
-    pub tbw_level: String,
     pub ghost_hits: u64,
     pub rehydration_churn: u64,
     pub reconcile_running: bool,
     pub evict_running: bool,
     pub last_reconcile: Option<ReconcileSummary>,
     pub last_evict: Option<EvictionSummary>,
-    pub rules: RulesSummary,
-    #[serde(default)]
-    pub rules_file: Option<String>,
-    #[serde(default)]
-    pub rules_reload_seq: u64,
-    #[serde(default)]
-    pub last_rules_reload_error: Option<String>,
     #[serde(default)]
     pub config_file: Option<String>,
     #[serde(default)]
@@ -109,37 +91,15 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub watcher_overflows: u64,
     #[serde(default)]
-    pub fetch_align_pad_bytes: u64,
-    #[serde(default)]
-    pub fetch_readahead_bytes: u64,
-    #[serde(default)]
-    pub fetch_speculative_confirmed_bytes: u64,
-    #[serde(default)]
-    pub fetch_raw_ratio: f64,
-    #[serde(default)]
-    pub fetch_overlap_bytes: u64,
-    #[serde(default)]
-    pub fetch_optional_hint_requests: u64,
-    #[serde(default)]
-    pub fetch_optional_hint_bytes: u64,
-    #[serde(default)]
     pub ram_cache_hits: u64,
     #[serde(default)]
     pub ram_cache_hit_bytes: u64,
     #[serde(default)]
     pub ram_cache_bytes: u64,
     #[serde(default)]
-    pub fetch_size_buckets: Vec<FetchSizeBucketDto>,
-    #[serde(default)]
-    pub top_fetch_paths: Vec<TopFetchPathDto>,
-    #[serde(default)]
-    pub top_fetch_processes: Vec<TopFetchProcessDto>,
-    #[serde(default)]
     pub runtime_config: Option<RuntimeConfigSummary>,
     #[serde(default)]
     pub log_level: String,
-    #[serde(default)]
-    pub profile: String,
     #[serde(default)]
     pub build_rev: String,
     #[serde(default)]
@@ -175,12 +135,6 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub entry_ignored_exe_hits: u64,
     #[serde(default)]
-    pub entry_usn_checked_count: u64,
-    #[serde(default)]
-    pub entry_usn_fast_skip_count: u64,
-    #[serde(default)]
-    pub entry_usn_incremental_count: u64,
-    #[serde(default)]
     pub entry_cold_incremental_count: u64,
     #[serde(default)]
     pub entry_last_switch_ms: u64,
@@ -197,11 +151,7 @@ pub struct StatusSnapshot {
     #[serde(default)]
     pub entry_blocked_items: Vec<String>,
     #[serde(default)]
-    pub smart_auto_hot: bool,
-    #[serde(default)]
-    pub update_retreat_state: String,
-    #[serde(default)]
-    pub auto_passthrough_dirs: Vec<String>,
+    pub write_alert: Option<crate::write_alert::WriteAlertInfo>,
     #[serde(default)]
     pub cold_penetration_active: bool,
     #[serde(default)]
@@ -228,13 +178,15 @@ pub struct DiagBundle {
     pub generated_at_ms: u64,
     pub status: StatusSnapshot,
     pub logs: Vec<LogEntryDto>,
-    pub timeseries: Vec<TimeSeriesPoint>,
 }
 
 /// Callback interface supplied by the running mount engine so `ipc.rs` stays decoupled
 /// from CFAPI internals and can be unit-tested in isolation.
 pub trait StatusProvider: Send + Sync + 'static {
     fn snapshot(&self) -> StatusSnapshot;
+    fn handle_write_alert(&self, _action: &str, _dir: &str) -> bool {
+        false
+    }
 }
 
 pub fn instances_dir() -> PathBuf {
@@ -692,30 +644,11 @@ fn handle_connection(
             let body = serde_json::to_string(&dtos).unwrap_or_else(|_| "[]".into());
             write_json(&mut stream, 200, "OK", &body);
         }
-        ("GET", "/api/timeseries") => {
-            let window_limit = parse_query_param(query, "window").and_then(|w| match w.to_ascii_lowercase().as_str() {
-                "5m" => Some(30usize),
-                "10m" => Some(60usize),
-                "15m" => Some(90usize),
-                "30m" => Some(180usize),
-                "1h" | "60m" => Some(360usize),
-                _ => None,
-            });
-            let limit = parse_query_param(query, "limit")
-                .and_then(|s| s.parse::<usize>().ok())
-                .or(window_limit)
-                .unwrap_or(360)
-                .clamp(1, 360);
-            let pts = metrics.timeseries(limit);
-            let body = serde_json::to_string(&pts).unwrap_or_else(|_| "[]".into());
-            write_json(&mut stream, 200, "OK", &body);
-        }
         ("GET", "/api/diag-bundle") => {
             let bundle = DiagBundle {
                 generated_at_ms: unix_now_ms(),
                 status: provider.snapshot(),
                 logs: collect_log_dtos(logger, LogLevel::Debug, 500, None),
-                timeseries: metrics.timeseries(360),
             };
             let body = serde_json::to_string_pretty(&bundle).unwrap_or_else(|_| "{}".into());
             write_json(&mut stream, 200, "OK", &body);
@@ -729,23 +662,6 @@ fn handle_connection(
             let accepted = metrics.trigger_evict();
             let body = format!(r#"{{"accepted":{},"action":"evict"}}"#, accepted);
             write_json(&mut stream, if accepted { 202 } else { 409 }, "OK", &body);
-        }
-        ("POST", "/api/actions/reload-rules") => {
-            if !metrics.has_rules_file() {
-                write_json(
-                    &mut stream,
-                    409,
-                    "Conflict",
-                    r#"{"accepted":false,"action":"reload-rules","error":"no rules_file configured on daemon"}"#,
-                );
-            } else {
-                metrics.trigger_reload_rules();
-                let body = format!(
-                    r#"{{"accepted":true,"action":"reload-rules","prev_seq":{}}}"#,
-                    metrics.rules_reload_seq()
-                );
-                write_json(&mut stream, 202, "Accepted", &body);
-            }
         }
         ("POST", "/api/actions/shutdown") => {
             metrics.trigger_shutdown();
@@ -995,62 +911,51 @@ fn handle_connection(
             );
             write_json(&mut stream, 200, "OK", &body);
         }
-        ("POST", "/api/actions/remove-auto-passthrough") => {
+        ("POST", "/api/actions/write-alert") => {
             #[derive(Deserialize, Default)]
-            struct RemoveAutoPtReq {
+            struct WriteAlertReq {
+                #[serde(default)]
+                action: String,
                 #[serde(default)]
                 dir: String,
             }
-            let parsed_body: RemoveAutoPtReq = if !body_str.trim().is_empty() {
+            let parsed_body: WriteAlertReq = if !body_str.trim().is_empty() {
                 serde_json::from_str(body_str.trim()).unwrap_or_default()
             } else {
-                RemoveAutoPtReq::default()
+                WriteAlertReq::default()
+            };
+            let action = if !parsed_body.action.trim().is_empty() {
+                parsed_body.action.trim().to_ascii_lowercase()
+            } else {
+                parse_query_param(query, "action")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
             };
             let dir = if !parsed_body.dir.trim().is_empty() {
-                parsed_body.dir
+                parsed_body.dir.trim().to_string()
             } else {
-                parse_query_param(query, "dir").unwrap_or_default()
+                parse_query_param(query, "dir")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
             };
-            let dir = dir.trim().to_string();
-            if dir.is_empty() {
+            if action != "ack" && action != "mute" {
                 write_json(
                     &mut stream,
                     400,
                     "Bad Request",
-                    r#"{"accepted":false,"action":"remove-auto-passthrough","error":"dir is required"}"#,
+                    r#"{"accepted":false,"action":"write-alert","error":"action must be ack or mute"}"#,
                 );
                 return;
             }
-            let Some(ctrl) = entry else {
-                write_json(
-                    &mut stream,
-                    409,
-                    "Conflict",
-                    r#"{"accepted":false,"action":"remove-auto-passthrough","error":"entry_path is not configured on this instance"}"#,
-                );
-                return;
-            };
-            match ctrl.remove_auto_passthrough(&dir) {
-                Ok(removed) => {
-                    let dirs_json = serde_json::to_string(&ctrl.auto_passthrough_dirs())
-                        .unwrap_or_else(|_| "[]".into());
-                    let dir_json = serde_json::to_string(&dir).unwrap_or_else(|_| "\"\"".into());
-                    let body = format!(
-                        r#"{{"accepted":true,"action":"remove-auto-passthrough","dir":{},"removed":{},"auto_passthrough_dirs":{}}}"#,
-                        dir_json, removed, dirs_json
-                    );
-                    write_json(&mut stream, 200, "OK", &body);
-                }
-                Err(e) => {
-                    let msg = serde_json::to_string(&format!("{:#}", e))
-                        .unwrap_or_else(|_| "\"error\"".into());
-                    let body = format!(
-                        r#"{{"accepted":false,"action":"remove-auto-passthrough","error":{}}}"#,
-                        msg
-                    );
-                    write_json(&mut stream, 500, "Internal Server Error", &body);
-                }
-            }
+            let handled = provider.handle_write_alert(&action, &dir);
+            let dir_json = serde_json::to_string(&dir).unwrap_or_else(|_| "\"\"".into());
+            let body = format!(
+                r#"{{"accepted":true,"action":"write-alert","op":"{}","dir":{},"handled":{}}}"#,
+                action, dir_json, handled
+            );
+            write_json(&mut stream, 200, "OK", &body);
         }
         ("POST", "/api/actions/restart") => {
             if metrics.trigger_restart() {
@@ -1191,11 +1096,9 @@ mod tests {
                 last_scan_ts_ms: 0,
                 fetch_requests: 1,
                 fetch_aligned: 1,
-                fetch_seq_coalesced: 0,
                 fetch_req_bytes: 4096,
                 fetch_xfer_bytes: 4096,
                 fetch_waf: 1.0,
-                fetch_dedup: 0,
                 fetch_cancel_saved: 0,
                 fetch_errors: 0,
                 fetch_cancels: 0,
@@ -1206,43 +1109,23 @@ mod tests {
                 dirty_pending: 0,
                 tbw_today_bytes: 4096,
                 tbw_session_bytes: 4096,
-                tbw_daily_limit_bytes: 8192,
-                tbw_level: "normal".into(),
                 ghost_hits: 0,
                 rehydration_churn: 0,
                 reconcile_running: false,
                 evict_running: false,
                 last_reconcile: None,
                 last_evict: None,
-                rules: RulesSummary {
-                    pin_extensions: vec!["sav".into()],
-                    pin_paths: vec![],
-                },
-                rules_file: None,
-                rules_reload_seq: 0,
-                last_rules_reload_error: None,
                 config_file: None,
                 can_restart: false,
                 wb_deferred_locked: 0,
                 wb_toctou_retries: 0,
                 wb_bytes_written: 0,
                 watcher_overflows: 0,
-                fetch_align_pad_bytes: 0,
-                fetch_readahead_bytes: 0,
-                fetch_speculative_confirmed_bytes: 0,
-                fetch_raw_ratio: 1.0,
-                fetch_overlap_bytes: 0,
-                fetch_optional_hint_requests: 0,
-                fetch_optional_hint_bytes: 0,
                 ram_cache_hits: 0,
                 ram_cache_hit_bytes: 0,
                 ram_cache_bytes: 0,
-                fetch_size_buckets: vec![],
-                top_fetch_paths: vec![],
-                top_fetch_processes: vec![],
                 runtime_config: None,
                 log_level: "info".into(),
-                profile: "balanced".into(),
                 build_rev: "test".into(),
                 fetch_queue_coalesced: 0,
                 fetch_queue_wait_us: 0,
@@ -1260,9 +1143,6 @@ mod tests {
                 entry_manual_cold_count: 0,
                 entry_dirty_block_count: 0,
                 entry_ignored_exe_hits: 0,
-                entry_usn_checked_count: 0,
-                entry_usn_fast_skip_count: 0,
-                entry_usn_incremental_count: 0,
                 entry_cold_incremental_count: 0,
                 entry_last_switch_ms: 0,
                 entry_last_trigger: None,
@@ -1271,9 +1151,7 @@ mod tests {
                 entry_switch_seq: 0,
                 entry_last_switch_error: None,
                 entry_blocked_items: vec![],
-                smart_auto_hot: false,
-                update_retreat_state: String::new(),
-                auto_passthrough_dirs: vec![],
+                write_alert: None,
                 cold_penetration_active: false,
                 cold_penetration_bytes: 0,
                 cold_penetration_requests: 0,
@@ -1345,15 +1223,6 @@ mod tests {
         assert_eq!(c1, 202);
         assert_eq!(c2, 409);
 
-        // 5. reload-rules rejected with 409 when no rules_file configured, accepted (202) when set
-        let (cr1, _) = send_ipc_request(&srv.discovery, "POST", "/api/actions/reload-rules").unwrap();
-        assert_eq!(cr1, 409);
-        metrics.set_has_rules_file(true);
-        let (cr2, body2) =
-            send_ipc_request(&srv.discovery, "POST", "/api/actions/reload-rules").unwrap();
-        assert_eq!(cr2, 202);
-        assert!(body2.contains("\"prev_seq\":0"));
-
         // 6. live log-level endpoint rejects invalid input (400) and switches valid levels (200)
         crate::logging::set_global_level(LogLevel::Info);
         let (lc_bad, _) =
@@ -1406,16 +1275,12 @@ mod tests {
         let dirty = crate::writeback::DirtyTracker::new();
         let metrics = Arc::new(RuntimeMetrics::new());
         let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
         let fetch = crate::fetch_engine::FetchEngine::new(
             cold_dir.clone(),
             1,
             0,
             access,
-            rules,
             tbw,
             false,
         );
@@ -1427,7 +1292,6 @@ mod tests {
             dirty,
             fetch,
             Arc::clone(&metrics),
-            None,
             None,
         );
         ctrl.init_on_startup().unwrap();
@@ -1519,16 +1383,12 @@ mod tests {
         let dirty = crate::writeback::DirtyTracker::new();
         let metrics = Arc::new(RuntimeMetrics::new());
         let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
         let fetch = crate::fetch_engine::FetchEngine::new(
             cold_dir.clone(),
             1,
             0,
             access,
-            rules,
             tbw,
             false,
         );
@@ -1540,7 +1400,6 @@ mod tests {
             Arc::clone(&dirty),
             fetch,
             Arc::clone(&metrics),
-            None,
             None,
         );
         ctrl.init_on_startup().unwrap();
@@ -1634,76 +1493,51 @@ mod tests {
     }
 
     #[test]
-    fn test_ipc_remove_auto_passthrough_and_phase12_status_fields() {
-        struct Phase12Provider {
-            ctrl: Arc<EntryController>,
+    fn test_ipc_write_alert_ack_and_boot_mute() {
+        struct AlertProvider {
+            tracker: Arc<crate::write_alert::WriteAlertTracker>,
         }
-        impl StatusProvider for Phase12Provider {
+        impl StatusProvider for AlertProvider {
             fn snapshot(&self) -> StatusSnapshot {
                 let mut snap = DummyProvider.snapshot();
-                snap.smart_auto_hot = self.ctrl.smart_auto_hot();
-                snap.update_retreat_state = self.ctrl.update_retreat_state().as_str().to_string();
-                snap.auto_passthrough_dirs = self.ctrl.auto_passthrough_dirs();
+                snap.write_alert = self.tracker.active_alert();
                 snap
+            }
+            fn handle_write_alert(&self, action: &str, dir: &str) -> bool {
+                match action {
+                    "ack" => self.tracker.ack_dir(dir),
+                    "mute" => self.tracker.mute_dir_for_boot(dir),
+                    _ => false,
+                }
             }
         }
 
         let base = std::env::temp_dir().join(format!(
-            "tidecache_ipc_phase12_test_{}",
+            "tidecache_ipc_write_alert_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
         let cold_dir = base.join("cold");
         let sync_dir = base.join("sync");
-        let entry_dir = base.join("entry");
-        std::fs::create_dir_all(cold_dir.join("Logs")).unwrap();
-        std::fs::create_dir_all(sync_dir.join("Logs")).unwrap();
-        std::fs::write(cold_dir.join("Logs\\app.bin"), b"keep").unwrap();
+        std::fs::create_dir_all(&cold_dir).unwrap();
+        std::fs::create_dir_all(&sync_dir).unwrap();
 
-        let dirty = crate::writeback::DirtyTracker::new();
-        let metrics = Arc::new(RuntimeMetrics::new());
-        let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
+        let tracker = Arc::new(crate::write_alert::WriteAlertTracker::with_thresholds(
+            None,
+            1024 * 1024,
+            2 * 1024 * 1024,
         ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = crate::fetch_engine::FetchEngine::new(
-            cold_dir.clone(),
-            1,
-            0,
-            access,
-            rules,
-            tbw,
-            false,
-        );
-        let mut cfg = crate::config::EntrySection::default();
-        cfg.auto_passthrough_threshold_mb = 1;
-        let ctrl = EntryController::new(
-            entry_dir.clone(),
-            cold_dir.clone(),
-            sync_dir.clone(),
-            cfg,
-            Arc::clone(&dirty),
-            fetch,
-            Arc::clone(&metrics),
-            None,
-            None,
-        );
-        ctrl.init_on_startup().unwrap();
-        ctrl.auto_passthrough()
-            .record_writeback("Logs\\app.bin", 2 * 1024 * 1024);
-        let _ = ctrl.set_policy(crate::entry::EntryControlPolicy::ManualHot, false);
-        let _ = ctrl.set_policy(crate::entry::EntryControlPolicy::ManualCold, false);
+        tracker.record_hot_write("Steam\\downloading\\a.tmp", 3 * 1024 * 1024);
 
-        let srv = IpcServer::start_with_entry(
+        let metrics = Arc::new(RuntimeMetrics::new());
+        let srv = IpcServer::start(
             sync_dir.clone(),
             cold_dir.clone(),
             Arc::clone(&metrics),
             None,
-            Arc::new(Phase12Provider {
-                ctrl: Arc::clone(&ctrl),
+            Arc::new(AlertProvider {
+                tracker: Arc::clone(&tracker),
             }),
-            Some(Arc::clone(&ctrl)),
             false,
         )
         .unwrap();
@@ -1711,24 +1545,37 @@ mod tests {
         let (c0, b0) = send_ipc_request(&srv.discovery, "GET", "/api/status").unwrap();
         assert_eq!(c0, 200);
         let s0: StatusSnapshot = serde_json::from_str(&b0).unwrap();
-        assert!(s0.smart_auto_hot);
-        assert_eq!(s0.auto_passthrough_dirs, vec!["Logs".to_string()]);
+        let alert = s0.write_alert.expect("expected active write_alert");
+        assert_eq!(alert.dir, "Steam\\downloading");
 
+        // "知道了" (ack)
         let (c1, b1) = send_ipc_post_json(
             &srv.discovery,
-            "/api/actions/remove-auto-passthrough",
-            r#"{"dir":"Logs"}"#,
+            "/api/actions/write-alert",
+            r#"{"action":"ack","dir":"Steam\\downloading"}"#,
         )
         .unwrap();
         assert_eq!(c1, 200);
         let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
         assert_eq!(v1["accepted"], true);
-        assert_eq!(v1["removed"], true);
-        assert!(ctrl.auto_passthrough_dirs().is_empty());
-        assert_eq!(std::fs::read(cold_dir.join("Logs\\app.bin")).unwrap(), b"keep");
+        assert_eq!(v1["handled"], true);
+        assert!(tracker.active_alert().is_none());
+
+        // Trigger again, then "不再提示" (mute for this boot)
+        tracker.record_hot_write("Steam\\downloading\\b.tmp", 3 * 1024 * 1024);
+        assert!(tracker.active_alert().is_some());
+        let (c2, _) = send_ipc_post_json(
+            &srv.discovery,
+            "/api/actions/write-alert",
+            r#"{"action":"mute","dir":"Steam\\downloading"}"#,
+        )
+        .unwrap();
+        assert_eq!(c2, 200);
+        assert!(tracker.active_alert().is_none());
+        tracker.record_hot_write("Steam\\downloading\\c.tmp", 20 * 1024 * 1024);
+        assert!(tracker.active_alert().is_none());
 
         srv.stop();
-        let _ = std::fs::remove_dir(&entry_dir);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

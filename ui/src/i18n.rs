@@ -79,104 +79,6 @@ impl Lang {
             (Lang::Zh, _) => "离线",
         }
     }
-
-    pub fn tbw_level_label(self, level: &str) -> &'static str {
-        match (self, level) {
-            (Lang::En, "normal") => "NORMAL",
-            (Lang::En, "soft") => "SOFT (70%)",
-            (Lang::En, "hard") => "HARD (100%)",
-            (Lang::Zh, "normal") => "正常",
-            (Lang::Zh, "soft") => "软限制 (70%)",
-            (Lang::Zh, "hard") => "硬限制 (100%)",
-            _ => "UNKNOWN",
-        }
-    }
-
-    pub fn err_semicolon_ext(self, label: &str, tok: &str) -> String {
-        match self {
-            Lang::En => format!(
-                "{}: invalid separator ';' in '{}' — use commas ',' (e.g. .ini, .cfg, .json)",
-                label, tok
-            ),
-            Lang::Zh => format!(
-                "{}：'{}' 中包含非法分隔符 ';'，请使用逗号分隔（例如 .ini, .cfg, .json）",
-                label, tok
-            ),
-        }
-    }
-
-    pub fn err_missing_dot(self, label: &str, tok: &str) -> String {
-        match self {
-            Lang::En => format!(
-                "{}: extension '{}' must start with '.' (e.g. .ini, .cfg, .json)",
-                label, tok
-            ),
-            Lang::Zh => format!(
-                "{}：扩展名 '{}' 必须以 '.' 开头（例如 .ini, .cfg, .json）",
-                label, tok
-            ),
-        }
-    }
-
-    pub fn err_ext_len(self, label: &str, tok: &str) -> String {
-        match self {
-            Lang::En => format!(
-                "{}: extension '{}' length must be 1..15 chars after '.'",
-                label, tok
-            ),
-            Lang::Zh => format!("{}：扩展名 '{}' 长度需在 '.' 后 1~15 个字符之间", label, tok),
-        }
-    }
-
-    pub fn err_ext_chars(self, label: &str, tok: &str) -> String {
-        match self {
-            Lang::En => format!(
-                "{}: extension '{}' contains invalid characters (allowed: letters, digits, '_', '-')",
-                label, tok
-            ),
-            Lang::Zh => format!(
-                "{}：扩展名 '{}' 包含非法字符（仅允许字母、数字、'_'、'-'）",
-                label, tok
-            ),
-        }
-    }
-
-    pub fn err_semicolon_path(self, label: &str, tok: &str) -> String {
-        match self {
-            Lang::En => format!(
-                "{}: invalid separator ';' in '{}' — use commas ',' to separate patterns",
-                label, tok
-            ),
-            Lang::Zh => format!(
-                "{}：'{}' 中包含非法分隔符 ';'，请使用逗号分隔路径或 glob 规则",
-                label, tok
-            ),
-        }
-    }
-
-    pub fn err_illegal_path(self, label: &str, tok: &str) -> String {
-        match self {
-            Lang::En => format!("{}: path pattern '{}' contains illegal characters", label, tok),
-            Lang::Zh => format!("{}：路径规则 '{}' 包含非法字符", label, tok),
-        }
-    }
-
-    pub fn err_empty_path(self, label: &str, tok: &str) -> String {
-        match self {
-            Lang::En => format!("{}: path pattern '{}' is empty", label, tok),
-            Lang::Zh => format!("{}：路径规则 '{}' 不能为空", label, tok),
-        }
-    }
-
-    pub fn err_bad_segment(self, label: &str, tok: &str) -> String {
-        match self {
-            Lang::En => format!(
-                "{}: path pattern '{}' cannot contain empty segments '//' or '..'",
-                label, tok
-            ),
-            Lang::Zh => format!("{}：路径规则 '{}' 不能包含空段 '//' 或 '..'", label, tok),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -189,13 +91,15 @@ mod tests {
         assert_eq!(zh_json, r#"{"lang":"zh"}"#);
         let en_json = serde_json::to_string(&UiPrefs { lang: Lang::En }).unwrap();
         assert_eq!(en_json, r#"{"lang":"en"}"#);
-
         let parsed: UiPrefs = serde_json::from_str(r#"{"lang":"en"}"#).unwrap();
         assert_eq!(parsed.lang, Lang::En);
+    }
+
+    #[test]
+    fn test_lang_toggle_and_labels() {
         assert_eq!(Lang::Zh.toggle(), Lang::En);
-        assert_eq!(Lang::En.toggle_label(), "中文");
-        assert_eq!(Lang::Zh.toggle_label(), "EN");
+        assert_eq!(Lang::En.toggle(), Lang::Zh);
         assert_eq!(Lang::Zh.health_label("healthy"), "健康");
-        assert_eq!(Lang::En.tbw_level_label("soft"), "SOFT (70%)");
+        assert_eq!(Lang::En.health_label("healthy"), "HEALTHY");
     }
 }

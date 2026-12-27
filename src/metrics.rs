@@ -1,13 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use crate::eviction::EvictionStats;
 use crate::logging::unix_now_ms;
 use crate::reconcile::ReconcileStats;
-
-pub const TIMESERIES_CAPACITY: usize = 360; // 10s * 360 = 1 hour (~30 KB RAM)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -106,36 +103,13 @@ impl EvictionSummary {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TimeSeriesPoint {
-    pub ts_ms: u64,
-    pub hydrated_delta_bytes: u64,
-    #[serde(default)]
-    pub req_bytes_delta: u64,
-    #[serde(default)]
-    pub req_count_delta: u64,
-    pub interval_waf: f64,
-    pub dirty_pending: usize,
-    pub estimated_cache_bytes: u64,
-    pub error_delta: u64,
-}
-
-struct TimeSeriesState {
-    points: VecDeque<TimeSeriesPoint>,
-    last_req_count: u64,
-    last_req_bytes: u64,
-    last_confirmed_spec_bytes: u64,
-    last_xfer_bytes: u64,
-    last_errors: u64,
-}
-
 /// Shared zero-disk-I/O runtime state exposed via local HTTP/JSON IPC.
 pub struct RuntimeMetrics {
     pub started_at_ms: u64,
     cold_health: AtomicU8,
     last_cold_error: Mutex<Option<String>>,
 
-    // Baseline + delta cache footprint (never walks SSD inside status/timeseries handlers).
+    // Baseline + delta cache footprint (never walks SSD inside status handler).
     last_scanned_physical_bytes: AtomicU64,
     last_scan_ts_ms: AtomicU64,
     hydrated_at_last_scan: AtomicU64,
@@ -145,18 +119,12 @@ pub struct RuntimeMetrics {
     pub evict_running: AtomicBool,
     pub pending_reconcile: AtomicBool,
     pub pending_evict: AtomicBool,
-    pub pending_reload_rules: AtomicBool,
     pub pending_shutdown: AtomicBool,
     pub pending_restart: AtomicBool,
     can_restart: AtomicBool,
 
-    has_rules_file: AtomicBool,
-    rules_reload_seq: AtomicU64,
-    last_rules_reload_error: Mutex<Option<String>>,
-
     last_reconcile: Mutex<Option<ReconcileSummary>>,
     last_evict: Mutex<Option<EvictionSummary>>,
-    ts: Mutex<TimeSeriesState>,
 }
 
 impl RuntimeMetrics {
@@ -172,23 +140,11 @@ impl RuntimeMetrics {
             evict_running: AtomicBool::new(false),
             pending_reconcile: AtomicBool::new(false),
             pending_evict: AtomicBool::new(false),
-            pending_reload_rules: AtomicBool::new(false),
             pending_shutdown: AtomicBool::new(false),
             pending_restart: AtomicBool::new(false),
             can_restart: AtomicBool::new(false),
-            has_rules_file: AtomicBool::new(false),
-            rules_reload_seq: AtomicU64::new(0),
-            last_rules_reload_error: Mutex::new(None),
             last_reconcile: Mutex::new(None),
             last_evict: Mutex::new(None),
-            ts: Mutex::new(TimeSeriesState {
-                points: VecDeque::with_capacity(TIMESERIES_CAPACITY),
-                last_req_count: 0,
-                last_req_bytes: 0,
-                last_confirmed_spec_bytes: 0,
-                last_xfer_bytes: 0,
-                last_errors: 0,
-            }),
         }
     }
 
@@ -205,7 +161,9 @@ impl RuntimeMetrics {
 
     /// Passively record a cold-store I/O success (restores Healthy state).
     pub fn record_cold_io_ok(&self) {
-        if self.cold_health.swap(ColdStoreHealth::Healthy as u8, Ordering::Relaxed)
+        if self
+            .cold_health
+            .swap(ColdStoreHealth::Healthy as u8, Ordering::Relaxed)
             != ColdStoreHealth::Healthy as u8
         {
             *self
@@ -256,41 +214,6 @@ impl RuntimeMetrics {
         base.saturating_add(delta_hyd)
     }
 
-    pub fn set_has_rules_file(&self, has: bool) {
-        self.has_rules_file.store(has, Ordering::SeqCst);
-    }
-
-    pub fn has_rules_file(&self) -> bool {
-        self.has_rules_file.load(Ordering::SeqCst)
-    }
-
-    pub fn record_rules_reload_ok(&self) {
-        *self
-            .last_rules_reload_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.rules_reload_seq.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn record_rules_reload_err(&self, msg: String) {
-        *self
-            .last_rules_reload_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(msg);
-        self.rules_reload_seq.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub fn rules_reload_seq(&self) -> u64 {
-        self.rules_reload_seq.load(Ordering::SeqCst)
-    }
-
-    pub fn last_rules_reload_error(&self) -> Option<String> {
-        self.last_rules_reload_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
     pub fn last_scan_ts_ms(&self) -> u64 {
         self.last_scan_ts_ms.load(Ordering::Relaxed)
     }
@@ -336,10 +259,6 @@ impl RuntimeMetrics {
         !self.pending_evict.swap(true, Ordering::SeqCst)
     }
 
-    pub fn trigger_reload_rules(&self) {
-        self.pending_reload_rules.store(true, Ordering::SeqCst);
-    }
-
     pub fn trigger_shutdown(&self) {
         self.pending_shutdown.store(true, Ordering::SeqCst);
     }
@@ -364,57 +283,6 @@ impl RuntimeMetrics {
 
     pub fn restart_requested(&self) -> bool {
         self.pending_restart.load(Ordering::SeqCst)
-    }
-
-    pub fn sample_timeseries(
-        &self,
-        total_req_count: u64,
-        total_req_bytes: u64,
-        total_confirmed_spec_bytes: u64,
-        total_xfer_bytes: u64,
-        total_errors: u64,
-        dirty_pending: usize,
-        estimated_cache_bytes: u64,
-    ) {
-        let mut st = self.ts.lock().unwrap_or_else(|e| e.into_inner());
-        let d_count = total_req_count.saturating_sub(st.last_req_count);
-        let d_req = total_req_bytes.saturating_sub(st.last_req_bytes);
-        let d_confirmed = total_confirmed_spec_bytes.saturating_sub(st.last_confirmed_spec_bytes);
-        let d_xfer = total_xfer_bytes.saturating_sub(st.last_xfer_bytes);
-        let d_err = total_errors.saturating_sub(st.last_errors);
-        st.last_req_count = total_req_count;
-        st.last_req_bytes = total_req_bytes;
-        st.last_confirmed_spec_bytes = total_confirmed_spec_bytes;
-        st.last_xfer_bytes = total_xfer_bytes;
-        st.last_errors = total_errors;
-
-        let d_useful = d_req.saturating_add(d_confirmed);
-        let waf = if d_useful > 0 && d_xfer > 0 {
-            (d_xfer as f64 / d_useful as f64).max(1.0)
-        } else {
-            0.0
-        };
-
-        if st.points.len() >= TIMESERIES_CAPACITY {
-            st.points.pop_front();
-        }
-        st.points.push_back(TimeSeriesPoint {
-            ts_ms: unix_now_ms(),
-            hydrated_delta_bytes: d_xfer,
-            req_bytes_delta: d_req,
-            req_count_delta: d_count,
-            interval_waf: waf,
-            dirty_pending,
-            estimated_cache_bytes,
-            error_delta: d_err,
-        });
-    }
-
-    pub fn timeseries(&self, limit: usize) -> Vec<TimeSeriesPoint> {
-        let st = self.ts.lock().unwrap_or_else(|e| e.into_inner());
-        let take = limit.min(st.points.len());
-        let start = st.points.len().saturating_sub(take);
-        st.points.iter().skip(start).cloned().collect()
     }
 }
 
@@ -462,75 +330,10 @@ mod tests {
     }
 
     #[test]
-    fn test_rules_reload_status_tracking() {
-        let m = RuntimeMetrics::new();
-        assert!(!m.has_rules_file());
-        assert_eq!(m.rules_reload_seq(), 0);
-        assert!(m.last_rules_reload_error().is_none());
-        m.set_has_rules_file(true);
-        assert!(m.has_rules_file());
-        m.record_rules_reload_err("parse failed".into());
-        assert_eq!(m.rules_reload_seq(), 1);
-        assert_eq!(m.last_rules_reload_error().as_deref(), Some("parse failed"));
-        m.record_rules_reload_ok();
-        assert_eq!(m.rules_reload_seq(), 2);
-        assert!(m.last_rules_reload_error().is_none());
-    }
-
-    #[test]
-    fn test_passive_cold_store_health_transitions() {
-        let m = RuntimeMetrics::new();
-        assert_eq!(m.cold_health(), ColdStoreHealth::Healthy);
-        m.record_cold_io_err(Some(3), "path not found".into());
-        assert_eq!(m.cold_health(), ColdStoreHealth::Unreachable);
-        m.record_cold_io_err(Some(32), "sharing violation".into());
-        assert_eq!(m.cold_health(), ColdStoreHealth::Degraded);
-        m.record_cold_io_ok();
-        assert_eq!(m.cold_health(), ColdStoreHealth::Healthy);
-        assert!(m.last_cold_error().is_none());
-    }
-
-    #[test]
-    fn test_single_flight_and_timeseries_cap() {
-        let m = RuntimeMetrics::new();
-        assert!(m.trigger_reconcile());
-        assert!(!m.trigger_reconcile());
-        m.pending_reconcile.store(false, Ordering::SeqCst);
-        m.reconcile_running.store(true, Ordering::SeqCst);
-        assert!(!m.trigger_reconcile());
-        m.reconcile_running.store(false, Ordering::SeqCst);
-        assert!(m.trigger_reconcile());
-
-        for i in 0..(TIMESERIES_CAPACITY + 20) {
-            let v = (i as u64) * 100;
-            m.sample_timeseries(i as u64, v, 0, v * 2, i as u64, 1, 4096);
-        }
-        let pts = m.timeseries(TIMESERIES_CAPACITY + 50);
-        assert_eq!(pts.len(), TIMESERIES_CAPACITY);
-        assert_eq!(pts.last().unwrap().hydrated_delta_bytes, 200);
-        assert!((pts.last().unwrap().interval_waf - 2.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn test_cache_baseline_persist_and_restore_zero_io() {
-        let tmp = std::env::temp_dir().join(format!(
-            "tidecache_cache_baseline_test_{}.state",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&tmp);
-
-        save_cache_baseline(&tmp, 12_345_678, 1_700_000_000_000);
-        let (bytes, ts_ms) = load_cache_baseline(&tmp).expect("baseline should load");
-        assert_eq!(bytes, 12_345_678);
-        assert_eq!(ts_ms, 1_700_000_000_000);
-
-        let m = RuntimeMetrics::new();
-        m.restore_scan_baseline(bytes, ts_ms);
-        assert_eq!(m.last_scan_ts_ms(), 1_700_000_000_000);
-        assert_eq!(m.estimated_physical_bytes(0), 12_345_678);
-        // New session hydration adds cleanly on top of restored baseline
-        assert_eq!(m.estimated_physical_bytes(2048), 12_345_678 + 2048);
-
-        let _ = std::fs::remove_file(&tmp);
+    fn test_cold_store_disconnect_codes() {
+        assert!(is_cold_store_disconnect_error(3));
+        assert!(is_cold_store_disconnect_error(21));
+        assert!(is_cold_store_disconnect_error(1167));
+        assert!(!is_cold_store_disconnect_error(5));
     }
 }

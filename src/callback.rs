@@ -12,11 +12,9 @@ use windows::Win32::Storage::CloudFilters::{
 
 use crate::eviction::AccessTracker;
 use crate::fetch_engine::{
-    is_generic_host_image, send_transfer_error_raw, FetchEngine, FetchJob, CALLER_ID_KERNEL_NULL,
-    CALLER_ID_SYSTEM,
+    is_generic_host_image, normalize_process_label, send_transfer_error_raw, FetchEngine, FetchJob,
 };
-use crate::rules::{CachePolicy, SharedRules};
-use crate::tbw::TbwBudget;
+use crate::tbw::TbwCounter;
 use crate::writeback::DirtyTracker;
 
 const STATUS_SUCCESS: i32 = 0;
@@ -28,21 +26,18 @@ const ACK_DEHYDRATE_PARAM_SIZE: u32 =
 pub struct CallbackContext {
     pub fetch_engine: Arc<FetchEngine>,
     pub dirty_tracker: Arc<DirtyTracker>,
-    pub rules: Arc<SharedRules>,
     #[allow(dead_code)]
     pub verbose: bool,
 }
 
 impl CallbackContext {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cold_store: PathBuf,
         num_workers: usize,
         ram_cache_mb: u64,
         dirty_tracker: Arc<DirtyTracker>,
         access_tracker: Arc<AccessTracker>,
-        rules: Arc<SharedRules>,
-        tbw: Arc<TbwBudget>,
+        tbw: Arc<TbwCounter>,
         verbose: bool,
     ) -> Self {
         let fetch_engine = FetchEngine::new(
@@ -50,14 +45,12 @@ impl CallbackContext {
             num_workers,
             ram_cache_mb,
             access_tracker,
-            Arc::clone(&rules),
             tbw,
             verbose,
         );
         Self {
             fetch_engine,
             dirty_tracker,
-            rules,
             verbose,
         }
     }
@@ -98,7 +91,6 @@ pub unsafe extern "system" fn fetch_data_callback(
         let fetch = params.Anonymous.FetchData;
         let required_offset = fetch.RequiredFileOffset as u64;
         let required_len = fetch.RequiredLength as u64;
-        let optional_len = fetch.OptionalLength.max(0) as u64;
 
         if info.FileIdentity.is_null() || info.FileIdentityLength == 0 {
             let _ = send_transfer_error_raw(
@@ -129,30 +121,37 @@ pub unsafe extern "system" fn fetch_data_callback(
             }
         };
 
-        let (caller_id, caller_pid) = if info.ProcessInfo.is_null() {
-            (CALLER_ID_KERNEL_NULL, None)
-        } else {
-            let pinfo = &*info.ProcessInfo;
-            let pid = if pinfo.ProcessId != 0 {
-                Some(pinfo.ProcessId)
+        // ADR-0001: Only inspect ProcessInfo in Cold Mode to detect Cold-Mode Penetration
+        // with zero hot-path overhead in Hot Mode.
+        let (caller_process, caller_pid) = if ctx.fetch_engine.is_cold_mode() {
+            if info.ProcessInfo.is_null() {
+                (Some("<kernel/null>".to_string()), None)
             } else {
-                None
-            };
-            if pid == Some(4) {
-                (CALLER_ID_SYSTEM, pid)
-            } else {
-                let image_path = pwstr_to_string(pinfo.ImagePath);
-                let cmd_line = match image_path.as_deref() {
-                    Some(img) if is_generic_host_image(img) => pwstr_to_string(pinfo.CommandLine),
-                    _ => None,
+                let pinfo = &*info.ProcessInfo;
+                let pid = if pinfo.ProcessId != 0 {
+                    Some(pinfo.ProcessId)
+                } else {
+                    None
                 };
-                let cid = ctx.fetch_engine.intern_process(
-                    pid,
-                    image_path.as_deref(),
-                    cmd_line.as_deref(),
-                );
-                (cid, pid)
+                if pid == Some(4) {
+                    (Some("<system:4>".to_string()), pid)
+                } else {
+                    let image_path = pwstr_to_string(pinfo.ImagePath);
+                    let cmd_line = match image_path.as_deref() {
+                        Some(img) if is_generic_host_image(img) => {
+                            pwstr_to_string(pinfo.CommandLine)
+                        }
+                        _ => None,
+                    };
+                    let label = match image_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                        Some(img) => normalize_process_label(img, cmd_line.as_deref()),
+                        None => "<kernel/null>".to_string(),
+                    };
+                    (Some(label), pid)
+                }
             }
+        } else {
+            (None, None)
         };
 
         let job = FetchJob {
@@ -162,9 +161,8 @@ pub unsafe extern "system" fn fetch_data_callback(
             request_key: info.RequestKey,
             required_offset,
             required_len,
-            optional_len,
             submit_seq: 0,
-            caller_id,
+            caller_process,
             caller_pid,
             priority_hint: info.PriorityHint,
             enqueued_at: None,
@@ -204,14 +202,12 @@ pub unsafe extern "system" fn notify_dehydrate_callback(
                 info.FileIdentityLength as usize,
             );
             if let Ok(rel_path) = std::str::from_utf8(id_slice) {
-                if ctx.dirty_tracker.is_dirty(rel_path)
-                    || ctx.rules.evaluate(rel_path) == CachePolicy::Pin
-                {
+                if ctx.dirty_tracker.is_dirty(rel_path) {
                     ctx.dirty_tracker.record_blocked_dehydrate();
                     status = STATUS_UNSUCCESSFUL;
                     crate::tc_debug!(
                         "DEHYDRATE",
-                        "dirty/pinned file refused in callback: {}",
+                        "dirty file refused in callback: {}",
                         rel_path
                     );
                 }
@@ -258,13 +254,6 @@ pub unsafe extern "system" fn cancel_fetch_data_callback(
             let off = cf.FileOffset.max(0) as u64;
             let len = cf.Length.max(0) as u64;
             ctx.fetch_engine.cancel_range(info.TransferKey, off, len);
-            crate::tc_debug!(
-                "FETCH",
-                "CANCEL_FETCH_DATA transfer={} off={} len={}",
-                info.TransferKey,
-                off,
-                len
-            );
         }
     }));
 }

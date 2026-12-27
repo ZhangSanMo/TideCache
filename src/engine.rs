@@ -8,76 +8,18 @@ use crate::callback::CallbackContext;
 use crate::config::TideConfig;
 use crate::entry::{EntryAutoWatcher, EntryController};
 use crate::eviction::{run_eviction_cycle_cancellable, AccessTracker, EvictionConfig};
-use crate::ipc::{IpcServer, RulesSummary, RuntimeConfigSummary, StatusProvider, StatusSnapshot};
+use crate::ipc::{IpcServer, RuntimeConfigSummary, StatusProvider, StatusSnapshot};
 use crate::logging::{resolve_log_file, unix_now_ms, LogLevel, LoggerConfig};
 use crate::metrics::{ColdStoreHealth, EvictionSummary, ReconcileSummary, RuntimeMetrics};
 use crate::reconcile::{reconcile_cold_to_sync_cancellable, ColdStoreWatcher};
-use crate::rules::{RuleEngine, SharedRules};
 use crate::sync_root::{InstanceGuard, SyncConnection};
-use crate::tbw::TbwBudget;
+use crate::tbw::TbwCounter;
 use crate::writeback::{DirtyTracker, WritebackService};
 
 const BUILD_REV: &str = match option_env!("TIDECACHE_BUILD_REV") {
     Some(v) => v,
     None => "unknown",
 };
-const MAX_SESSION_SNAPSHOTS: usize = 30;
-const SESSION_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(15 * 60);
-
-fn sanitize_build_rev(rev: &str) -> String {
-    rev.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
-fn write_snapshot_atomic(path: &std::path::Path, status: &StatusSnapshot, timeseries: &[crate::metrics::TimeSeriesPoint]) -> Option<PathBuf> {
-    let payload = serde_json::json!({
-        "generated_at_ms": unix_now_ms(),
-        "status": status,
-        "timeseries": timeseries,
-    });
-    let json = serde_json::to_string_pretty(&payload).ok()?;
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, &json).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    } else {
-        std::fs::write(path, json).ok()?;
-    }
-    Some(path.to_path_buf())
-}
-
-fn write_checkpoint_snapshot(
-    log_dir: &std::path::Path,
-    status: &StatusSnapshot,
-    timeseries: &[crate::metrics::TimeSeriesPoint],
-) -> Option<PathBuf> {
-    let sessions_dir = log_dir.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).ok()?;
-    let safe_rev = sanitize_build_rev(&status.build_rev);
-    let path = sessions_dir.join(format!("current_{}.json", safe_rev));
-    write_snapshot_atomic(&path, status, timeseries)
-}
-
-fn write_session_snapshot(
-    log_dir: &std::path::Path,
-    status: &StatusSnapshot,
-    timeseries: &[crate::metrics::TimeSeriesPoint],
-) -> Option<PathBuf> {
-    let sessions_dir = log_dir.join("sessions");
-    std::fs::create_dir_all(&sessions_dir).ok()?;
-    let safe_rev = sanitize_build_rev(&status.build_rev);
-    let ts = crate::logging::local_timestamp_compact();
-    let path = sessions_dir.join(format!("{}_{}.json", ts, safe_rev));
-    write_snapshot_atomic(&path, status, timeseries)?;
-    prune_session_snapshots(&sessions_dir, MAX_SESSION_SNAPSHOTS);
-    Some(path)
-}
 
 #[derive(Clone, Copy, Default)]
 struct HotRoundBaseline {
@@ -85,39 +27,9 @@ struct HotRoundBaseline {
     requests: u64,
     req_bytes: u64,
     xfer_bytes: u64,
-    confirmed_spec_bytes: u64,
     ram_cache_hits: u64,
-    ram_cache_hit_bytes: u64,
-    q_wait_us: u64,
-    hdd_read_us: u64,
-    cf_exec_us: u64,
     wb_completed: u64,
     fetch_errors: u64,
-}
-
-fn prune_session_snapshots(dir: &std::path::Path, keep: usize) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut files: Vec<(String, PathBuf)> = rd
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("json") {
-                return None;
-            }
-            let name = p.file_name()?.to_string_lossy().into_owned();
-            Some((name, p))
-        })
-        .collect();
-    if files.len() <= keep {
-        return;
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    let drop_count = files.len() - keep;
-    for (_, p) in files.into_iter().take(drop_count) {
-        let _ = std::fs::remove_file(p);
-    }
 }
 
 pub struct ReadyHandle {
@@ -148,18 +60,16 @@ pub struct MountRuntimeArgs {
 struct EngineStatusProvider {
     sync_root: PathBuf,
     cold_store: PathBuf,
-    profile: String,
     config_file: Option<String>,
-    rules_file: Option<String>,
     evict_cfg: EvictionConfig,
     runtime_cfg: RuntimeConfigSummary,
     fetch_engine: Arc<crate::fetch_engine::FetchEngine>,
     dirty_tracker: Arc<DirtyTracker>,
     access_tracker: Arc<AccessTracker>,
-    tbw: Arc<TbwBudget>,
-    rules: Arc<SharedRules>,
+    tbw: Arc<TbwCounter>,
     metrics: Arc<RuntimeMetrics>,
     entry_controller: Option<Arc<EntryController>>,
+    write_alert: Arc<crate::write_alert::WriteAlertTracker>,
 }
 
 impl StatusProvider for EngineStatusProvider {
@@ -170,7 +80,6 @@ impl StatusProvider for EngineStatusProvider {
         let session_hydrated = self.tbw.session_written();
         let now_ms = unix_now_ms();
         let uptime_secs = now_ms.saturating_sub(self.metrics.started_at_ms) / 1000;
-        let rules_sum: RulesSummary = self.rules.summary();
         let cold_pen = self.fetch_engine.cold_penetration_snapshot();
         StatusSnapshot {
             pid: std::process::id(),
@@ -187,11 +96,9 @@ impl StatusProvider for EngineStatusProvider {
             last_scan_ts_ms: self.metrics.last_scan_ts_ms(),
             fetch_requests: fstats.total_requests.load(Ordering::Relaxed),
             fetch_aligned: fstats.aligned_requests.load(Ordering::Relaxed),
-            fetch_seq_coalesced: fstats.seq_coalesced.load(Ordering::Relaxed),
             fetch_req_bytes: req_bytes,
             fetch_xfer_bytes: xfer_bytes,
             fetch_waf: fstats.waf(),
-            fetch_dedup: fstats.in_flight_deduped.load(Ordering::Relaxed),
             fetch_cancel_saved: fstats.in_flight_canceled_bytes.load(Ordering::Relaxed),
             fetch_errors: fstats.errors.load(Ordering::Relaxed),
             fetch_cancels: fstats.cancellations.load(Ordering::Relaxed),
@@ -211,8 +118,6 @@ impl StatusProvider for EngineStatusProvider {
             dirty_pending: self.dirty_tracker.pending_len(),
             tbw_today_bytes: self.tbw.today_written(),
             tbw_session_bytes: session_hydrated,
-            tbw_daily_limit_bytes: self.tbw.daily_limit(),
-            tbw_level: self.tbw.level().as_str().to_string(),
             ghost_hits: self.access_tracker.ghost_hits.load(Ordering::Relaxed),
             rehydration_churn: self
                 .access_tracker
@@ -222,10 +127,6 @@ impl StatusProvider for EngineStatusProvider {
             evict_running: self.metrics.evict_running.load(Ordering::Relaxed),
             last_reconcile: self.metrics.last_reconcile(),
             last_evict: self.metrics.last_evict(),
-            rules: rules_sum,
-            rules_file: self.rules_file.clone(),
-            rules_reload_seq: self.metrics.rules_reload_seq(),
-            last_rules_reload_error: self.metrics.last_rules_reload_error(),
             config_file: self.config_file.clone(),
             can_restart: self.metrics.can_restart(),
             wb_deferred_locked: self
@@ -244,24 +145,11 @@ impl StatusProvider for EngineStatusProvider {
                 .dirty_tracker
                 .watcher_overflows
                 .load(Ordering::Relaxed),
-            fetch_align_pad_bytes: fstats.align_pad_bytes.load(Ordering::Relaxed),
-            fetch_readahead_bytes: fstats.readahead_bytes.load(Ordering::Relaxed),
-            fetch_speculative_confirmed_bytes: fstats
-                .speculative_confirmed_bytes
-                .load(Ordering::Relaxed),
-            fetch_raw_ratio: fstats.raw_ratio(),
-            fetch_overlap_bytes: fstats.overlap_retransfer_bytes.load(Ordering::Relaxed),
-            fetch_optional_hint_requests: fstats.optional_hint_requests.load(Ordering::Relaxed),
-            fetch_optional_hint_bytes: fstats.optional_hint_bytes.load(Ordering::Relaxed),
             ram_cache_hits: fstats.ram_cache_hits.load(Ordering::Relaxed),
             ram_cache_hit_bytes: fstats.ram_cache_hit_bytes.load(Ordering::Relaxed),
             ram_cache_bytes: self.fetch_engine.ram_cache_bytes(),
-            fetch_size_buckets: fstats.size_buckets(),
-            top_fetch_paths: self.fetch_engine.top_fetch_paths(10),
-            top_fetch_processes: self.fetch_engine.top_fetch_processes(10),
             runtime_config: Some(self.runtime_cfg.clone()),
             log_level: crate::logging::current_global_level().as_str().to_lowercase(),
-            profile: self.profile.clone(),
             build_rev: BUILD_REV.to_string(),
             fetch_queue_coalesced: fstats.queue_coalesced.load(Ordering::Relaxed),
             fetch_queue_wait_us: fstats.queue_wait_us.load(Ordering::Relaxed),
@@ -350,21 +238,6 @@ impl StatusProvider for EngineStatusProvider {
                 .as_ref()
                 .map(|e| e.telemetry_snapshot().ignored_exe_hits)
                 .unwrap_or(0),
-            entry_usn_checked_count: self
-                .entry_controller
-                .as_ref()
-                .map(|e| e.telemetry_snapshot().usn_checked_count)
-                .unwrap_or(0),
-            entry_usn_fast_skip_count: self
-                .entry_controller
-                .as_ref()
-                .map(|e| e.telemetry_snapshot().usn_fast_skip_count)
-                .unwrap_or(0),
-            entry_usn_incremental_count: self
-                .entry_controller
-                .as_ref()
-                .map(|e| e.telemetry_snapshot().usn_incremental_count)
-                .unwrap_or(0),
             entry_cold_incremental_count: self
                 .entry_controller
                 .as_ref()
@@ -379,26 +252,20 @@ impl StatusProvider for EngineStatusProvider {
                 .entry_controller
                 .as_ref()
                 .and_then(|e| e.telemetry_snapshot().last_trigger),
-            smart_auto_hot: self
-                .entry_controller
-                .as_ref()
-                .map(|e| e.smart_auto_hot())
-                .unwrap_or(false),
-            update_retreat_state: self
-                .entry_controller
-                .as_ref()
-                .map(|e| e.update_retreat_state().as_str().to_string())
-                .unwrap_or_default(),
-            auto_passthrough_dirs: self
-                .entry_controller
-                .as_ref()
-                .map(|e| e.auto_passthrough_dirs())
-                .unwrap_or_default(),
+            write_alert: self.write_alert.active_alert(),
             cold_penetration_active: cold_pen.active,
             cold_penetration_bytes: cold_pen.bytes,
             cold_penetration_requests: cold_pen.requests,
             cold_penetration_process: cold_pen.process,
             cold_penetration_pid: cold_pen.pid,
+        }
+    }
+
+    fn handle_write_alert(&self, action: &str, dir: &str) -> bool {
+        match action {
+            "ack" => self.write_alert.ack_dir(dir),
+            "mute" => self.write_alert.mute_dir_for_boot(dir),
+            _ => false,
         }
     }
 }
@@ -435,9 +302,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         .as_ref()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
-    if let Some(ref ld) = log_dir_for_ui {
-        crate::logging::init_events_file(ld);
-    }
 
     let logger = crate::logging::init_global(LoggerConfig {
         level: parsed_level,
@@ -452,14 +316,12 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         ..Default::default()
     });
     let effective_workers = cfg.effective_workers();
-    let profile_str = cfg.protection_profile().as_str().to_string();
     crate::tc_info!(
         "MOUNT",
-        "starting rev={} sync_root={} cold_store={} profile={} workers={} level={} log_file={}",
+        "starting rev={} sync_root={} cold_store={} workers={} level={} log_file={}",
         BUILD_REV,
         sync_root.display(),
         cold_store.display(),
-        profile_str,
         effective_workers,
         parsed_level.as_str(),
         resolved_log_file
@@ -478,10 +340,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             crate::tc_info!("HEAT", "restored {} tracked entries from {}", loaded, hf.display());
         }
     }
-    let rules = Arc::new(SharedRules::new(match cfg.mount.rules_file {
-        Some(ref p) => RuleEngine::from_toml_file(p)?,
-        None => RuleEngine::empty(),
-    }));
     let effective_tbw_state_file = cfg.tbw.state_file.clone().or_else(|| {
         if args.enable_file_logging {
             let base = std::env::var_os("LOCALAPPDATA")
@@ -495,17 +353,12 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             None
         }
     });
-    let tbw = Arc::new(TbwBudget::new(
-        cfg.tbw.daily_budget_mb.saturating_mul(1024 * 1024),
-        effective_tbw_state_file.clone(),
-    ));
+    let tbw = Arc::new(TbwCounter::new(effective_tbw_state_file.clone()));
     if tbw.today_written() > 0 {
         crate::tc_info!(
             "TBW",
-            "restored today's cumulative writes: {:.2} MiB (limit={:.2} MiB, level={})",
+            "restored today's cumulative writes: {:.2} MiB",
             tbw.today_written() as f64 / (1024.0 * 1024.0),
-            tbw.daily_limit() as f64 / (1024.0 * 1024.0),
-            tbw.level().as_str(),
         );
     }
     let evict_cfg = EvictionConfig {
@@ -517,7 +370,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     };
 
     let metrics = Arc::new(RuntimeMetrics::new());
-    metrics.set_has_rules_file(cfg.mount.rules_file.is_some());
     metrics.set_can_restart(args.can_restart);
     let cache_baseline_file = if args.enable_file_logging {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -556,7 +408,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         effective_ram_cache_mb,
         dirty_tracker.clone(),
         access_tracker.clone(),
-        rules.clone(),
         tbw.clone(),
         args.verbose,
     );
@@ -586,27 +437,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     };
 
     let entry_controller: Option<Arc<EntryController>> = if let Some(ref ep) = cfg.mount.entry_path {
-        let usn_state = if args.enable_file_logging {
-            let base = std::env::var_os("LOCALAPPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir)
-                .join("TideCache")
-                .join("state");
-            let guid = crate::ipc::guid_short_for_sync_root(&sync_root);
-            Some(base.join(format!("usn_{}.state", guid)))
-        } else if cfg.entry.use_usn_sync {
-            let base = std::env::temp_dir().join("TideCache").join("state");
-            let guid = crate::ipc::guid_short_for_sync_root(&sync_root);
-            Some(base.join(format!("usn_{}.state", guid)))
-        } else {
-            None
-        };
-        let auto_pt_state = if args.enable_file_logging {
-            Some(crate::auto_passthrough::default_auto_passthrough_state_file())
-        } else {
-            None
-        };
-        let ctrl = EntryController::new_with_auto_passthrough_file(
+        let ctrl = EntryController::new(
             ep.clone(),
             cold_store.clone(),
             sync_root.clone(),
@@ -615,30 +446,31 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             Arc::clone(&fetch_engine_ref),
             Arc::clone(&metrics),
             wb_service.as_ref().map(|w| w.flush_handle()),
-            usn_state,
-            auto_pt_state,
         );
-        let ap_wb = Arc::clone(ctrl.auto_passthrough());
-        dirty_tracker.set_writeback_flushed_cb(Arc::new(move |rel_path, bytes| {
-            ap_wb.record_writeback(rel_path, bytes);
-        }));
         dirty_tracker.set_cold_mode_flag(ctrl.defer_cold_watcher_flag());
         fetch_engine_ref.set_cold_mode_flag(ctrl.defer_cold_watcher_flag());
         let ec_stale = Arc::clone(&ctrl);
         dirty_tracker.set_stale_cold_skip_cb(Arc::new(move |rel_path| {
             ec_stale.record_cold_events(vec![(rel_path.to_string(), false)], false);
         }));
-        let ap_read = Arc::clone(ctrl.auto_passthrough());
-        let dt_read = Arc::clone(&dirty_tracker);
-        fetch_engine_ref.set_read_hit_cb(Arc::new(move |rel_path, bytes| {
-            ap_read.record_cfapi_read(rel_path);
-            dt_read.record_cfapi_read_bytes(bytes);
-        }));
         ctrl.init_on_startup()?;
         Some(ctrl)
     } else {
         None
     };
+
+    let write_alert_state = if args.enable_file_logging {
+        Some(crate::write_alert::default_write_alert_state_file())
+    } else {
+        None
+    };
+    let write_alert = Arc::new(crate::write_alert::WriteAlertTracker::new(write_alert_state));
+    {
+        let wa_cb = Arc::clone(&write_alert);
+        dirty_tracker.set_writeback_flushed_cb(Arc::new(move |rel_path, delta_bytes| {
+            wa_cb.record_hot_write(rel_path, delta_bytes);
+        }));
+    }
 
     let mut entry_auto_watcher = if let Some(ref ctrl) = entry_controller {
         match EntryAutoWatcher::start(Arc::clone(ctrl)) {
@@ -732,18 +564,16 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let status_provider: Arc<dyn StatusProvider> = Arc::new(EngineStatusProvider {
         sync_root: sync_root.clone(),
         cold_store: cold_store.clone(),
-        profile: profile_str,
         config_file: args.config_path.as_ref().map(|p| p.display().to_string()),
-        rules_file: cfg.mount.rules_file.as_ref().map(|p| p.display().to_string()),
         evict_cfg: evict_cfg.clone(),
         runtime_cfg,
         fetch_engine: Arc::clone(&fetch_engine_ref),
         dirty_tracker: dirty_tracker.clone(),
         access_tracker: access_tracker.clone(),
         tbw: tbw.clone(),
-        rules: rules.clone(),
         metrics: Arc::clone(&metrics),
         entry_controller: entry_controller.clone(),
+        write_alert: Arc::clone(&write_alert),
     });
     let ipc_server = IpcServer::start_with_entry(
         sync_root.clone(),
@@ -757,7 +587,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let disc_path = crate::ipc::discovery_path_for(&sync_root);
     crate::tc_info!("IPC", "listening on http://127.0.0.1:{}", ipc_server.discovery.port);
 
-    let log_dir_for_session = log_dir_for_ui.clone();
     if let Some(ref ec) = entry_controller {
         let fe_cb = Arc::clone(&fetch_engine_ref);
         let dt_cb = Arc::clone(&dirty_tracker);
@@ -769,12 +598,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 requests: fstats.total_requests.load(Ordering::Relaxed),
                 req_bytes: fstats.requested_bytes.load(Ordering::Relaxed),
                 xfer_bytes: fstats.bytes_transferred.load(Ordering::Relaxed),
-                confirmed_spec_bytes: fstats.speculative_confirmed_bytes.load(Ordering::Relaxed),
                 ram_cache_hits: fstats.ram_cache_hits.load(Ordering::Relaxed),
-                ram_cache_hit_bytes: fstats.ram_cache_hit_bytes.load(Ordering::Relaxed),
-                q_wait_us: fstats.queue_wait_us.load(Ordering::Relaxed),
-                hdd_read_us: fstats.hdd_read_us.load(Ordering::Relaxed),
-                cf_exec_us: fstats.cf_execute_us.load(Ordering::Relaxed),
                 wb_completed: dt_cb.writebacks_completed.load(Ordering::Relaxed),
                 fetch_errors: fstats.errors.load(Ordering::Relaxed),
             };
@@ -787,28 +611,12 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                     let d_req = cur.requests.saturating_sub(base.requests);
                     let d_req_b = cur.req_bytes.saturating_sub(base.req_bytes);
                     let d_xfer_b = cur.xfer_bytes.saturating_sub(base.xfer_bytes);
-                    let d_conf_b = cur.confirmed_spec_bytes.saturating_sub(base.confirmed_spec_bytes);
                     let d_ram_hits = cur.ram_cache_hits.saturating_sub(base.ram_cache_hits);
-                    let d_ram_b = cur.ram_cache_hit_bytes.saturating_sub(base.ram_cache_hit_bytes);
-                    let d_useful = d_req_b.saturating_add(d_conf_b);
-                    let waf = if d_useful > 0 && d_xfer_b > 0 {
-                        (d_xfer_b as f64 / d_useful as f64).max(1.0)
+                    let waf = if d_req_b > 0 && d_xfer_b > 0 {
+                        (d_xfer_b as f64 / d_req_b as f64).max(1.0)
                     } else {
                         1.0
                     };
-                    let top_paths: Vec<serde_json::Value> = fe_cb
-                        .top_fetch_paths(3)
-                        .into_iter()
-                        .map(|p| {
-                            serde_json::json!({
-                                "path": p.rel_path,
-                                "requests": p.requests,
-                                "req_bytes": p.req_bytes,
-                                "xfer_bytes": p.xfer_bytes,
-                                "waf": p.waf,
-                            })
-                        })
-                        .collect();
                     crate::tc_info!(
                         "ENTRY",
                         "hot round summary: dur={}s trigger={} switch_ms={} req={} req_bytes={} xfer_bytes={} waf={:.2}x ram_hits={} wb={} err={}",
@@ -823,42 +631,10 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                         cur.wb_completed.saturating_sub(base.wb_completed),
                         cur.fetch_errors.saturating_sub(base.fetch_errors)
                     );
-                    crate::logging::record_event(
-                        "hot_round_summary",
-                        serde_json::json!({
-                            "duration_secs": dur_secs,
-                            "trigger": trigger,
-                            "switch_ms": elapsed_ms,
-                            "requests": d_req,
-                            "req_bytes": d_req_b,
-                            "xfer_bytes": d_xfer_b,
-                            "confirmed_spec_bytes": d_conf_b,
-                            "waf": waf,
-                            "ram_cache_hits": d_ram_hits,
-                            "ram_cache_hit_bytes": d_ram_b,
-                            "q_wait_us": cur.q_wait_us.saturating_sub(base.q_wait_us),
-                            "hdd_read_us": cur.hdd_read_us.saturating_sub(base.hdd_read_us),
-                            "cf_exec_us": cur.cf_exec_us.saturating_sub(base.cf_exec_us),
-                            "wb_completed": cur.wb_completed.saturating_sub(base.wb_completed),
-                            "fetch_errors": cur.fetch_errors.saturating_sub(base.fetch_errors),
-                            "top_paths": top_paths,
-                        }),
-                    );
                 }
             }
         }));
     }
-    crate::logging::record_event(
-        "session_start",
-        serde_json::json!({
-            "build_rev": BUILD_REV,
-            "sync_root": sync_root.display().to_string(),
-            "cold_store": cold_store.display().to_string(),
-            "entry_path": entry_controller.as_ref().map(|e| e.entry_path().display().to_string()),
-            "entry_mode": entry_controller.as_ref().map(|e| e.mode().as_str()),
-            "profile": cfg.protection_profile().as_str(),
-        }),
-    );
     if let Some(cb) = args.on_ready {
         cb(ReadyHandle {
             sync_root: sync_root.clone(),
@@ -876,11 +652,8 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let mut last_reconcile = Instant::now();
     let mut last_evict = Instant::now();
     let mut last_full_scan = Instant::now();
-    let last_heat_persist = Arc::new(std::sync::Mutex::new(Instant::now()));
     let mut last_tbw_persist = Instant::now();
     let mut last_tbw_persisted_bytes = tbw.today_written();
-    let mut last_ts_sample = Instant::now();
-    let mut last_checkpoint = Instant::now();
     let mut last_evict_hydrated_bytes = 0u64;
     let mut last_churn_count = 0u64;
     let mut churn_residency_mult = 1u64;
@@ -907,66 +680,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             if cur != last_tbw_persisted_bytes {
                 tbw.persist();
                 last_tbw_persisted_bytes = cur;
-            }
-        }
-        if last_ts_sample.elapsed() >= Duration::from_secs(10) {
-            last_ts_sample = Instant::now();
-            let fs = fetch_engine_ref.stats();
-            metrics.sample_timeseries(
-                fs.total_requests.load(Ordering::Relaxed),
-                fs.requested_bytes.load(Ordering::Relaxed),
-                fs.speculative_confirmed_bytes.load(Ordering::Relaxed),
-                fs.bytes_transferred.load(Ordering::Relaxed),
-                fs.errors.load(Ordering::Relaxed),
-                dirty_tracker.pending_len(),
-                metrics.estimated_physical_bytes(tbw.session_written()),
-            );
-        }
-        if last_checkpoint.elapsed() >= SESSION_CHECKPOINT_INTERVAL {
-            last_checkpoint = Instant::now();
-            if let Some(ref ld) = log_dir_for_session {
-                let cp_snap = status_provider.snapshot();
-                let cp_ts = metrics.timeseries(360);
-                let _ = write_checkpoint_snapshot(ld, &cp_snap, &cp_ts);
-            }
-        }
-
-        if metrics.pending_reload_rules.swap(false, Ordering::SeqCst) {
-            if let (Some(ref cp), Some(ref ec)) = (&args.config_path, &entry_controller) {
-                if let Ok(reloaded_cfg) = TideConfig::load_from_file(cp) {
-                    ec.update_config(reloaded_cfg.entry);
-                    crate::tc_info!("ENTRY", "hot-reloaded [entry] settings from {}", cp.display());
-                }
-            }
-            match cfg.mount.rules_file {
-                Some(ref p) => match RuleEngine::from_toml_file(p) {
-                    Ok(new_engine) => {
-                        let sum = new_engine.summary();
-                        rules.replace(new_engine);
-                        metrics.record_rules_reload_ok();
-                        crate::tc_info!(
-                            "RULES",
-                            "hot-reloaded from {}: pin_ext={:?} pin_paths={:?}",
-                            p.display(),
-                            sum.pin_extensions,
-                            sum.pin_paths
-                        );
-                    }
-                    Err(e) => {
-                        let msg = format!("{:#}", e);
-                        metrics.record_rules_reload_err(msg.clone());
-                        crate::tc_error!(
-                            "RULES",
-                            "hot-reload failed for {} (keeping previous rules): {}",
-                            p.display(),
-                            msg
-                        );
-                    }
-                },
-                None => {
-                    metrics.record_rules_reload_err("no rules_file configured".to_string());
-                    crate::tc_warn!("RULES", "reload-rules requested but no rules_file configured");
-                }
             }
         }
 
@@ -1112,7 +825,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         let burst_due = evict_cfg.is_enabled()
             && hydrated_delta >= burst_threshold
             && last_evict.elapsed() >= Duration::from_secs(2);
-        let rules_snap = rules.snapshot();
         // High-watermark pre-gate: avoid scanning 100k+ files via GetCompressedFileSizeW every
         // 10s when estimated SSD occupancy is far below `high_watermark` (< 90% of high_bytes).
         // Still runs an immediate scan if no baseline exists, volume free space is critically low,
@@ -1178,11 +890,8 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 let m = Arc::clone(&metrics);
                 let cbf = cache_baseline_file.clone();
                 let hf = effective_heat_state_file.clone();
-                let persist_interval = cfg.cache.state_persist_interval_secs;
-                let hp_lock = Arc::clone(&last_heat_persist);
                 let stop_f = Arc::clone(&maintenance_stop);
                 let verbose_flag = args.verbose;
-                let tbw_level = tbw.level();
 
                 evict_handle = std::thread::Builder::new()
                     .name("tidecache-evict".to_string())
@@ -1192,8 +901,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                             &effective_evict_cfg,
                             &at,
                             &dt,
-                            &rules_snap,
-                            tbw_level,
                             verbose_flag,
                             Some(&stop_f),
                         );
@@ -1207,48 +914,31 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                                 );
                             }
                             m.set_last_evict(EvictionSummary::from_stats(st));
-                            let mut hp_guard = hp_lock.lock().unwrap_or_else(|e| e.into_inner());
-                            let persist_due = evict_trig_path.is_some()
-                                || (persist_interval > 0
-                                    && hp_guard.elapsed() >= Duration::from_secs(persist_interval));
-                            if should_persist_heat_state(
-                                st.evicted_files,
-                                st.region_evicted,
-                                st.active_boosts,
-                                cur_session_hydrated,
-                                persist_due,
-                            ) {
+                            if evict_trig_path.is_some() {
                                 if let Some(ref hf_path) = hf {
                                     let _ = at.save_to_file(hf_path);
-                                    *hp_guard = Instant::now();
                                 }
                             }
                         }
                         if let Some(trig) = evict_trig_path {
                             let done_path = trig.with_extension("done");
                             let fstats = fe_bg.stats();
-                            let seq_coal = fstats.seq_coalesced.load(Ordering::Relaxed);
                             let waf = fstats.waf();
                             let ghost_hits = at.ghost_hits.load(Ordering::Relaxed);
                             let msg = match &res {
                                 Ok(st) => format!(
-                                    "OK triggered={} before={} after={} evicted={} region_evicted={} reclaimed={} pinned={} dirty={} residency={} tbw_frozen={} small_skip={} active_boosts={} seq_coalesced={} tbw_written={} tbw_exceeded={} tbw_level={} waf={:.2} ghost_hits={}",
+                                    "OK triggered={} before={} after={} evicted={} region_evicted={} reclaimed={} dirty={} residency={} small_skip={} active_boosts={} tbw_written={} waf={:.2} ghost_hits={}",
                                     st.triggered,
                                     st.total_physical_before,
                                     st.total_physical_after,
                                     st.evicted_files,
                                     st.region_evicted,
                                     st.bytes_reclaimed,
-                                    st.skipped_pinned,
                                     st.skipped_dirty,
                                     st.skipped_residency,
-                                    st.skipped_tbw_frozen,
                                     st.skipped_small_resident,
                                     st.active_boosts,
-                                    seq_coal,
                                     tbw_bg.today_written(),
-                                    tbw_bg.is_budget_exceeded(),
-                                    tbw_bg.level().as_str(),
                                     waf,
                                     ghost_hits,
                                 ),
@@ -1269,21 +959,16 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                                     st.bytes_reclaimed,
                                     st.active_boosts
                                 );
-                            } else if st.triggered
-                                || st.skipped_tbw_frozen > 0
-                                || st.active_boosts > 0
-                            {
+                            } else if st.triggered || st.active_boosts > 0 {
                                 crate::tc_log_dedup!(
                                     crate::logging::LogLevel::Info,
                                     "EVICT",
                                     "evict_skipped",
-                                    "no files evicted: triggered={} before={} B pinned={} dirty={} residency={} tbw_frozen={} small_skip={} active_boosts={}",
+                                    "no files evicted: triggered={} before={} B dirty={} residency={} small_skip={} active_boosts={}",
                                     st.triggered,
                                     st.total_physical_before,
-                                    st.skipped_pinned,
                                     st.skipped_dirty,
                                     st.skipped_residency,
-                                    st.skipped_tbw_frozen,
                                     st.skipped_small_resident,
                                     st.active_boosts
                                 );
@@ -1326,54 +1011,23 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         ec.shutdown_return_to_cold_if_default();
     }
     tbw.persist();
+    write_alert.flush_persist();
     if let Some(ref hf) = effective_heat_state_file {
         let _ = access_tracker.save_to_file(hf);
     }
     let summary = conn.context().fetch_engine.stats().summary();
-    let final_snap = status_provider.snapshot();
-    let final_ts = metrics.timeseries(360);
     conn.disconnect()?;
-    if let Some(ref ld) = log_dir_for_session {
-        if let Some(sp) = write_session_snapshot(ld, &final_snap, &final_ts) {
-            crate::tc_info!("MOUNT", "saved session snapshot to {}", sp.display());
-        }
-    }
-    crate::logging::record_event(
-        "session_end",
-        serde_json::json!({
-            "build_rev": final_snap.build_rev,
-            "uptime_secs": final_snap.uptime_secs,
-            "fetch_requests": final_snap.fetch_requests,
-            "fetch_req_bytes": final_snap.fetch_req_bytes,
-            "fetch_xfer_bytes": final_snap.fetch_xfer_bytes,
-            "fetch_waf": final_snap.fetch_waf,
-            "fetch_raw_ratio": final_snap.fetch_raw_ratio,
-            "ram_cache_hits": final_snap.ram_cache_hits,
-            "fetch_errors": final_snap.fetch_errors,
-            "wb_completed": final_snap.wb_completed,
-            "wb_errors": final_snap.wb_errors,
-            "entry_auto_hot_count": final_snap.entry_auto_hot_count,
-            "entry_manual_hot_count": final_snap.entry_manual_hot_count,
-            "entry_auto_cold_count": final_snap.entry_auto_cold_count,
-            "entry_manual_cold_count": final_snap.entry_manual_cold_count,
-            "entry_dirty_block_count": final_snap.entry_dirty_block_count,
-            "entry_ignored_exe_hits": final_snap.entry_ignored_exe_hits,
-        }),
-    );
     let line = format!(
-        "Disconnected Sync Root cleanly: {} | {} | wb={} ren={} del={} | tbw_today={} B (limit={} B, level={}) | ghost_hits={} churn={}",
+        "Disconnected Sync Root cleanly: {} | {} | wb={} ren={} del={} | tbw_today={} B | ghost_hits={} churn={}",
         sync_root.display(),
         summary,
         dirty_tracker.writebacks_completed.load(Ordering::Relaxed),
         dirty_tracker.renames_propagated.load(Ordering::Relaxed),
         dirty_tracker.deletes_propagated.load(Ordering::Relaxed),
         tbw.today_written(),
-        tbw.daily_limit(),
-        tbw.level().as_str(),
         access_tracker.ghost_hits.load(Ordering::Relaxed),
         access_tracker.rehydration_churn.load(Ordering::Relaxed),
     );
-    crate::tc_info!("MOUNT", "{}", line);
     crate::logging::shutdown_global();
     Ok(line)
 }
@@ -1387,13 +1041,11 @@ pub enum TrayHealthColor {
 
 pub fn tray_color_for_snapshot(s: &StatusSnapshot) -> TrayHealthColor {
     if s.cold_store_health != ColdStoreHealth::Healthy.as_str()
-        || s.tbw_level == "hard"
         || s.fetch_errors > 0
         || s.wb_errors > 0
     {
         TrayHealthColor::Red
-    } else if s.tbw_level == "soft" || s.dirty_pending > 0 || s.reconcile_running || s.evict_running
-    {
+    } else if s.dirty_pending > 0 || s.reconcile_running || s.evict_running {
         TrayHealthColor::Amber
     } else {
         TrayHealthColor::Green
@@ -1418,20 +1070,6 @@ fn resolve_heat_state_file(
         .join("state");
     let guid = crate::ipc::guid_short_for_sync_root(sync_root);
     Some(base.join(format!("heat_{}.state", guid)))
-}
-
-fn should_persist_heat_state(
-    evicted_files: usize,
-    region_evicted: usize,
-    active_boosts: usize,
-    session_hydrated_bytes: u64,
-    persist_due: bool,
-) -> bool {
-    persist_due
-        && (evicted_files > 0
-            || region_evicted > 0
-            || active_boosts > 0
-            || session_hydrated_bytes > 0)
 }
 
 #[cfg(test)]
@@ -1460,49 +1098,6 @@ mod tests {
         let parent_str = resolved.parent().unwrap().to_string_lossy().to_lowercase();
         assert!(parent_str.ends_with(r"tidecache\state"));
 
-        // Persist gating: never write when idle or before interval is due.
-        assert!(!should_persist_heat_state(0, 0, 0, 0, true));
-        assert!(!should_persist_heat_state(1, 0, 0, 1024, false));
-        // Write when due and any meaningful heat state activity occurred.
-        assert!(should_persist_heat_state(0, 0, 0, 4096, true));
-        assert!(should_persist_heat_state(0, 0, 1, 0, true));
-        assert!(should_persist_heat_state(1, 0, 0, 0, true));
-        assert!(should_persist_heat_state(0, 1, 0, 0, true));
-    }
-
-    #[test]
-    fn test_build_rev_and_prune_session_snapshots() {
         assert!(!BUILD_REV.is_empty());
-
-        let tmp = std::env::temp_dir().join(format!(
-            "tidecache_sess_prune_{}_{}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        std::fs::create_dir_all(&tmp).unwrap();
-        for i in 0..5 {
-            let p = tmp.join(format!("20261223_12000{}_abc.json", i));
-            std::fs::write(&p, "{}").unwrap();
-        }
-        std::fs::write(tmp.join("notes.txt"), "keep").unwrap();
-
-        prune_session_snapshots(&tmp, 3);
-
-        let mut remaining: Vec<String> = std::fs::read_dir(&tmp)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        remaining.sort();
-        assert_eq!(
-            remaining,
-            vec![
-                "20261223_120002_abc.json",
-                "20261223_120003_abc.json",
-                "20261223_120004_abc.json",
-                "notes.txt",
-            ]
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

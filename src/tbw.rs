@@ -1,56 +1,27 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Multi-stage SSD TBW protection level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TbwLevel {
-    /// Below soft threshold (< 70% of daily limit, or unlimited).
-    Normal,
-    /// Soft threshold reached (70%..100%): shrink read-ahead cap and double min residency.
-    Soft,
-    /// Hard daily budget reached (>= 100%): disable read-ahead, drop alignment to 4 KiB,
-    /// and freeze non-emergency eviction churn.
-    Hard,
-}
-
-impl TbwLevel {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TbwLevel::Normal => "normal",
-            TbwLevel::Soft => "soft",
-            TbwLevel::Hard => "hard",
-        }
-    }
-}
-
-/// Tracks daily cumulative SSD hydration writes and enforces a multi-stage TBW budget.
-/// - Soft limit (70%): halves/shrinks sequential read-ahead and doubles min residency.
-/// - Hard limit (100%): disables read-ahead, drops alignment to 4 KiB cluster size,
-///   and freezes non-emergency eviction while keeping foreground demand reads functional.
-pub struct TbwBudget {
-    daily_limit_bytes: u64,
-    soft_limit_bytes: u64,
+/// Lightweight atomic session & daily SSD hydration write counter (ADR-0002).
+/// Provides visibility into SSD write volume without throttling or freezing eviction.
+pub struct TbwCounter {
     day_key: AtomicU64,
     today_bytes: AtomicU64,
     session_bytes: AtomicU64,
-    soft_logged: AtomicBool,
-    exceeded_logged: AtomicBool,
     state_file: Option<PathBuf>,
     persist_lock: Mutex<()>,
     day_provider: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
-impl TbwBudget {
-    pub fn new(daily_limit_bytes: u64, state_file: Option<PathBuf>) -> Self {
-        Self::with_day_provider(daily_limit_bytes, state_file, Arc::new(current_local_day))
+impl TbwCounter {
+    pub fn new(state_file: Option<PathBuf>) -> Self {
+        Self::with_day_provider(state_file, Arc::new(current_local_day))
     }
 
     pub fn with_day_provider(
-        daily_limit_bytes: u64,
         state_file: Option<PathBuf>,
         day_provider: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Self {
@@ -65,18 +36,10 @@ impl TbwBudget {
             }
         }
 
-        let soft_limit_bytes = daily_limit_bytes.saturating_mul(70) / 100;
-        let already_hard = daily_limit_bytes > 0 && initial_bytes >= daily_limit_bytes;
-        let already_soft = !already_hard && soft_limit_bytes > 0 && initial_bytes >= soft_limit_bytes;
-
         Self {
-            daily_limit_bytes,
-            soft_limit_bytes,
             day_key: AtomicU64::new(today),
             today_bytes: AtomicU64::new(initial_bytes),
             session_bytes: AtomicU64::new(0),
-            soft_logged: AtomicBool::new(already_soft || already_hard),
-            exceeded_logged: AtomicBool::new(already_hard),
             state_file,
             persist_lock: Mutex::new(()),
             day_provider,
@@ -91,64 +54,16 @@ impl TbwBudget {
 
         let today = (self.day_provider)();
         let prev_day = self.day_key.load(Ordering::Relaxed);
-        if today != prev_day {
-            if self
+        if today != prev_day
+            && self
                 .day_key
                 .compare_exchange(prev_day, today, Ordering::SeqCst, Ordering::Relaxed)
                 .is_ok()
-            {
-                self.today_bytes.store(0, Ordering::SeqCst);
-                self.soft_logged.store(false, Ordering::SeqCst);
-                self.exceeded_logged.store(false, Ordering::SeqCst);
-            }
+        {
+            self.today_bytes.store(0, Ordering::SeqCst);
         }
 
-        let new_total = self.today_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if self.daily_limit_bytes > 0 {
-            if new_total >= self.daily_limit_bytes {
-                if !self.exceeded_logged.swap(true, Ordering::SeqCst) {
-                    crate::tc_warn!(
-                        "TBW",
-                        "HARD limit reached ({:.2} MiB / {:.2} MiB): disabling read-ahead, dropping to 4 KiB align, freezing routine eviction",
-                        new_total as f64 / (1024.0 * 1024.0),
-                        self.daily_limit_bytes as f64 / (1024.0 * 1024.0),
-                    );
-                    self.persist();
-                }
-            } else if self.soft_limit_bytes > 0 && new_total >= self.soft_limit_bytes {
-                if !self.soft_logged.swap(true, Ordering::SeqCst) {
-                    crate::tc_warn!(
-                        "TBW",
-                        "SOFT 70% limit reached ({:.2} MiB / {:.2} MiB): shrinking read-ahead to 64 KiB and doubling min residency",
-                        new_total as f64 / (1024.0 * 1024.0),
-                        self.daily_limit_bytes as f64 / (1024.0 * 1024.0),
-                    );
-                    self.persist();
-                }
-            }
-        }
-    }
-
-    pub fn level(&self) -> TbwLevel {
-        if self.daily_limit_bytes == 0 {
-            return TbwLevel::Normal;
-        }
-        let today = (self.day_provider)();
-        if today != self.day_key.load(Ordering::Relaxed) {
-            return TbwLevel::Normal;
-        }
-        let written = self.today_bytes.load(Ordering::Relaxed);
-        if written >= self.daily_limit_bytes {
-            TbwLevel::Hard
-        } else if self.soft_limit_bytes > 0 && written >= self.soft_limit_bytes {
-            TbwLevel::Soft
-        } else {
-            TbwLevel::Normal
-        }
-    }
-
-    pub fn is_budget_exceeded(&self) -> bool {
-        self.level() == TbwLevel::Hard
+        self.today_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub fn today_written(&self) -> u64 {
@@ -161,10 +76,6 @@ impl TbwBudget {
 
     pub fn session_written(&self) -> u64 {
         self.session_bytes.load(Ordering::Relaxed)
-    }
-
-    pub fn daily_limit(&self) -> u64 {
-        self.daily_limit_bytes
     }
 
     pub fn persist(&self) {
@@ -220,38 +131,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tbw_soft_hard_and_30_day_midnight_rollover() {
+    fn test_tbw_counter_midnight_rollover() {
         let fake_day = Arc::new(AtomicU64::new(20_000));
         let day_clone = Arc::clone(&fake_day);
-        let budget = TbwBudget::with_day_provider(
-            1000,
+        let counter = TbwCounter::with_day_provider(
             None,
             Arc::new(move || day_clone.load(Ordering::SeqCst)),
         );
 
-        assert_eq!(budget.level(), TbwLevel::Normal);
-        budget.record_ssd_write(699);
-        assert_eq!(budget.level(), TbwLevel::Normal);
-        budget.record_ssd_write(1);
-        assert_eq!(budget.level(), TbwLevel::Soft);
-        budget.record_ssd_write(300);
-        assert_eq!(budget.level(), TbwLevel::Hard);
-        assert!(budget.is_budget_exceeded());
-        assert_eq!(budget.today_written(), 1000);
+        counter.record_ssd_write(700);
+        counter.record_ssd_write(300);
+        assert_eq!(counter.today_written(), 1000);
+        assert_eq!(counter.session_written(), 1000);
 
-        // Simulate 30 consecutive UTC midnight rollovers in <1ms (zero disk wear!)
         for d in 1..=30u64 {
             fake_day.store(20_000 + d, Ordering::SeqCst);
-            assert_eq!(budget.level(), TbwLevel::Normal);
-            assert_eq!(budget.today_written(), 0);
-            budget.record_ssd_write(1000);
-            assert_eq!(budget.level(), TbwLevel::Hard);
+            assert_eq!(counter.today_written(), 0);
+            counter.record_ssd_write(1000);
+            assert_eq!(counter.today_written(), 1000);
         }
-        assert_eq!(budget.session_written(), 31_000);
+        assert_eq!(counter.session_written(), 31_000);
     }
 
     #[test]
-    fn test_tbw_persists_and_restores_same_day_across_restart() {
+    fn test_tbw_counter_persists_and_restores_same_day() {
         let tmp = std::env::temp_dir().join(format!(
             "tidecache_tbw_persist_test_{}.state",
             std::process::id()
@@ -261,41 +164,32 @@ mod tests {
         let fake_day = Arc::new(AtomicU64::new(20_500));
         {
             let d = Arc::clone(&fake_day);
-            let b1 = TbwBudget::with_day_provider(
-                1000,
+            let c1 = TbwCounter::with_day_provider(
                 Some(tmp.clone()),
                 Arc::new(move || d.load(Ordering::SeqCst)),
             );
-            b1.record_ssd_write(750);
-            assert_eq!(b1.level(), TbwLevel::Soft);
-            b1.persist();
+            c1.record_ssd_write(750);
+            c1.persist();
         }
 
-        // Same day restart restores today_bytes and soft level immediately
         {
             let d = Arc::clone(&fake_day);
-            let b2 = TbwBudget::with_day_provider(
-                1000,
+            let c2 = TbwCounter::with_day_provider(
                 Some(tmp.clone()),
                 Arc::new(move || d.load(Ordering::SeqCst)),
             );
-            assert_eq!(b2.today_written(), 750);
-            assert_eq!(b2.session_written(), 0);
-            assert_eq!(b2.level(), TbwLevel::Soft);
-            assert!(b2.soft_logged.load(Ordering::Relaxed));
+            assert_eq!(c2.today_written(), 750);
+            assert_eq!(c2.session_written(), 0);
         }
 
-        // Next day restart resets cleanly to 0
         fake_day.store(20_501, Ordering::SeqCst);
         {
             let d = Arc::clone(&fake_day);
-            let b3 = TbwBudget::with_day_provider(
-                1000,
+            let c3 = TbwCounter::with_day_provider(
                 Some(tmp.clone()),
                 Arc::new(move || d.load(Ordering::SeqCst)),
             );
-            assert_eq!(b3.today_written(), 0);
-            assert_eq!(b3.level(), TbwLevel::Normal);
+            assert_eq!(c3.today_written(), 0);
         }
 
         let _ = fs::remove_file(&tmp);

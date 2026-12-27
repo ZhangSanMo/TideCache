@@ -11,24 +11,16 @@ use tidecache::ipc::{
     find_active_discovery, find_active_discovery_matching, send_ipc_post_json, send_ipc_request,
     StatusSnapshot,
 };
-use tidecache::phase1_test::run_phase1_test;
-use tidecache::phase2_test::run_phase2_test;
-use tidecache::phase4_test::run_phase4_test;
-use tidecache::phase5_test::run_phase5_test;
-use tidecache::phase6_test::run_phase6_test;
-use tidecache::phase7_test::run_phase7_test;
-use tidecache::phase11_test::{run_phase11_test, run_test_gui_window};
-use tidecache::phase8_test::run_phase8_test;
-use tidecache::scenario_test::run_scenario_test;
-use tidecache::placeholder::{
-    get_compressed_file_size, is_placeholder_in_sync, safe_dehydrate_placeholder, sync_placeholders,
-};
-use tidecache::poc::run_poc;
-use tidecache::reconcile::reconcile_cold_to_sync;
-use tidecache::sync_root::{install_ctrl_handler, register_sync_root, unregister_sync_root};
+use tidecache::placeholder::{get_compressed_file_size, is_placeholder_in_sync};
+use tidecache::scenario_test::{run_scenario_test, run_test_gui_window};
+use tidecache::sync_root::{install_ctrl_handler, unregister_sync_root};
 
 #[derive(Parser)]
-#[command(name = "tidecache-cli", version, about = "TideCache Windows Cloud Files SSD Tiering Engine")]
+#[command(
+    name = "tidecache-cli",
+    version,
+    about = "TideCache Windows Cloud Files SSD Tiering Engine"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -36,23 +28,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    Register {
-        #[arg(long)]
-        sync_root: PathBuf,
-    },
     Unregister {
-        #[arg(long)]
-        sync_root: PathBuf,
-    },
-    SyncPlaceholders {
-        #[arg(long)]
-        cold_store: PathBuf,
-        #[arg(long)]
-        sync_root: PathBuf,
-    },
-    Reconcile {
-        #[arg(long)]
-        cold_store: PathBuf,
         #[arg(long)]
         sync_root: PathBuf,
     },
@@ -70,8 +46,6 @@ enum Commands {
         sync_root: Option<PathBuf>,
         #[arg(long)]
         workers: Option<usize>,
-        #[arg(long)]
-        random_align_kb: Option<u64>,
         #[arg(long, default_value_t = false)]
         enable_writeback: bool,
         #[arg(long)]
@@ -106,17 +80,9 @@ enum Commands {
         #[arg(long)]
         freq_cooldown_ms: Option<u64>,
         #[arg(long)]
-        daily_tbw_budget_mb: Option<u64>,
-        #[arg(long)]
         tbw_state_file: Option<PathBuf>,
         #[arg(long)]
         heat_state_file: Option<PathBuf>,
-        /// Minimum interval between periodic HDD heat-state saves (default 1800s = 30 min)
-        /// to avoid waking up a spun-down HDD on every eviction cycle.
-        #[arg(long)]
-        state_persist_interval_secs: Option<u64>,
-        #[arg(long)]
-        rules_file: Option<PathBuf>,
         #[arg(long)]
         evict_trigger: Option<PathBuf>,
         #[arg(long)]
@@ -129,9 +95,9 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
-    /// Query or switch active entry_path mode (cold | hot | status)
+    /// Query or switch active entry_path mode (auto | cold | hot | status)
     Mode {
-        /// Target mode: cold | hot | status (default: status)
+        /// Target mode: auto | cold | hot | status (default: status)
         #[arg(default_value = "status")]
         mode: String,
         /// Bypass dirty-drain gate when switching Hot -> Cold with locked files
@@ -141,16 +107,6 @@ enum Commands {
         sync_root: Option<PathBuf>,
         #[arg(long)]
         entry: Option<PathBuf>,
-    },
-    /// Flip entry_path to Hot via IPC before launching a program, then wait for exit
-    Launch {
-        #[arg(long)]
-        entry: Option<PathBuf>,
-        #[arg(long)]
-        sync_root: Option<PathBuf>,
-        /// Command and arguments to run (pass after `--`)
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        command: Vec<String>,
     },
     /// Query status of a running TideCache instance over local HTTP IPC
     Status {
@@ -164,7 +120,7 @@ enum Commands {
         #[arg(long)]
         sync_root: Option<PathBuf>,
     },
-    /// Trigger a non-blocking action on a running TideCache instance (reconcile | evict | reload-rules)
+    /// Trigger a non-blocking action on a running TideCache instance (reconcile | evict | restart)
     Trigger {
         action: String,
         #[arg(long)]
@@ -176,59 +132,9 @@ enum Commands {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    Dehydrate {
-        #[arg(long)]
-        path: PathBuf,
-        #[arg(long, default_value_t = 0)]
-        offset: i64,
-        #[arg(long, default_value_t = -1)]
-        length: i64,
-    },
     Stat {
         #[arg(long)]
         path: PathBuf,
-    },
-    PocTest {
-        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
-        sandbox_dir: PathBuf,
-        #[arg(long, default_value_t = 16)]
-        size_mb: u64,
-        #[arg(long, default_value_t = false)]
-        keep_sandbox: bool,
-    },
-    Phase1Test {
-        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
-        sandbox_dir: PathBuf,
-    },
-    Phase2Test {
-        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
-        sandbox_dir: PathBuf,
-    },
-    Phase4Test {
-        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
-        sandbox_dir: PathBuf,
-    },
-    Phase5Test {
-        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
-        sandbox_dir: PathBuf,
-    },
-    Phase6Test {
-        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
-        sandbox_dir: PathBuf,
-    },
-    Phase7Test {
-        #[arg(long, default_value = r"E:\TideCache\.sandbox_poc")]
-        sandbox_dir: PathBuf,
-    },
-    Phase8Test {
-        #[arg(long, default_value = r"E:\TideCache\.sandbox_p8")]
-        sandbox_dir: PathBuf,
-    },
-    Phase11Test {
-        #[arg(long, default_value = r"F:\.sandbox_p11")]
-        hdd_sandbox: PathBuf,
-        #[arg(long, default_value = r"E:\TideCache\.sandbox_p11_sync")]
-        ssd_sync_root: PathBuf,
     },
     ScenarioTest {
         #[arg(long, default_value = r"F:\.sandbox_scenario")]
@@ -260,30 +166,9 @@ enum Commands {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Register { sync_root } => {
-            register_sync_root(&sync_root)?;
-            println!("Registered Sync Root: {}", sync_root.display());
-        }
         Commands::Unregister { sync_root } => {
             unregister_sync_root(&sync_root)?;
             println!("Unregistered Sync Root: {}", sync_root.display());
-        }
-        Commands::SyncPlaceholders {
-            cold_store,
-            sync_root,
-        } => {
-            let stats = sync_placeholders(&cold_store, &sync_root)?;
-            println!(
-                "Synced placeholders: {} dirs, {} files",
-                stats.dirs_created, stats.files_created
-            );
-        }
-        Commands::Reconcile {
-            cold_store,
-            sync_root,
-        } => {
-            let stats = reconcile_cold_to_sync(&cold_store, &sync_root, None, None)?;
-            println!("Reconcile complete: {:?}", stats);
         }
         Commands::Mount {
             config,
@@ -292,7 +177,6 @@ fn main() -> Result<()> {
             cold_store,
             sync_root,
             workers,
-            random_align_kb,
             enable_writeback,
             debounce_ms,
             verbose,
@@ -308,11 +192,8 @@ fn main() -> Result<()> {
             emergency_watermark,
             min_residency_secs,
             freq_cooldown_ms,
-            daily_tbw_budget_mb,
             tbw_state_file,
             heat_state_file,
-            state_persist_interval_secs,
-            rules_file,
             evict_trigger,
             evict_interval_secs,
         } => {
@@ -328,7 +209,6 @@ fn main() -> Result<()> {
                 cold_store,
                 sync_root,
                 workers,
-                random_align_kb,
                 enable_writeback: if enable_writeback { Some(true) } else { None },
                 debounce_ms,
                 verbose,
@@ -342,12 +222,10 @@ fn main() -> Result<()> {
                 emergency_watermark,
                 min_residency_secs,
                 freq_cooldown_ms,
-                daily_tbw_budget_mb,
                 tbw_state_file,
                 heat_state_file,
-                state_persist_interval_secs,
-                rules_file,
                 evict_interval_secs,
+                ..Default::default()
             };
             let cfg = apply_overrides(base_cfg, &ov);
 
@@ -441,36 +319,6 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Launch {
-            entry,
-            sync_root,
-            command,
-        } => {
-            let disc = find_active_discovery_matching(sync_root.as_deref(), entry.as_deref())?;
-            // Register our own launcher PID briefly so Auto mode stays Hot while spawning,
-            // without locking ManualHot (so auto-cold still returns cleanly once child exits).
-            let self_pid = std::process::id();
-            let pre_payload = format!(r#"{{"pid":{},"auto_hot":true}}"#, self_pid);
-            let (code, body) =
-                send_ipc_post_json(&disc, "/api/actions/track-pid", &pre_payload)?;
-            if code != 200 {
-                bail!("Failed to prepare Hot mode before launch (HTTP {}): {}", code, body);
-            }
-            let program = &command[0];
-            let args = &command[1..];
-            let mut child = std::process::Command::new(program)
-                .args(args)
-                .spawn()
-                .map_err(|e| anyhow::anyhow!("failed to spawn {}: {}", program, e))?;
-            let child_payload = format!(r#"{{"pid":{},"auto_hot":true}}"#, child.id());
-            let _ = send_ipc_post_json(&disc, "/api/actions/track-pid", &child_payload);
-            let status = child
-                .wait()
-                .map_err(|e| anyhow::anyhow!("failed waiting for {}: {}", program, e))?;
-            if !status.success() {
-                std::process::exit(status.code().unwrap_or(1));
-            }
-        }
         Commands::Status { sync_root, json } => {
             let disc = find_active_discovery(sync_root.as_deref())?;
             let (code, body) = send_ipc_request(&disc, "GET", "/api/status")?;
@@ -495,7 +343,7 @@ fn main() -> Result<()> {
                     )
                 };
                 println!(
-                    "TideCache PID={} uptime={}s health={}{}\n  sync_root: {}\n  cold_store: {}\n  cache: {:.2} / {:.2} MiB (est, wm={}%/{}%/{}%)\n  tbw: {:.2} / {:.2} MiB (level={})\n  fetch: req={} xfer={} B waf={:.2} dedup={} cancel_saved={} err={}\n  writeback: wb={} ren={} del={} pending={}\n  heat: ghost_hits={} churn={}",
+                    "TideCache PID={} uptime={}s health={}{}\n  sync_root: {}\n  cold_store: {}\n  cache: {:.2} / {:.2} MiB (est, wm={}%/{}%/{}%)\n  ssd_writes: today={:.2} MiB session={:.2} MiB\n  fetch: req={} xfer={} B waf={:.2} ram_hits={} cancel_saved={} err={}\n  writeback: wb={} ren={} del={} pending={}\n  heat: ghost_hits={} churn={}",
                     s.pid,
                     s.uptime_secs,
                     s.cold_store_health,
@@ -508,12 +356,11 @@ fn main() -> Result<()> {
                     s.high_watermark_pct,
                     s.emergency_watermark_pct,
                     s.tbw_today_bytes as f64 / (1024.0 * 1024.0),
-                    s.tbw_daily_limit_bytes as f64 / (1024.0 * 1024.0),
-                    s.tbw_level,
+                    s.tbw_session_bytes as f64 / (1024.0 * 1024.0),
                     s.fetch_requests,
                     s.fetch_xfer_bytes,
                     s.fetch_waf,
-                    s.fetch_dedup,
+                    s.ram_cache_hits,
                     s.fetch_cancel_saved,
                     s.fetch_errors,
                     s.wb_completed,
@@ -541,10 +388,9 @@ fn main() -> Result<()> {
             let endpoint = match action.to_ascii_lowercase().as_str() {
                 "reconcile" => "/api/actions/reconcile",
                 "evict" => "/api/actions/evict",
-                "reload-rules" | "reload_rules" => "/api/actions/reload-rules",
                 "restart" => "/api/actions/restart",
                 other => bail!(
-                    "Unknown trigger action '{}' (expected: reconcile | evict | reload-rules | restart)",
+                    "Unknown trigger action '{}' (expected: reconcile | evict | restart)",
                     other
                 ),
             };
@@ -562,18 +408,40 @@ fn main() -> Result<()> {
                         .to_path_buf();
                     let tray_exe = exe_dir.join("tidecache-tray.exe");
                     if !tray_exe.exists() {
-                        bail!("tidecache-tray.exe not found next to tidecache-cli.exe ({})", tray_exe.display());
+                        bail!(
+                            "tidecache-tray.exe not found next to tidecache-cli.exe ({})",
+                            tray_exe.display()
+                        );
                     }
                     let cfg_path = config.unwrap_or_else(TideConfig::default_config_path);
-                    let tr = format!("\"{}\" --config \"{}\"", tray_exe.display(), cfg_path.display());
+                    let tr = format!(
+                        "\"{}\" --config \"{}\"",
+                        tray_exe.display(),
+                        cfg_path.display()
+                    );
                     // Interactive user session logon task (/IT /RL LIMITED), never Session 0.
                     let status = std::process::Command::new("schtasks")
-                        .args(["/Create", "/TN", task_name, "/SC", "ONLOGON", "/IT", "/RL", "LIMITED", "/F", "/TR", &tr])
+                        .args([
+                            "/Create",
+                            "/TN",
+                            task_name,
+                            "/SC",
+                            "ONLOGON",
+                            "/IT",
+                            "/RL",
+                            "LIMITED",
+                            "/F",
+                            "/TR",
+                            &tr,
+                        ])
                         .status()?;
                     if !status.success() {
                         bail!("schtasks /Create failed with status {}", status);
                     }
-                    println!("Installed interactive logon autostart task '{}': {}", task_name, tr);
+                    println!(
+                        "Installed interactive logon autostart task '{}': {}",
+                        task_name, tr
+                    );
                 }
                 "uninstall" => {
                     let status = std::process::Command::new("schtasks")
@@ -584,17 +452,11 @@ fn main() -> Result<()> {
                     }
                     println!("Removed autostart task '{}'", task_name);
                 }
-                other => bail!("Unknown autostart action '{}' (expected: install | uninstall)", other),
+                other => bail!(
+                    "Unknown autostart action '{}' (expected: install | uninstall)",
+                    other
+                ),
             }
-        }
-        Commands::Dehydrate {
-            path,
-            offset,
-            length,
-        } => {
-            safe_dehydrate_placeholder(&path, offset, length, None, None)?;
-            let phys = get_compressed_file_size(&path)?;
-            println!("Dehydrated {}. Physical size now: {} B", path.display(), phys);
         }
         Commands::Stat { path } => {
             let logical = std::fs::metadata(&path)?.len();
@@ -607,40 +469,6 @@ fn main() -> Result<()> {
                 phys,
                 in_sync
             );
-        }
-        Commands::PocTest {
-            sandbox_dir,
-            size_mb,
-            keep_sandbox,
-        } => {
-            run_poc(&sandbox_dir, size_mb, keep_sandbox)?;
-        }
-        Commands::Phase1Test { sandbox_dir } => {
-            run_phase1_test(&sandbox_dir)?;
-        }
-        Commands::Phase2Test { sandbox_dir } => {
-            run_phase2_test(&sandbox_dir)?;
-        }
-        Commands::Phase4Test { sandbox_dir } => {
-            run_phase4_test(&sandbox_dir)?;
-        }
-        Commands::Phase5Test { sandbox_dir } => {
-            run_phase5_test(&sandbox_dir)?;
-        }
-        Commands::Phase6Test { sandbox_dir } => {
-            run_phase6_test(&sandbox_dir)?;
-        }
-        Commands::Phase7Test { sandbox_dir } => {
-            run_phase7_test(&sandbox_dir)?;
-        }
-        Commands::Phase8Test { sandbox_dir } => {
-            run_phase8_test(&sandbox_dir)?;
-        }
-        Commands::Phase11Test {
-            hdd_sandbox,
-            ssd_sync_root,
-        } => {
-            run_phase11_test(&hdd_sandbox, &ssd_sync_root)?;
         }
         Commands::ScenarioTest {
             hdd_sandbox,

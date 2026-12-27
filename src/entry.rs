@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSetBuilder};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -11,23 +11,15 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FileIdType, GetFinalPathNameByHandleW, GetVolumeInformationW, OpenFileById,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
-    FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetVolumeInformationW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::IO::DeviceIoControl;
-use windows::Win32::System::Ioctl::{
-    FSCTL_GET_REPARSE_POINT, FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_USN_JOURNAL,
-    FSCTL_SET_REPARSE_POINT, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
-    USN_REASON_BASIC_INFO_CHANGE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
-    USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
-    USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
-    USN_REASON_REPARSE_POINT_CHANGE, USN_RECORD_V2,
-};
+use windows::Win32::System::Ioctl::{FSCTL_GET_REPARSE_POINT, FSCTL_SET_REPARSE_POINT};
 use windows::Win32::System::Threading::{
     CreateEventW, GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, SetEvent,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -40,7 +32,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::EntrySection;
-use crate::auto_passthrough::{clean_rel_dir, AutoPassthroughManager};
 use crate::fetch_engine::FetchEngine;
 use crate::metrics::{ReconcileSummary, RuntimeMetrics};
 use crate::reconcile::{
@@ -156,51 +147,6 @@ pub enum EntrySwitchOutcome {
     },
 }
 
-/// Phase 12 Smart Auto-Switch update retreat state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum UpdateRetreatState {
-    None = 0,
-    /// Hot-mode write storm detected; running 0ms flush and waiting for non-log dirty == 0.
-    Retreating = 1,
-    /// Safely retreated to Cold while updates stream directly to HDD (0-TBW guard active).
-    ColdUpdating = 2,
-    /// Cold writes settled (or game launched); incrementally reconciling and returning to Hot.
-    ReturningHot = 3,
-}
-
-impl UpdateRetreatState {
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Retreating,
-            2 => Self::ColdUpdating,
-            3 => Self::ReturningHot,
-            _ => Self::None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Retreating => "retreating",
-            Self::ColdUpdating => "cold_updating",
-            Self::ReturningHot => "returning_hot",
-        }
-    }
-}
-
-const RETREAT_DRAIN_MAX_WAIT: Duration = Duration::from_millis(3500);
-const RETREAT_FAIL_BACKOFF: Duration = Duration::from_secs(15);
-const RETREAT_COLD_SETTLE_SECS: u64 = 8;
-const RETREAT_FAST_LAUNCH_QUIET_SECS: u64 = 2;
-
-#[derive(Default)]
-struct UpdateRetreatMeta {
-    last_cold_write_at: Option<Instant>,
-    cold_write_seq: u64,
-    returning_cold_seq: u64,
-    backoff_until: Option<Instant>,
-}
 /// Normalize a Windows path for case-insensitive comparison:
 /// strips `\\?\` / `\??\` prefixes, converts `/` to `\`, trims trailing `\`, lowercases.
 pub fn normalize_win_path(p: &Path) -> String {
@@ -363,98 +309,6 @@ pub fn glob_match_ci(pattern: &str, text: &str) -> bool {
         return false;
     };
     glob.compile_matcher().is_match(&txt)
-}
-
-/// Precompiled `globset`-backed matcher for `[entry].ignore_exes`.
-///
-/// Patterns without `/` match the executable basename at any depth (e.g. `*update*.exe`,
-/// `TinyDL*.exe`). Patterns containing `/` match the path relative to `entry_path` or
-/// `cold_store` using standard path-aware glob semantics (`*` single segment, `**` recursive,
-/// leading `/` anchored to root, case-insensitive).
-#[derive(Debug)]
-pub struct IgnoreExeMatcher {
-    basename_set: GlobSet,
-    relpath_set: GlobSet,
-    empty: bool,
-}
-
-impl IgnoreExeMatcher {
-    pub fn compile(patterns: &[String]) -> Self {
-        let mut base_builder = GlobSetBuilder::new();
-        let mut rel_builder = GlobSetBuilder::new();
-        let mut count = 0usize;
-
-        for raw in patterns {
-            let pat = normalize_glob_pattern(raw);
-            if pat.is_empty() {
-                continue;
-            }
-            match GlobBuilder::new(&pat)
-                .case_insensitive(true)
-                .literal_separator(true)
-                .build()
-            {
-                Ok(glob) => {
-                    if pat.contains('/') {
-                        rel_builder.add(glob);
-                    } else {
-                        base_builder.add(glob);
-                    }
-                    count += 1;
-                }
-                Err(e) => {
-                    crate::tc_warn!(
-                        "ENTRY",
-                        "skipping invalid ignore_exes glob pattern {:?}: {}",
-                        raw,
-                        e
-                    );
-                }
-            }
-        }
-
-        let basename_set = base_builder.build().unwrap_or_else(|_| GlobSet::empty());
-        let relpath_set = rel_builder.build().unwrap_or_else(|_| GlobSet::empty());
-        Self {
-            basename_set,
-            relpath_set,
-            empty: count == 0,
-        }
-    }
-
-    pub fn is_match(&self, exe_path: &Path, roots: &[&Path]) -> bool {
-        if self.empty {
-            return false;
-        }
-        if let Some(basename) = exe_path.file_name().and_then(|s| s.to_str()) {
-            if !basename.is_empty() && self.basename_set.is_match(basename) {
-                return true;
-            }
-        }
-        let norm_exe = normalize_win_path(exe_path);
-        for root in roots {
-            let norm_root = normalize_win_path(root);
-            if norm_exe.starts_with(&norm_root)
-                && norm_exe.as_bytes().get(norm_root.len()) == Some(&b'\\')
-            {
-                let rel = norm_exe[norm_root.len() + 1..].replace('\\', "/");
-                if self.relpath_set.is_match(&rel) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-}
-
-/// Returns `true` if `exe_path` matches any pattern in `ignore_exes`, testing
-/// basename-only patterns against the executable filename and path patterns
-/// (containing `/` or `\`) against the path relative to any matching root.
-pub fn matches_ignore_exe(exe_path: &Path, roots: &[&Path], patterns: &[String]) -> bool {
-    if patterns.is_empty() {
-        return false;
-    }
-    IgnoreExeMatcher::compile(patterns).is_match(exe_path, roots)
 }
 
 /// Check if `path` exists as an NTFS reparse point (junction/symlink).
@@ -961,435 +815,7 @@ fn query_process_exe_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
-/// Optional NTFS USN Journal cursor persisted per sync root.
-#[derive(Debug, Clone, Copy)]
-struct UsnCursor {
-    journal_id: u64,
-    next_usn: i64,
-}
-
-fn load_usn_cursor(path: &Path) -> Option<UsnCursor> {
-    let raw = fs::read_to_string(path).ok()?;
-    let mut journal_id = None;
-    let mut next_usn = None;
-    for line in raw.lines() {
-        if let Some(v) = line.strip_prefix("journal_id=") {
-            journal_id = v.trim().parse::<u64>().ok();
-        } else if let Some(v) = line.strip_prefix("next_usn=") {
-            next_usn = v.trim().parse::<i64>().ok();
-        }
-    }
-    Some(UsnCursor {
-        journal_id: journal_id?,
-        next_usn: next_usn?,
-    })
-}
-
-fn save_usn_cursor(path: &Path, cursor: UsnCursor) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let content = format!(
-        "journal_id={}\nnext_usn={}\n",
-        cursor.journal_id, cursor.next_usn
-    );
-    let _ = fs::write(path, content);
-}
-
-fn drive_volume_device_path(p: &Path) -> Option<String> {
-    let norm = clean_abs_path(p).ok()?;
-    let bytes = norm.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        Some(format!(r"\\.\{}:", (bytes[0] as char).to_ascii_uppercase()))
-    } else {
-        None
-    }
-}
-
-const MAX_USN_RECORDS_SCAN: usize = 100_000;
-const MAX_USN_INCREMENTAL_PATHS: usize = 4_096;
 const MAX_DEFERRED_COLD_PATHS: usize = 8_192;
-
-const USN_RELEVANT_REASON_MASK: u32 = USN_REASON_DATA_OVERWRITE
-    | USN_REASON_DATA_EXTEND
-    | USN_REASON_DATA_TRUNCATION
-    | USN_REASON_FILE_CREATE
-    | USN_REASON_FILE_DELETE
-    | USN_REASON_RENAME_OLD_NAME
-    | USN_REASON_RENAME_NEW_NAME
-    | USN_REASON_BASIC_INFO_CHANGE
-    | USN_REASON_REPARSE_POINT_CHANGE
-    | USN_REASON_HARD_LINK_CHANGE;
-
-const USN_STRUCTURAL_REASON_MASK: u32 = USN_REASON_FILE_CREATE
-    | USN_REASON_FILE_DELETE
-    | USN_REASON_RENAME_OLD_NAME
-    | USN_REASON_RENAME_NEW_NAME;
-
-#[derive(Debug)]
-enum UsnReplayPlan {
-    /// Volume handle unavailable (e.g. non-elevated user or non-NTFS volume).
-    Unavailable,
-    /// Confirmed 0 relevant changes inside `cold_store` since last cursor.
-    NoChanges(UsnCursor),
-    /// Exact changed relative paths inside `cold_store` to replay incrementally.
-    Incremental {
-        cursor: UsnCursor,
-        paths: Vec<(String, bool)>,
-    },
-    /// Must run full reconcile (missing/wrapped cursor, deleted parent FRN, or exceeded cap).
-    FallbackFull(UsnCursor),
-}
-
-#[derive(Clone)]
-enum ResolvedParent {
-    Outside,
-    Inside(String),
-    Unresolvable,
-}
-
-fn resolve_parent_frn(
-    vol_handle: HANDLE,
-    parent_frn: u64,
-    norm_cold_store: &str,
-    cache: &mut HashMap<u64, ResolvedParent>,
-) -> ResolvedParent {
-    if let Some(hit) = cache.get(&parent_frn) {
-        return hit.clone();
-    }
-    let desc = FILE_ID_DESCRIPTOR {
-        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
-        Type: FileIdType,
-        Anonymous: FILE_ID_DESCRIPTOR_0 {
-            FileId: parent_frn as i64,
-        },
-    };
-    let h = unsafe {
-        OpenFileById(
-            vol_handle,
-            &desc,
-            0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            FILE_FLAG_BACKUP_SEMANTICS,
-        )
-    };
-    let Ok(dir_handle) = h else {
-        cache.insert(parent_frn, ResolvedParent::Unresolvable);
-        return ResolvedParent::Unresolvable;
-    };
-
-    let mut path_buf = vec![0u16; 1024];
-    let len = unsafe { GetFinalPathNameByHandleW(dir_handle, &mut path_buf, FILE_NAME_NORMALIZED) };
-    unsafe {
-        let _ = CloseHandle(dir_handle);
-    }
-    if len == 0 || (len as usize) >= path_buf.len() {
-        cache.insert(parent_frn, ResolvedParent::Unresolvable);
-        return ResolvedParent::Unresolvable;
-    }
-
-    let raw = String::from_utf16_lossy(&path_buf[..len as usize]);
-    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw
-    };
-    let clean = stripped.replace('/', "\\");
-    let clean = clean.trim_end_matches('\\');
-    let norm = clean.to_ascii_lowercase();
-
-    let resolved = if norm == norm_cold_store {
-        ResolvedParent::Inside(String::new())
-    } else if norm.starts_with(norm_cold_store)
-        && norm.as_bytes().get(norm_cold_store.len()) == Some(&b'\\')
-    {
-        ResolvedParent::Inside(clean[norm_cold_store.len() + 1..].to_string())
-    } else {
-        ResolvedParent::Outside
-    };
-    cache.insert(parent_frn, resolved.clone());
-    resolved
-}
-
-/// Elevated NTFS USN Journal incremental scanner:
-/// - Returns `NoChanges` when zero relevant changes occurred inside `cold_store` (even if
-///   unrelated directories on the same volume had activity).
-/// - Returns `Incremental` with the exact relative paths changed inside `cold_store` while
-///   TideCache was closed or in Cold mode.
-/// - Returns `FallbackFull` safely if cursor is missing/wrapped, a deleted parent FRN cannot be
-///   resolved, or the change volume exceeds caps.
-/// - Never advances the persisted cursor on disk until the caller completes reconciliation.
-fn query_usn_journal_changes(cold_store: &Path, state_file: &Path) -> UsnReplayPlan {
-    let Some(vol_path) = drive_volume_device_path(cold_store) else {
-        return UsnReplayPlan::Unavailable;
-    };
-    let wide = to_wide_path(Path::new(&vol_path));
-    let Ok(handle) = (unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            FILE_GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            Default::default(),
-            None,
-        )
-    }) else {
-        return UsnReplayPlan::Unavailable;
-    };
-
-    let mut jd = USN_JOURNAL_DATA_V0::default();
-    let mut bytes_ret = 0u32;
-    let q_ok = unsafe {
-        DeviceIoControl(
-            handle,
-            FSCTL_QUERY_USN_JOURNAL,
-            None,
-            0,
-            Some(&mut jd as *mut _ as *mut _),
-            std::mem::size_of::<USN_JOURNAL_DATA_V0>() as u32,
-            Some(&mut bytes_ret),
-            None,
-        )
-        .is_ok()
-    };
-    if !q_ok {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        return UsnReplayPlan::Unavailable;
-    }
-
-    let new_cursor = UsnCursor {
-        journal_id: jd.UsnJournalID,
-        next_usn: jd.NextUsn,
-    };
-
-    let Some(prev_cur) = load_usn_cursor(state_file) else {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        return UsnReplayPlan::FallbackFull(new_cursor);
-    };
-
-    if prev_cur.journal_id != jd.UsnJournalID
-        || prev_cur.next_usn < jd.FirstUsn
-        || prev_cur.next_usn > jd.NextUsn
-    {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        return UsnReplayPlan::FallbackFull(new_cursor);
-    }
-
-    if prev_cur.next_usn == jd.NextUsn {
-        unsafe {
-            let _ = CloseHandle(handle);
-        }
-        return UsnReplayPlan::NoChanges(new_cursor);
-    }
-
-    let norm_cold = normalize_win_path(cold_store);
-    let mut parent_cache: HashMap<u64, ResolvedParent> = HashMap::new();
-    let mut matched: HashMap<String, (String, bool)> = HashMap::new();
-    let mut out_buf = vec![0u8; 64 * 1024];
-    let mut cur_usn = prev_cur.next_usn;
-    let mut records_scanned = 0usize;
-    let mut fallback_full = false;
-
-    while cur_usn < jd.NextUsn {
-        let read_data = READ_USN_JOURNAL_DATA_V0 {
-            StartUsn: cur_usn,
-            ReasonMask: 0xFFFF_FFFF,
-            ReturnOnlyOnClose: 0,
-            Timeout: 0,
-            BytesToWaitFor: 0,
-            UsnJournalID: jd.UsnJournalID,
-        };
-        let mut out_ret = 0u32;
-        let r_ok = unsafe {
-            DeviceIoControl(
-                handle,
-                FSCTL_READ_USN_JOURNAL,
-                Some(&read_data as *const _ as *const _),
-                std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
-                Some(out_buf.as_mut_ptr() as *mut _),
-                out_buf.len() as u32,
-                Some(&mut out_ret),
-                None,
-            )
-            .is_ok()
-        };
-        if !r_ok {
-            fallback_full = true;
-            break;
-        }
-        let out_len = out_ret as usize;
-        if out_len < 8 {
-            break;
-        }
-        let next_batch_usn = i64::from_le_bytes([
-            out_buf[0], out_buf[1], out_buf[2], out_buf[3], out_buf[4], out_buf[5], out_buf[6],
-            out_buf[7],
-        ]);
-        if out_len == 8 {
-            break;
-        }
-
-        let mut offset = 8usize;
-        while offset + 8 <= out_len {
-            let rec_len = u32::from_le_bytes([
-                out_buf[offset],
-                out_buf[offset + 1],
-                out_buf[offset + 2],
-                out_buf[offset + 3],
-            ]) as usize;
-            if rec_len < std::mem::size_of::<USN_RECORD_V2>() || offset + rec_len > out_len {
-                fallback_full = true;
-                break;
-            }
-            let rec = unsafe { &*(out_buf.as_ptr().add(offset) as *const USN_RECORD_V2) };
-            offset += rec_len;
-            records_scanned += 1;
-            if records_scanned > MAX_USN_RECORDS_SCAN {
-                fallback_full = true;
-                break;
-            }
-            if rec.MajorVersion != 2 {
-                fallback_full = true;
-                break;
-            }
-            if (rec.Reason & USN_RELEVANT_REASON_MASK) == 0 {
-                continue;
-            }
-
-            let name_off = rec.FileNameOffset as usize;
-            let name_bytes = rec.FileNameLength as usize;
-            if name_off + name_bytes > rec_len || name_bytes % 2 != 0 || name_bytes == 0 {
-                continue;
-            }
-            let rec_start = offset - rec_len;
-            let name_u16: Vec<u16> = out_buf[rec_start + name_off..rec_start + name_off + name_bytes]
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            let file_name = String::from_utf16_lossy(&name_u16);
-            if file_name.is_empty() || file_name.ends_with(".tidecache.tmp") {
-                continue;
-            }
-
-            match resolve_parent_frn(
-                handle,
-                rec.ParentFileReferenceNumber,
-                &norm_cold,
-                &mut parent_cache,
-            ) {
-                ResolvedParent::Outside => continue,
-                ResolvedParent::Unresolvable => {
-                    // A parent directory was deleted offline; fall back to full reconcile
-                    // so we never miss a deleted subtree inside cold_store.
-                    fallback_full = true;
-                    break;
-                }
-                ResolvedParent::Inside(rel_dir) => {
-                    let rel_path = if rel_dir.is_empty() {
-                        file_name
-                    } else {
-                        format!("{}\\{}", rel_dir, file_name)
-                    };
-                    let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                    let is_structural = is_dir && (rec.Reason & USN_STRUCTURAL_REASON_MASK) != 0;
-                    let key = rel_path.to_ascii_lowercase();
-                    if let Some(entry) = matched.get_mut(&key) {
-                        entry.0 = rel_path;
-                        entry.1 |= is_structural;
-                    } else {
-                        if matched.len() >= MAX_USN_INCREMENTAL_PATHS {
-                            fallback_full = true;
-                            break;
-                        }
-                        matched.insert(key, (rel_path, is_structural));
-                    }
-                }
-            }
-        }
-
-        if fallback_full || next_batch_usn <= cur_usn {
-            break;
-        }
-        cur_usn = next_batch_usn;
-    }
-
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-
-    if fallback_full {
-        UsnReplayPlan::FallbackFull(new_cursor)
-    } else if matched.is_empty() {
-        UsnReplayPlan::NoChanges(new_cursor)
-    } else {
-        UsnReplayPlan::Incremental {
-            cursor: new_cursor,
-            paths: matched.into_values().collect(),
-        }
-    }
-}
-
-/// Snapshot the current volume `NextUsn` into `state_file` without running a diff.
-/// Called after `Hot -> Cold` junction flips so TideCache's own `FSCTL_SET_REPARSE_POINT`
-/// on `entry_path` (which shares the HDD volume with `cold_store`) does not immediately
-/// invalidate the saved USN cursor on the very next `Cold -> Hot` switch.
-fn snapshot_usn_cursor(cold_store: &Path, state_file: &Path) {
-    let Some(vol_path) = drive_volume_device_path(cold_store) else {
-        return;
-    };
-    let wide = to_wide_path(Path::new(&vol_path));
-    let Ok(handle) = (unsafe {
-        CreateFileW(
-            PCWSTR(wide.as_ptr()),
-            FILE_GENERIC_READ.0,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            None,
-            OPEN_EXISTING,
-            Default::default(),
-            None,
-        )
-    }) else {
-        return;
-    };
-    let mut jd = USN_JOURNAL_DATA_V0::default();
-    let mut bytes_ret = 0u32;
-    let q_ok = unsafe {
-        DeviceIoControl(
-            handle,
-            FSCTL_QUERY_USN_JOURNAL,
-            None,
-            0,
-            Some(&mut jd as *mut _ as *mut _),
-            std::mem::size_of::<USN_JOURNAL_DATA_V0>() as u32,
-            Some(&mut bytes_ret),
-            None,
-        )
-        .is_ok()
-    };
-    unsafe {
-        let _ = CloseHandle(handle);
-    }
-    if q_ok {
-        save_usn_cursor(
-            state_file,
-            UsnCursor {
-                journal_id: jd.UsnJournalID,
-                next_usn: jd.NextUsn,
-            },
-        );
-    }
-}
-
 /// Mutable arbitration state protected by a single leaf mutex (never held across I/O).
 struct EntryArbState {
     policy: EntryControlPolicy,
@@ -1422,9 +848,6 @@ pub struct EntryTelemetrySnapshot {
     pub manual_cold_count: u64,
     pub dirty_block_count: u64,
     pub ignored_exe_hits: u64,
-    pub usn_checked_count: u64,
-    pub usn_fast_skip_count: u64,
-    pub usn_incremental_count: u64,
     pub cold_incremental_count: u64,
     pub last_switch_ms: u64,
     pub last_trigger: Option<String>,
@@ -1458,13 +881,9 @@ pub struct EntryController {
     cold_store: PathBuf,
     sync_root: PathBuf,
     cfg: RwLock<EntrySection>,
-    ignore_matcher: RwLock<Arc<IgnoreExeMatcher>>,
     mode: AtomicU8,
     policy_atomic: AtomicU8,
     switching_to: AtomicU8,
-    retreat_state: AtomicU8,
-    retreat_meta: Mutex<UpdateRetreatMeta>,
-    auto_passthrough: Arc<AutoPassthroughManager>,
     dirty_blocked: AtomicBool,
     active_pid_blocked: AtomicBool,
     needs_startup_reconcile: AtomicBool,
@@ -1479,16 +898,12 @@ pub struct EntryController {
     fetch_engine: Arc<FetchEngine>,
     metrics: Arc<RuntimeMetrics>,
     wb_flush: Option<WritebackFlushHandle>,
-    usn_state_file: Option<PathBuf>,
     auto_hot_count: AtomicU64,
     manual_hot_count: AtomicU64,
     auto_cold_count: AtomicU64,
     manual_cold_count: AtomicU64,
     dirty_block_count: AtomicU64,
     ignored_exe_hits: AtomicU64,
-    usn_checked_count: AtomicU64,
-    usn_fast_skip_count: AtomicU64,
-    usn_incremental_count: AtomicU64,
     cold_incremental_count: AtomicU64,
     last_switch_ms: AtomicU64,
     ping_pong_60s_count: AtomicU64,
@@ -1510,41 +925,8 @@ impl EntryController {
         fetch_engine: Arc<FetchEngine>,
         metrics: Arc<RuntimeMetrics>,
         wb_flush: Option<WritebackFlushHandle>,
-        usn_state_file: Option<PathBuf>,
-    ) -> Arc<Self> {
-        Self::new_with_auto_passthrough_file(
-            entry_path,
-            cold_store,
-            sync_root,
-            entry_cfg,
-            dirty_tracker,
-            fetch_engine,
-            metrics,
-            wb_flush,
-            usn_state_file,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_auto_passthrough_file(
-        entry_path: PathBuf,
-        cold_store: PathBuf,
-        sync_root: PathBuf,
-        entry_cfg: EntrySection,
-        dirty_tracker: Arc<DirtyTracker>,
-        fetch_engine: Arc<FetchEngine>,
-        metrics: Arc<RuntimeMetrics>,
-        wb_flush: Option<WritebackFlushHandle>,
-        usn_state_file: Option<PathBuf>,
-        auto_passthrough_file: Option<PathBuf>,
     ) -> Arc<Self> {
         let initial_mode = EntryMode::parse(&entry_cfg.default_mode).unwrap_or(EntryMode::Cold);
-        let ignore_matcher = Arc::new(IgnoreExeMatcher::compile(&entry_cfg.ignore_exes));
-        let auto_passthrough = Arc::new(AutoPassthroughManager::new(
-            entry_cfg.auto_passthrough_threshold_mb,
-            auto_passthrough_file,
-        ));
         let defer = Arc::new(AtomicBool::new(initial_mode == EntryMode::Cold));
         let init_ov = dirty_tracker.watcher_overflows.load(Ordering::Acquire);
         Arc::new(Self {
@@ -1552,13 +934,9 @@ impl EntryController {
             cold_store,
             sync_root,
             cfg: RwLock::new(entry_cfg),
-            ignore_matcher: RwLock::new(ignore_matcher),
             mode: AtomicU8::new(initial_mode as u8),
             policy_atomic: AtomicU8::new(EntryControlPolicy::Auto as u8),
             switching_to: AtomicU8::new(0),
-            retreat_state: AtomicU8::new(UpdateRetreatState::None as u8),
-            retreat_meta: Mutex::new(UpdateRetreatMeta::default()),
-            auto_passthrough,
             dirty_blocked: AtomicBool::new(false),
             active_pid_blocked: AtomicBool::new(false),
             needs_startup_reconcile: AtomicBool::new(initial_mode == EntryMode::Cold),
@@ -1578,16 +956,12 @@ impl EntryController {
             fetch_engine,
             metrics,
             wb_flush,
-            usn_state_file,
             auto_hot_count: AtomicU64::new(0),
             manual_hot_count: AtomicU64::new(0),
             auto_cold_count: AtomicU64::new(0),
             manual_cold_count: AtomicU64::new(0),
             dirty_block_count: AtomicU64::new(0),
             ignored_exe_hits: AtomicU64::new(0),
-            usn_checked_count: AtomicU64::new(0),
-            usn_fast_skip_count: AtomicU64::new(0),
-            usn_incremental_count: AtomicU64::new(0),
             cold_incremental_count: AtomicU64::new(0),
             last_switch_ms: AtomicU64::new(0),
             ping_pong_60s_count: AtomicU64::new(0),
@@ -1611,9 +985,6 @@ impl EntryController {
             manual_cold_count: self.manual_cold_count.load(Ordering::Relaxed),
             dirty_block_count: self.dirty_block_count.load(Ordering::Relaxed),
             ignored_exe_hits: self.ignored_exe_hits.load(Ordering::Relaxed),
-            usn_checked_count: self.usn_checked_count.load(Ordering::Relaxed),
-            usn_fast_skip_count: self.usn_fast_skip_count.load(Ordering::Relaxed),
-            usn_incremental_count: self.usn_incremental_count.load(Ordering::Relaxed),
             cold_incremental_count: self.cold_incremental_count.load(Ordering::Relaxed),
             last_switch_ms: self.last_switch_ms.load(Ordering::Relaxed),
             last_trigger: self
@@ -1622,17 +993,6 @@ impl EntryController {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
         }
-    }
-
-    pub fn record_ignored_exe(&self, exe_name: &str) {
-        self.ignored_exe_hits.fetch_add(1, Ordering::Relaxed);
-        crate::tc_log_dedup!(
-            crate::logging::LogLevel::Info,
-            "ENTRY",
-            &format!("ignored_exe:{}", exe_name.to_ascii_lowercase()),
-            "ignored in-directory exe by ignore_exes: {}",
-            exe_name
-        );
     }
 
     pub fn ping_pong_60s_count(&self) -> u64 {
@@ -1666,16 +1026,6 @@ impl EntryController {
             };
             if is_ping_pong {
                 let total = self.ping_pong_60s_count.fetch_add(1, Ordering::Relaxed) + 1;
-                crate::logging::record_event(
-                    "probe_mode_ping_pong_60s",
-                    serde_json::json!({
-                        "from": from.as_str(),
-                        "to": to.as_str(),
-                        "trigger": trigger,
-                        "transitions_in_60s": in_window,
-                        "total_ping_pong": total,
-                    }),
-                );
                 crate::tc_info!(
                     "PROBE",
                     "60s mode ping-pong observed: {} -> {} (trigger={}, switches_in_60s={}, total={})",
@@ -1687,16 +1037,6 @@ impl EntryController {
                 );
             }
         }
-        crate::logging::record_event(
-            "entry_switch",
-            serde_json::json!({
-                "from": from.as_str(),
-                "to": to.as_str(),
-                "trigger": trigger,
-                "elapsed_ms": elapsed_ms,
-                "policy": self.policy().as_str(),
-            }),
-        );
         let cb = self
             .on_transition
             .lock()
@@ -1729,29 +1069,6 @@ impl EntryController {
 
     pub fn policy(&self) -> EntryControlPolicy {
         EntryControlPolicy::from_u8(self.policy_atomic.load(Ordering::Acquire))
-    }
-
-    pub fn smart_auto_hot(&self) -> bool {
-        self.config_snapshot().smart_auto_hot
-    }
-
-    pub fn update_retreat_state(&self) -> UpdateRetreatState {
-        UpdateRetreatState::from_u8(self.retreat_state.load(Ordering::Acquire))
-    }
-
-    pub fn auto_passthrough(&self) -> &Arc<AutoPassthroughManager> {
-        &self.auto_passthrough
-    }
-
-    pub fn auto_passthrough_dirs(&self) -> Vec<String> {
-        self.auto_passthrough.active_dirs()
-    }
-
-    fn clear_update_retreat_state(&self) {
-        self.retreat_state
-            .store(UpdateRetreatState::None as u8, Ordering::Release);
-        let mut rm = self.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
-        rm.last_cold_write_at = None;
     }
 
     /// Returns `"to_hot"`, `"to_cold"`, or `""` while a physical transition (reconcile/flush) is in flight.
@@ -1968,14 +1285,6 @@ impl EntryController {
                 }
             }
         }
-        if matches!(
-            self.update_retreat_state(),
-            UpdateRetreatState::ColdUpdating | UpdateRetreatState::ReturningHot
-        ) {
-            let mut rm = self.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
-            rm.last_cold_write_at = Some(now);
-            rm.cold_write_seq = rm.cold_write_seq.wrapping_add(1);
-        }
         self.cold_changes_pending.store(true, Ordering::Release);
     }
 
@@ -2039,18 +1348,9 @@ impl EntryController {
 
     pub fn update_config(&self, new_cfg: EntrySection) {
         let passthrough = new_cfg.passthrough_dirs.clone();
-        let ap_threshold = new_cfg.auto_passthrough_threshold_mb;
-        let new_matcher = Arc::new(IgnoreExeMatcher::compile(&new_cfg.ignore_exes));
         *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = new_cfg;
-        *self
-            .ignore_matcher
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = new_matcher;
-        self.auto_passthrough.set_threshold_mb(ap_threshold);
-        let mut combined = passthrough;
-        combined.extend(self.auto_passthrough.active_dirs());
-        if !combined.is_empty() {
-            let _ = ensure_passthrough_junctions(&self.cold_store, &self.sync_root, &combined);
+        if !passthrough.is_empty() {
+            let _ = ensure_passthrough_junctions(&self.cold_store, &self.sync_root, &passthrough);
         }
     }
 
@@ -2068,20 +1368,8 @@ impl EntryController {
         is_path_inside(exe_path, &self.sync_root)
     }
 
-    pub fn is_ignored_exe(&self, exe_path: &Path) -> bool {
-        let matcher = self
-            .ignore_matcher
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        matcher.is_match(
-            exe_path,
-            &[&self.entry_path, &self.cold_store, &self.sync_root],
-        )
-    }
-
     /// One-shot startup scan of already-running processes under `entry_path`, `cold_store`,
-    /// or `sync_root`, filtering out `ignore_exes`. Takes ~1-3 ms with zero ongoing CPU cost.
+    /// or `sync_root`. Takes ~1-3 ms with zero ongoing CPU cost.
     pub fn scan_existing_managed_pids(&self) -> Vec<(u32, PathBuf)> {
         let self_pid = std::process::id();
         let mut found = Vec::new();
@@ -2093,14 +1381,6 @@ impl EntryController {
                 continue;
             };
             if !self.is_managed_exe_path(&exe_path) {
-                continue;
-            }
-            if self.is_ignored_exe(&exe_path) {
-                let exe_name = exe_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| exe_path.display().to_string());
-                self.record_ignored_exe(&exe_name);
                 continue;
             }
             found.push((pid, exe_path));
@@ -2134,17 +1414,13 @@ impl EntryController {
 
         let cfg = self.config_snapshot();
         let default_mode = EntryMode::parse(&cfg.default_mode).unwrap_or(EntryMode::Cold);
-        self.clear_update_retreat_state();
-        self.dirty_tracker.reset_hot_write_window();
 
-        // Ensure manual + auto passthrough_dirs junctions inside sync_root first.
-        let mut all_passthrough = cfg.passthrough_dirs.clone();
-        all_passthrough.extend(self.auto_passthrough.active_dirs());
-        if !all_passthrough.is_empty() {
+        // Ensure user-configured passthrough_dirs junctions inside sync_root first.
+        if !cfg.passthrough_dirs.is_empty() {
             let count = ensure_passthrough_junctions(
                 &self.cold_store,
                 &self.sync_root,
-                &all_passthrough,
+                &cfg.passthrough_dirs,
             )?;
             if count > 0 {
                 crate::tc_info!(
@@ -2321,7 +1597,7 @@ impl EntryController {
     ///   and keep `needs_startup_reconcile` / `cold_changes_pending` set).
     /// - `Ok(true)` if reconcile finished with partial skipped errors (caller may proceed,
     ///   but keeps `cold_changes_pending = true` so next switch retries).
-    fn run_alignment_reconcile_locked(&self, cfg: &EntrySection) -> Result<bool> {
+    fn run_alignment_reconcile_locked(&self, _cfg: &EntrySection) -> Result<bool> {
         // Pre-flight liveness check: if cold_store root itself is offline/unreadable,
         // abort Cold -> Hot immediately instead of entering a stale Hot view.
         if let Err(e) = fs::read_dir(&self.cold_store) {
@@ -2358,51 +1634,8 @@ impl EntryController {
                 dc.need_full_reconcile = true;
                 return Ok(true);
             }
-            if cfg.use_usn_sync {
-                if let Some(ref usn_path) = self.usn_state_file {
-                    snapshot_usn_cursor(&self.cold_store, usn_path);
-                }
-            }
             return Ok(false);
         }
-
-        // Fast path 2: Elevated NTFS USN Journal check & incremental offline replay.
-        let mut cursor_to_save: Option<UsnCursor> = None;
-        if cfg.use_usn_sync {
-            if let Some(ref usn_path) = self.usn_state_file {
-                match query_usn_journal_changes(&self.cold_store, usn_path) {
-                    UsnReplayPlan::Unavailable => {}
-                    UsnReplayPlan::NoChanges(cur) => {
-                        self.usn_checked_count.fetch_add(1, Ordering::Relaxed);
-                        self.usn_fast_skip_count.fetch_add(1, Ordering::Relaxed);
-                        save_usn_cursor(usn_path, cur);
-                        crate::tc_info!(
-                            "ENTRY",
-                            "USN Journal confirmed 0 cold_store changes; skipped reconcile"
-                        );
-                        return Ok(false);
-                    }
-                    UsnReplayPlan::Incremental { cursor, paths } => {
-                        self.usn_checked_count.fetch_add(1, Ordering::Relaxed);
-                        self.usn_incremental_count.fetch_add(1, Ordering::Relaxed);
-                        let agg = self.replay_incremental_paths_locked(paths, "usn-journal");
-                        if agg.errors_skipped > 0 {
-                            let mut dc =
-                                self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
-                            dc.need_full_reconcile = true;
-                            return Ok(true);
-                        }
-                        save_usn_cursor(usn_path, cursor);
-                        return Ok(false);
-                    }
-                    UsnReplayPlan::FallbackFull(cur) => {
-                        self.usn_checked_count.fetch_add(1, Ordering::Relaxed);
-                        cursor_to_save = Some(cur);
-                    }
-                }
-            }
-        }
-
         // Fallback: Paired single-pass full reconcile.
         let inv_fn = || self.fetch_engine.invalidate_handles();
         match reconcile_cold_to_sync_cancellable(
@@ -2417,11 +1650,6 @@ impl EntryController {
                     .set_last_reconcile(ReconcileSummary::from_stats(&st));
                 if st.errors_skipped == 0 {
                     self.metrics.record_cold_io_ok();
-                    if let (Some(cur), Some(ref usn_path)) =
-                        (cursor_to_save, &self.usn_state_file)
-                    {
-                        save_usn_cursor(usn_path, cur);
-                    }
                 } else {
                     let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
                     dc.need_full_reconcile = true;
@@ -2509,7 +1737,6 @@ impl EntryController {
         if let Err(e) = self.flip_to_cold_locked() {
             crate::tc_warn!("ENTRY", "shutdown return-to-Cold failed: {:#}", e);
         } else {
-            self.apply_pending_auto_passthrough_locked();
             crate::tc_info!(
                 "ENTRY",
                 "clean shutdown returned junction to Cold: {} -> {}",
@@ -2519,98 +1746,6 @@ impl EntryController {
         }
     }
 
-    /// Safely promote queued auto-passthrough candidates into NTFS Junctions inside `sync_root`.
-    /// Must be called while `transition_lock` is held and after `Hot -> Cold` dirty drain succeeded.
-    fn apply_pending_auto_passthrough_locked(&self) {
-        let pending = self
-            .auto_passthrough
-            .take_eligible_pending(&self.cold_store, &self.sync_root);
-        for rel in pending {
-            match ensure_passthrough_junctions(
-                &self.cold_store,
-                &self.sync_root,
-                std::slice::from_ref(&rel),
-            ) {
-                Ok(n) if n > 0 => {
-                    self.auto_passthrough.mark_promoted(&rel);
-                    crate::tc_info!(
-                        "ENTRY",
-                        "auto-passthrough activated on idle Cold flip: {}",
-                        rel
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    crate::tc_warn!(
-                        "ENTRY",
-                        "auto-passthrough activation deferred for {}: {:#}",
-                        rel,
-                        e
-                    );
-                }
-            }
-        }
-    }
-
-    /// One-click user revocation of an auto-passthrough directory: removes it from active list,
-    /// records it in `excluded` so it will never be auto-added again, and safely removes the
-    /// NTFS Junction shell inside `sync_root` (without touching any files in `cold_store`).
-    pub fn remove_auto_passthrough(&self, rel_dir: &str) -> Result<bool> {
-        let clean = clean_rel_dir(rel_dir);
-        if clean.is_empty() {
-            return Ok(false);
-        }
-        let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let changed = self.auto_passthrough.remove_and_exclude(&clean);
-        // Only remove the junction if no manual passthrough_dirs entry still covers it.
-        let cfg = self.config_snapshot();
-        let manual_resolved = resolve_passthrough_dirs(&self.cold_store, &cfg.passthrough_dirs);
-        let still_manual = manual_resolved
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case(&clean));
-        if !still_manual {
-            let sync_sub = self.sync_root.join(&clean);
-            let cold_sub = self.cold_store.join(&clean);
-            if let Ok(Some(target)) = get_junction_target(&sync_sub) {
-                if normalize_win_path(&target) == normalize_win_path(&cold_sub) {
-                    // `fs::remove_dir` on an NTFS Junction removes ONLY the reparse point shell,
-                    // leaving all files inside `cold_store\<clean>` 100% intact.
-                    if let Err(e) = fs::remove_dir(&sync_sub) {
-                        crate::tc_warn!(
-                            "ENTRY",
-                            "failed to remove revoked auto-passthrough junction {}: {}",
-                            sync_sub.display(),
-                            e
-                        );
-                    } else {
-                        if self.mode() == EntryMode::Hot {
-                            let fe = Arc::clone(&self.fetch_engine);
-                            let inv_fn = |rel: Option<&str>| match rel {
-                                Some(p) => fe.invalidate_path(p),
-                                None => fe.invalidate_all(),
-                            };
-                            let _ = reconcile_single_path_with_dir_walk(
-                                &self.cold_store,
-                                &self.sync_root,
-                                &clean,
-                                Some(&self.dirty_tracker),
-                                Some(&inv_fn),
-                                true,
-                            );
-                        } else {
-                            self.record_cold_events(vec![(clean.clone(), true)], false);
-                        }
-                        crate::tc_info!(
-                            "ENTRY",
-                            "revoked auto-passthrough junction and excluded: {}",
-                            clean
-                        );
-                    }
-                }
-            }
-        }
-        Ok(changed)
-    }
 
     /// Prune exited PIDs and enforce the Active-Process Soft-Gate.
     /// Returns `Some(EntrySwitchOutcome::ActiveProcessBlocked { .. })` when any tracked
@@ -2638,14 +1773,6 @@ impl EntryController {
         );
         self.record_switch_block_state(msg, sample_exes.clone(), false, true);
         self.bump_switch_seq();
-        crate::logging::record_event(
-            "entry_active_pid_blocked",
-            serde_json::json!({
-                "trigger": trigger,
-                "active_pids": active_list.len(),
-                "sample_exes": &sample_exes,
-            }),
-        );
         crate::tc_warn!(
             "ENTRY",
             "{} blocked by {} active process(es): {:?}",
@@ -2666,14 +1793,6 @@ impl EntryController {
         set_junction_target(&self.entry_path, &self.cold_store)?;
         self.mode.store(EntryMode::Cold as u8, Ordering::Release);
         self.clear_switch_block_state();
-        if self.config_snapshot().use_usn_sync
-            && !self.needs_startup_reconcile.load(Ordering::Acquire)
-            && !self.cold_changes_pending.load(Ordering::Acquire)
-        {
-            if let Some(ref usn_path) = self.usn_state_file {
-                snapshot_usn_cursor(&self.cold_store, usn_path);
-            }
-        }
         Ok(())
     }
 
@@ -2719,8 +1838,6 @@ impl EntryController {
 
         match target_policy {
             EntryControlPolicy::ManualHot => {
-                self.clear_update_retreat_state();
-                self.dirty_tracker.reset_hot_write_window();
                 let mut mode_changed = false;
                 let t0 = Instant::now();
                 if current_mode != EntryMode::Hot {
@@ -2765,8 +1882,6 @@ impl EntryController {
                 })
             }
             EntryControlPolicy::ManualCold => {
-                self.clear_update_retreat_state();
-                self.dirty_tracker.reset_hot_write_window();
                 let mut mode_changed = false;
                 let t0 = Instant::now();
                 if current_mode != EntryMode::Cold {
@@ -2800,14 +1915,6 @@ impl EntryController {
                         self.record_switch_block_state(msg, sample_paths.clone(), true, false);
                         self.bump_switch_seq();
                         self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
-                        crate::logging::record_event(
-                            "entry_dirty_blocked",
-                            serde_json::json!({
-                                "trigger": "manual_cold",
-                                "dirty_pending": pending,
-                                "sample_paths": &sample_paths,
-                            }),
-                        );
                         crate::tc_warn!(
                             "ENTRY",
                             "manual_cold blocked by {} pending/locked dirty file(s): {:?}",
@@ -2835,8 +1942,7 @@ impl EntryController {
                         self.bump_switch_seq();
                         return Err(e);
                     }
-                    self.apply_pending_auto_passthrough_locked();
-                    mode_changed = true;
+                            mode_changed = true;
                 } else {
                     self.clear_switch_block_state();
                 }
@@ -2876,8 +1982,6 @@ impl EntryController {
                 })
             }
             EntryControlPolicy::Auto => {
-                self.clear_update_retreat_state();
-                self.dirty_tracker.reset_hot_write_window();
                 let default_mode =
                     EntryMode::parse(&cfg.default_mode).unwrap_or(EntryMode::Cold);
                 let has_active = {
@@ -3102,14 +2206,6 @@ impl EntryController {
             );
             self.record_switch_block_state(msg, sample_paths.clone(), true, false);
             self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
-            crate::logging::record_event(
-                "entry_dirty_blocked",
-                serde_json::json!({
-                    "trigger": "auto_cold_cooldown",
-                    "dirty_pending": pending,
-                    "sample_paths": &sample_paths,
-                }),
-            );
             return Ok(EntrySwitchOutcome::DirtyBlocked {
                 dirty_pending: pending,
                 policy: self.policy(),
@@ -3139,7 +2235,6 @@ impl EntryController {
         }
 
         self.flip_to_cold_locked()?;
-        self.apply_pending_auto_passthrough_locked();
         {
             let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
             st.last_all_exited = None;
@@ -3224,373 +2319,11 @@ impl EntryController {
         }
     }
 
-    /// Phase 12A Stage 2 trigger check: returns `true` when Hot-mode 10s sliding-window dirty
-    /// writes reached `retreat_write_mb` under `Auto` + `smart_auto_hot`.
-    pub fn should_trigger_update_retreat(&self) -> bool {
-        if self.policy() != EntryControlPolicy::Auto || self.mode() != EntryMode::Hot {
-            return false;
-        }
-        if self.update_retreat_state() != UpdateRetreatState::None {
-            return false;
-        }
-        let cfg = self.config_snapshot();
-        if !cfg.smart_auto_hot || cfg.retreat_write_mb == 0 {
-            return false;
-        }
-        let threshold_bytes = cfg.retreat_write_mb.saturating_mul(1024 * 1024);
-        if self.dirty_tracker.hot_write_window_bytes() < threshold_bytes {
-            return false;
-        }
-        let rm = self.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(until) = rm.backoff_until {
-            if Instant::now() < until {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Phase 12A Stage 2: Safe Hot -> Cold Update Retreat.
-    /// - Flushes dirty writes with 0ms debounce (polling up to 3.5s when writeback service is live).
-    /// - Skips the `active_pids` soft-gate (launcher is still open).
-    /// - Uses pure behavior-based gating (zero extension hardcoding): tolerates only small (`< 5 MiB`),
-    ///   quiescent (`>= 500 ms` idle), confirmed `DeferredLocked` companion handles while strictly
-    ///   blocking on any actively written, unlocked, large, or structural pending operation.
-    pub fn try_update_retreat(&self) -> Result<EntrySwitchOutcome> {
-        let _guard = match self.transition_lock.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Ok(EntrySwitchOutcome::Busy {
-                    switching: self.switching_state().to_string(),
-                    mode: self.mode(),
-                    policy: self.policy(),
-                });
-            }
-        };
-        let cfg = self.config_snapshot();
-        if !cfg.smart_auto_hot
-            || self.policy() != EntryControlPolicy::Auto
-            || self.mode() != EntryMode::Hot
-        {
-            return Ok(EntrySwitchOutcome::AbortedByActivity {
-                mode: self.mode(),
-                policy: self.policy(),
-            });
-        }
-
-        // Snapshot tracked PIDs before flushing so we can detect if a brand-new managed
-        // process (e.g. game binary from launcher) spawns during the 0-3.5s drain window.
-        let pre_flush_pids: HashSet<u32> = self
-            .arb
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_pids
-            .clone();
-
-        self.retreat_state
-            .store(UpdateRetreatState::Retreating as u8, Ordering::Release);
-        let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Cold);
-        let t0 = Instant::now();
-        let write_bytes_10s = self.dirty_tracker.hot_write_window_bytes();
-        let read_bytes_10s = self.dirty_tracker.cfapi_read_window_bytes();
-        let storm_mb = write_bytes_10s / (1024 * 1024);
-        // Read-only telemetry probe 2: capture pre-retreat 10s read/write I/O profile & active exes.
-        let mut active_pid_list: Vec<u32> = pre_flush_pids.iter().copied().collect();
-        active_pid_list.sort_unstable();
-        let active_exes = self.sample_active_exes(&active_pid_list, 5);
-        let read_write_ratio = if write_bytes_10s > 0 {
-            (read_bytes_10s as f64 / write_bytes_10s as f64 * 1000.0).round() / 1000.0
-        } else {
-            0.0
-        };
-        crate::logging::record_event(
-            "probe_retreat_io_profile",
-            serde_json::json!({
-                "write_bytes_10s": write_bytes_10s,
-                "read_bytes_10s": read_bytes_10s,
-                "read_write_ratio": read_write_ratio,
-                "active_exes": &active_exes,
-            }),
-        );
-        crate::tc_info!(
-            "ENTRY",
-            "update write storm detected ({} MiB write / {} MiB CFAPI read in 10s, exes={:?}); initiating safe Hot -> Cold retreat...",
-            storm_mb,
-            read_bytes_10s / (1024 * 1024),
-            active_exes
-        );
-
-        self.ensure_overflow_dirty_scan_locked();
-        let deadline = Instant::now() + RETREAT_DRAIN_MAX_WAIT;
-        loop {
-            if let Some(ref wb) = self.wb_flush {
-                wb.flush_now_sync(Duration::from_millis(800));
-            }
-            if self
-                .dirty_tracker
-                .retreat_blocking_pending_count(&self.sync_root)
-                == 0
-            {
-                break;
-            }
-            if self.wb_flush.is_none() || Instant::now() >= deadline {
-                break;
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
-
-        let blocking_pending = self
-            .dirty_tracker
-            .retreat_blocking_pending_count(&self.sync_root);
-        if blocking_pending > 0 {
-            let sample = self
-                .dirty_tracker
-                .sample_retreat_blocking_paths(&self.sync_root, 5);
-            self.retreat_state
-                .store(UpdateRetreatState::None as u8, Ordering::Release);
-            {
-                let mut rm = self.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
-                rm.backoff_until = Some(Instant::now() + RETREAT_FAIL_BACKOFF);
-            }
-            self.dirty_block_count.fetch_add(1, Ordering::Relaxed);
-            crate::logging::record_event(
-                "entry_update_retreat_blocked",
-                serde_json::json!({
-                    "blocking_pending": blocking_pending,
-                    "sample_paths": &sample,
-                }),
-            );
-            crate::tc_log_dedup!(
-                crate::logging::LogLevel::Warn,
-                "ENTRY",
-                "update_retreat_blocked",
-                "update retreat safely deferred ({} blocking dirty file(s): {:?}); backing off {}s",
-                blocking_pending,
-                sample,
-                RETREAT_FAIL_BACKOFF.as_secs()
-            );
-            return Ok(EntrySwitchOutcome::DirtyBlocked {
-                dirty_pending: blocking_pending,
-                policy: self.policy(),
-            });
-        }
-
-        // Phase 12 Hardening 1 (4x3 Matrix 3B-During): abort retreat if policy changed
-        // or a brand-new live managed PID launched during the 0-3.5s flush window.
-        if self.retreat_aborted_by_new_activity(&pre_flush_pids) {
-            self.retreat_state
-                .store(UpdateRetreatState::None as u8, Ordering::Release);
-            let pol = self.policy();
-            crate::tc_info!(
-                "ENTRY",
-                "update retreat aborted before flip (policy={}, new managed PID launched during flush)",
-                pol.as_str()
-            );
-            return Ok(EntrySwitchOutcome::AbortedByActivity {
-                mode: self.mode(),
-                policy: pol,
-            });
-        }
-
-        if let Err(e) = self.flip_to_cold_locked() {
-            self.retreat_state
-                .store(UpdateRetreatState::None as u8, Ordering::Release);
-            return Err(e);
-        }
-        self.dirty_tracker.reset_hot_write_window();
-        {
-            let mut rm = self.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
-            rm.last_cold_write_at = Some(Instant::now());
-            rm.backoff_until = None;
-        }
-        self.retreat_state
-            .store(UpdateRetreatState::ColdUpdating as u8, Ordering::Release);
-        let elapsed_ms = t0.elapsed().as_millis() as u64;
-        self.auto_cold_count.fetch_add(1, Ordering::Relaxed);
-        self.record_transition(EntryMode::Hot, EntryMode::Cold, "update_retreat", elapsed_ms);
-        crate::tc_info!(
-            "ENTRY",
-            "update retreat succeeded Hot -> Cold in {} ms (0-TBW guard active)",
-            elapsed_ms
-        );
-        Ok(EntrySwitchOutcome::Switched {
-            mode: EntryMode::Cold,
-            policy: EntryControlPolicy::Auto,
-            changed: true,
-        })
-    }
-
-    fn retreat_aborted_by_new_activity(&self, pre_flush_pids: &HashSet<u32>) -> bool {
-        let st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
-        if st.policy != EntryControlPolicy::Auto {
-            return true;
-        }
-        st.active_pids
-            .iter()
-            .any(|pid| !pre_flush_pids.contains(pid) && is_pid_alive(*pid))
-    }
-
-    /// Phase 12A Stage 4 periodic check (Paths A & C):
-    /// - Path C: if all tracked processes exited, clear retreat state and stay Cold (0 waste).
-    /// - Path A: if tracked launcher is still alive and Cold writes settled for `RETREAT_COLD_SETTLE_SECS` (8s),
-    ///   mark `ReturningHot` and return `true` so the worker runs incremental reconcile + Cold -> Hot.
-    pub fn poll_update_retreat(&self) -> bool {
-        self.poll_update_retreat_with_settle(Duration::from_secs(RETREAT_COLD_SETTLE_SECS))
-    }
-
-    pub fn poll_update_retreat_with_settle(&self, settle: Duration) -> bool {
-        if self.update_retreat_state() != UpdateRetreatState::ColdUpdating {
-            return false;
-        }
-        if self.policy() != EntryControlPolicy::Auto || self.mode() != EntryMode::Cold {
-            self.clear_update_retreat_state();
-            return false;
-        }
-        let has_active = {
-            let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
-            st.active_pids.retain(|&pid| is_pid_alive(pid));
-            !st.active_pids.is_empty()
-        };
-        if !has_active {
-            // Path C: launcher closed after update -> stay Cold cleanly.
-            self.clear_update_retreat_state();
-            crate::tc_info!(
-                "ENTRY",
-                "update retreat ended cleanly in Cold mode (all tracked processes exited)"
-            );
-            return false;
-        }
-        let settled = {
-            let mut rm = self.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
-            let ok = match rm.last_cold_write_at {
-                None => true,
-                Some(t) => t.elapsed() >= settle,
-            };
-            if ok {
-                rm.returning_cold_seq = rm.cold_write_seq;
-            }
-            ok
-        };
-        if settled {
-            self.retreat_state
-                .store(UpdateRetreatState::ReturningHot as u8, Ordering::Release);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Phase 12A Stage 4 Path B: when a brand-new managed process launches during `ColdUpdating`
-    /// and no Cold write storm occurred in the last 2 seconds, return Hot immediately without
-    /// waiting for the full 8-second settle window.
-    pub fn can_fast_return_hot_on_new_process(&self) -> bool {
-        self.can_fast_return_hot_with_quiet(Duration::from_secs(RETREAT_FAST_LAUNCH_QUIET_SECS))
-    }
-
-    pub fn can_fast_return_hot_with_quiet(&self, quiet: Duration) -> bool {
-        if self.update_retreat_state() != UpdateRetreatState::ColdUpdating {
-            return false;
-        }
-        let is_quiet = {
-            let mut rm = self.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
-            let ok = match rm.last_cold_write_at {
-                None => true,
-                Some(t) => t.elapsed() >= quiet,
-            };
-            if ok {
-                rm.returning_cold_seq = rm.cold_write_seq;
-            }
-            ok
-        };
-        if is_quiet {
-            self.retreat_state
-                .store(UpdateRetreatState::ReturningHot as u8, Ordering::Release);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Phase 12A Stage 4 execution: incrementally reconcile Cold updates and flip back to Hot.
-    pub fn try_auto_return_hot(&self) -> Result<EntrySwitchOutcome> {
-        let _guard = self.transition_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.sync_physical_mode_locked();
-        if self.policy() != EntryControlPolicy::Auto {
-            self.clear_update_retreat_state();
-            return Ok(EntrySwitchOutcome::AbortedByActivity {
-                mode: self.mode(),
-                policy: self.policy(),
-            });
-        }
-        if self.mode() == EntryMode::Hot {
-            self.clear_update_retreat_state();
-            return Ok(EntrySwitchOutcome::Switched {
-                mode: EntryMode::Hot,
-                policy: EntryControlPolicy::Auto,
-                changed: false,
-            });
-        }
-        // Phase 12 Hardening 2 (4x3 Matrix 2-During): if a fresh Cold write arrived
-        // while ReturningHot was queued waiting for transition_lock, stay in ColdUpdating.
-        {
-            let rm = self.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
-            if self.update_retreat_state() == UpdateRetreatState::ReturningHot
-                && rm.cold_write_seq != rm.returning_cold_seq
-            {
-                self.retreat_state
-                    .store(UpdateRetreatState::ColdUpdating as u8, Ordering::Release);
-                crate::tc_info!(
-                    "ENTRY",
-                    "auto-return Hot deferred: fresh Cold writes arrived while queued (seq {} != {})",
-                    rm.cold_write_seq,
-                    rm.returning_cold_seq
-                );
-                return Ok(EntrySwitchOutcome::AbortedByActivity {
-                    mode: EntryMode::Cold,
-                    policy: EntryControlPolicy::Auto,
-                });
-            }
-        }
-        let cfg = self.config_snapshot();
-        let t0 = Instant::now();
-        if let Err(e) = self.flip_to_hot_locked(&cfg) {
-            self.retreat_state
-                .store(UpdateRetreatState::ColdUpdating as u8, Ordering::Release);
-            return Err(e);
-        }
-        self.clear_update_retreat_state();
-        self.dirty_tracker.reset_hot_write_window();
-        {
-            let mut st = self.arb.lock().unwrap_or_else(|e| e.into_inner());
-            st.last_all_exited = None;
-        }
-        let elapsed_ms = t0.elapsed().as_millis() as u64;
-        self.auto_hot_count.fetch_add(1, Ordering::Relaxed);
-        self.record_transition(
-            EntryMode::Cold,
-            EntryMode::Hot,
-            "update_retreat_return",
-            elapsed_ms,
-        );
-        crate::tc_info!(
-            "ENTRY",
-            "auto-returned Cold -> Hot after update settled ({} ms)",
-            elapsed_ms
-        );
-        Ok(EntrySwitchOutcome::Switched {
-            mode: EntryMode::Hot,
-            policy: EntryControlPolicy::Auto,
-            changed: true,
-        })
-    }
 }
 
 enum EntryWorkerMsg {
     AutoHot(u32),
     BackgroundPreReconcile,
-    UpdateRetreat,
-    AutoReturnHot,
 }
 
 struct HookThreadState {
@@ -3639,14 +2372,6 @@ unsafe extern "system" fn entry_win_event_proc(
             return;
         }
         let cfg = st.controller.config_snapshot();
-        if st.controller.is_ignored_exe(&exe_path) {
-            let exe_name = exe_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| exe_path.display().to_string());
-            st.controller.record_ignored_exe(&exe_name);
-            return;
-        }
         // Detect processes launched directly from sync_root while in Cold mode
         // (strong signal that an external launcher cached sync_root instead of entry_path).
         if st.controller.mode() == EntryMode::Cold
@@ -3657,17 +2382,6 @@ unsafe extern "system" fn entry_win_event_proc(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| exe_path.display().to_string());
             let dedup_key = format!("sync_root_bypass:{}", exe_name.to_ascii_lowercase());
-            crate::logging::record_event_dedup(
-                "entry_sync_root_bypass",
-                &dedup_key,
-                crate::logging::DEFAULT_DEDUP_WINDOW,
-                serde_json::json!({
-                    "pid": pid,
-                    "exe": exe_name,
-                    "exe_path": exe_path.display().to_string(),
-                    "policy": st.controller.policy().as_str(),
-                }),
-            );
             crate::tc_log_dedup!(
                 crate::logging::LogLevel::Warn,
                 "ENTRY",
@@ -3681,30 +2395,18 @@ unsafe extern "system" fn entry_win_event_proc(
         // Immediately register PID + bump epoch (microsecond leaf lock) so any in-flight
         // auto-cold aborts before flipping, then offload reconcile/flip to the async worker
         // so the WinEventHook message pump is never blocked.
-        let newly_tracked = st.controller.track_pid(pid);
+        let _ = st.controller.track_pid(pid);
         if cfg.auto_hot_on_launch
             && st.controller.policy() == EntryControlPolicy::Auto
             && st.controller.mode() == EntryMode::Cold
         {
-            if st.controller.update_retreat_state() == UpdateRetreatState::ColdUpdating {
-                if newly_tracked && st.controller.can_fast_return_hot_on_new_process() {
-                    crate::tc_info!(
-                        "ENTRY",
-                        "fast auto-return Hot queued by new process pid={} ({})",
-                        pid,
-                        exe_path.display()
-                    );
-                    let _ = st.worker_tx.send(EntryWorkerMsg::AutoReturnHot);
-                }
-            } else {
-                crate::tc_info!(
-                    "ENTRY",
-                    "auto-hot queued by pid={} ({})",
-                    pid,
-                    exe_path.display()
-                );
-                let _ = st.worker_tx.send(EntryWorkerMsg::AutoHot(pid));
-            }
+            crate::tc_info!(
+                "ENTRY",
+                "auto-hot queued by pid={} ({})",
+                pid,
+                exe_path.display()
+            );
+            let _ = st.worker_tx.send(EntryWorkerMsg::AutoHot(pid));
         }
     });
 }
@@ -3756,35 +2458,21 @@ impl EntryAutoWatcher {
                 while let Ok(first_msg) = worker_rx.recv() {
                     let mut auto_hot_pid: Option<u32> = None;
                     let mut want_pre_reconcile = false;
-                    let mut want_retreat = false;
-                    let mut want_auto_return = false;
                     match first_msg {
                         EntryWorkerMsg::AutoHot(pid) => auto_hot_pid = Some(pid),
                         EntryWorkerMsg::BackgroundPreReconcile => want_pre_reconcile = true,
-                        EntryWorkerMsg::UpdateRetreat => want_retreat = true,
-                        EntryWorkerMsg::AutoReturnHot => want_auto_return = true,
                     }
                     // Coalesce burst messages; foreground transitions take precedence over background pre-reconcile.
                     while let Ok(next_msg) = worker_rx.try_recv() {
                         match next_msg {
                             EntryWorkerMsg::AutoHot(pid) => auto_hot_pid = Some(pid),
                             EntryWorkerMsg::BackgroundPreReconcile => want_pre_reconcile = true,
-                            EntryWorkerMsg::UpdateRetreat => want_retreat = true,
-                            EntryWorkerMsg::AutoReturnHot => want_auto_return = true,
                         }
                     }
                     if want_pre_reconcile {
                         pre_queued_worker.store(false, Ordering::Release);
                     }
-                    if want_auto_return {
-                        if let Err(e) = ctrl_worker.try_auto_return_hot() {
-                            crate::tc_warn!("ENTRY", "auto-return Hot failed: {:#}", e);
-                        }
-                    } else if want_retreat {
-                        if let Err(e) = ctrl_worker.try_update_retreat() {
-                            crate::tc_warn!("ENTRY", "update retreat failed: {:#}", e);
-                        }
-                    } else if let Some(pid) = auto_hot_pid {
+                    if let Some(pid) = auto_hot_pid {
                         if let Err(e) = ctrl_worker.try_auto_hot(pid, false) {
                             crate::tc_warn!("ENTRY", "auto-hot switch failed: {:#}", e);
                         }
@@ -3844,19 +2532,6 @@ impl EntryAutoWatcher {
                     if last_poll.elapsed() >= Duration::from_secs(1) {
                         last_poll = Instant::now();
                         controller.poll_exit_cooldown();
-                        if controller.should_trigger_update_retreat() {
-                            HOOK_STATE.with(|cell| {
-                                if let Some(ref st) = *cell.borrow() {
-                                    let _ = st.worker_tx.send(EntryWorkerMsg::UpdateRetreat);
-                                }
-                            });
-                        } else if controller.poll_update_retreat() {
-                            HOOK_STATE.with(|cell| {
-                                if let Some(ref st) = *cell.borrow() {
-                                    let _ = st.worker_tx.send(EntryWorkerMsg::AutoReturnHot);
-                                }
-                            });
-                        }
                         if controller.should_background_pre_reconcile()
                             && !pre_queued_hook.swap(true, Ordering::AcqRel)
                         {
@@ -3985,49 +2660,6 @@ mod tests {
             "/WeGameLauncher/*.exe",
             r"sub\WeGameLauncher\launcher.exe"
         ));
-
-        let patterns = vec![
-            "*updater*.exe".to_string(),
-            "tools/helper*.exe".to_string(),
-            "**/WeGameLauncher/**/*.exe".to_string(),
-            "[invalid-glob".to_string(), // bad pattern must be skipped gracefully
-        ];
-        let root = Path::new(r"F:\Games\MyGame");
-        assert!(matches_ignore_exe(
-            Path::new(r"F:\Games\MyGame\MyUpdater.exe"),
-            &[root],
-            &patterns
-        ));
-        assert!(matches_ignore_exe(
-            Path::new(r"\\?\F:\Games\MyGame\tools\Helper64.exe"),
-            &[root],
-            &patterns
-        ));
-        assert!(!matches_ignore_exe(
-            Path::new(r"F:\Games\MyGame\tools\nested\Helper64.exe"),
-            &[root],
-            &patterns
-        ));
-        assert!(matches_ignore_exe(
-            Path::new(r"F:\Games\MyGame\WeGameLauncher\launcher.exe"),
-            &[root],
-            &patterns
-        ));
-        assert!(matches_ignore_exe(
-            Path::new(r"F:\Games\MyGame\WeGameApps\rail_apps\LOL\WeGameLauncher\tinydl\TinyDL.exe"),
-            &[root],
-            &patterns
-        ));
-        assert!(!matches_ignore_exe(
-            Path::new(r"F:\Games\MyGame\FooWeGameLauncher\launcher.exe"),
-            &[root],
-            &patterns
-        ));
-        assert!(!matches_ignore_exe(
-            Path::new(r"F:\Games\MyGame\bin\Game.exe"),
-            &[root],
-            &patterns
-        ));
     }
 
     #[test]
@@ -4087,16 +2719,12 @@ mod tests {
         let dirty = DirtyTracker::new();
         let metrics = Arc::new(RuntimeMetrics::new());
         let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
+        let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
         let fetch = FetchEngine::new(
             cold_dir.clone(),
             1,
             0,
             access,
-            rules,
             tbw,
             false,
         );
@@ -4109,7 +2737,6 @@ mod tests {
             dirty,
             fetch,
             metrics,
-            None,
             None,
         );
         ctrl.init_on_startup().unwrap();
@@ -4222,11 +2849,8 @@ mod tests {
         let dirty = DirtyTracker::new();
         let metrics = Arc::new(RuntimeMetrics::new());
         let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+        let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, tbw, false);
 
         let ctrl = EntryController::new(
             entry_dir.clone(),
@@ -4236,7 +2860,6 @@ mod tests {
             Arc::clone(&dirty),
             fetch,
             metrics,
-            None,
             None,
         );
         ctrl.init_on_startup().unwrap();
@@ -4358,11 +2981,8 @@ mod tests {
         let dirty = DirtyTracker::new();
         let metrics = Arc::new(RuntimeMetrics::new());
         let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+        let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, tbw, false);
 
         let ctrl = EntryController::new(
             entry_dir.clone(),
@@ -4372,7 +2992,6 @@ mod tests {
             Arc::clone(&dirty),
             fetch,
             metrics,
-            None,
             None,
         );
         ctrl.init_on_startup().unwrap();
@@ -4569,36 +3188,6 @@ mod tests {
     }
 
     #[test]
-    fn test_usn_cursor_corrupt_and_roundtrip_handling() {
-        let base = std::env::temp_dir().join(format!(
-            "tidecache_usn_cursor_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&base).unwrap();
-        let state_file = base.join("usn_test.state");
-
-        // Corrupt / truncated cursor must cleanly parse as None (forcing safe full reconcile)
-        fs::write(&state_file, "journal_id=not_a_number\nnext_usn=???\n").unwrap();
-        assert!(load_usn_cursor(&state_file).is_none());
-
-        fs::write(&state_file, "").unwrap();
-        assert!(load_usn_cursor(&state_file).is_none());
-
-        // Valid roundtrip
-        let cur = UsnCursor {
-            journal_id: 0x01DB_1234_5678_9ABC,
-            next_usn: 987_654_321,
-        };
-        save_usn_cursor(&state_file, cur);
-        let loaded = load_usn_cursor(&state_file).expect("valid cursor should load");
-        assert_eq!(loaded.journal_id, cur.journal_id);
-        assert_eq!(loaded.next_usn, cur.next_usn);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn test_cold_deferred_events_incremental_and_background_pre_reconcile() {
         let base = std::env::temp_dir().join(format!(
             "tidecache_entry_cold_incr_{}",
@@ -4613,16 +3202,12 @@ mod tests {
 
         let mut cfg = EntrySection::default();
         cfg.default_mode = "cold".to_string();
-        cfg.use_usn_sync = false;
 
         let dirty = DirtyTracker::new();
         let metrics = Arc::new(RuntimeMetrics::new());
         let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+        let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, tbw, false);
 
         let ctrl = EntryController::new(
             entry_dir.clone(),
@@ -4632,7 +3217,6 @@ mod tests {
             Arc::clone(&dirty),
             fetch,
             metrics,
-            None,
             None,
         );
         ctrl.init_on_startup().unwrap();
@@ -4713,20 +3297,13 @@ mod tests {
         fs::create_dir_all(&cold_dir).unwrap();
         fs::create_dir_all(&sync_dir).unwrap();
 
-        let mut cfg = EntrySection::default();
-        cfg.ignore_exes = vec![
-            "*updater*.exe".to_string(),
-            "WeGameLauncher/*.exe".to_string(),
-        ];
+        let cfg = EntrySection::default();
 
         let dirty = DirtyTracker::new();
         let metrics = Arc::new(RuntimeMetrics::new());
         let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+        let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, tbw, false);
 
         let ctrl = EntryController::new(
             entry_dir.clone(),
@@ -4737,7 +3314,6 @@ mod tests {
             fetch,
             metrics,
             None,
-            None,
         );
 
         // Processes launched via entry_path resolve to cold_store in Cold mode and sync_root in Hot mode.
@@ -4745,11 +3321,6 @@ mod tests {
         assert!(ctrl.is_managed_exe_path(&cold_dir.join("bin").join("Game.exe")));
         assert!(ctrl.is_managed_exe_path(&sync_dir.join("bin").join("Game.exe")));
         assert!(!ctrl.is_managed_exe_path(&base.join("sync_other").join("Game.exe")));
-
-        // Relative ignore_exes patterns MUST also match when resolved under sync_root (Hot mode).
-        assert!(ctrl.is_ignored_exe(&sync_dir.join("WeGameLauncher").join("helper.exe")));
-        assert!(ctrl.is_ignored_exe(&sync_dir.join("GameUpdater.exe")));
-        assert!(!ctrl.is_ignored_exe(&sync_dir.join("bin").join("Game.exe")));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4773,11 +3344,8 @@ mod tests {
         let dirty = DirtyTracker::new();
         let metrics = Arc::new(RuntimeMetrics::new());
         let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+        let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, tbw, false);
 
         let ctrl = EntryController::new(
             entry_dir.clone(),
@@ -4787,7 +3355,6 @@ mod tests {
             dirty,
             fetch,
             metrics,
-            None,
             None,
         );
         ctrl.init_on_startup().unwrap();
@@ -4854,16 +3421,12 @@ mod tests {
         let mut cfg = EntrySection::default();
         cfg.default_mode = "cold".to_string();
         cfg.auto_hot_on_launch = true;
-        cfg.ignore_exes = vec!["*updater*.exe".to_string()];
 
         let dirty = DirtyTracker::new();
         let metrics = Arc::new(RuntimeMetrics::new());
         let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, rules, tbw, false);
+        let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
+        let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, tbw, false);
 
         let ctrl = EntryController::new(
             entry_dir.clone(),
@@ -4874,20 +3437,18 @@ mod tests {
             fetch,
             metrics,
             None,
-            None,
         );
 
-        // 1. Cold startup with pre-existing game + updater: tracks ONLY FakeGame, ignores GameUpdater.
+        // 1. Cold startup with pre-existing managed processes: tracks both running PIDs.
         ctrl.init_on_startup().unwrap();
-        assert_eq!(ctrl.active_pid_count(), 1);
-        assert!(ctrl.telemetry_snapshot().ignored_exe_hits >= 1);
+        assert_eq!(ctrl.active_pid_count(), 2);
 
-        // 2. Restart with junction left pointing to Hot while FakeGame is still alive:
+        // 2. Restart with junction left pointing to Hot while managed processes are still alive:
         //    init_on_startup MUST preserve Hot instead of yanking it back to Cold.
         set_junction_target(&entry_dir, &sync_dir).unwrap();
         ctrl.init_on_startup().unwrap();
         assert_eq!(ctrl.mode(), EntryMode::Hot);
-        assert_eq!(ctrl.active_pid_count(), 1);
+        assert_eq!(ctrl.active_pid_count(), 2);
 
         let _ = game_child.kill();
         let _ = game_child.wait();
@@ -4897,360 +3458,5 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn test_phase12a_update_retreat_and_auto_return_paths() {
-        let base = std::env::temp_dir().join(format!(
-            "tidecache_phase12a_retreat_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let cold_dir = base.join("cold");
-        let sync_dir = base.join("sync");
-        let entry_dir = base.join("entry");
-        fs::create_dir_all(&cold_dir).unwrap();
-        fs::create_dir_all(&sync_dir).unwrap();
 
-        let dirty = crate::writeback::DirtyTracker::new();
-        let metrics = Arc::new(crate::metrics::RuntimeMetrics::new());
-        let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = crate::fetch_engine::FetchEngine::new(
-            cold_dir.clone(),
-            1,
-            0,
-            access,
-            rules,
-            tbw,
-            false,
-        );
-        let mut cfg = EntrySection::default();
-        cfg.smart_auto_hot = true;
-        cfg.retreat_write_mb = 48;
-        let ctrl = EntryController::new(
-            entry_dir.clone(),
-            cold_dir.clone(),
-            sync_dir.clone(),
-            cfg,
-            Arc::clone(&dirty),
-            fetch,
-            metrics,
-            None,
-            None,
-        );
-        ctrl.init_on_startup().unwrap();
-        assert_eq!(ctrl.mode(), EntryMode::Cold);
-
-        // 1. Auto-hot with live PID (current test process).
-        let my_pid = std::process::id();
-        ctrl.try_auto_hot(my_pid, true).unwrap();
-        assert_eq!(ctrl.mode(), EntryMode::Hot);
-        assert_eq!(ctrl.active_pid_count(), 1);
-
-        // 2. Write storm >= 48 MiB triggers retreat readiness.
-        dirty.record_hot_write_bytes(49 * 1024 * 1024);
-        assert!(ctrl.should_trigger_update_retreat());
-
-        // 3. Locked non-log .tmp must safely block retreat (stay Hot).
-        fs::write(sync_dir.join("patch.tmp"), b"temp").unwrap();
-        dirty.mark_dirty("patch.tmp");
-        let blocked = ctrl.try_update_retreat().unwrap();
-        assert!(matches!(
-            blocked,
-            EntrySwitchOutcome::DirtyBlocked { .. }
-        ));
-        assert_eq!(ctrl.mode(), EntryMode::Hot);
-        assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::None);
-
-        // 4. Clear .tmp, leave a small (< 5 MiB), quiescent, confirmed DeferredLocked companion
-        //    handle (deliberately non-.log extension `cef.lock`) + active PID -> retreat succeeds!
-        for (k, _, ts) in dirty.take_ready(Duration::ZERO, true) {
-            dirty.clear_if_unchanged(&k, ts);
-        }
-        fs::write(sync_dir.join("cef.lock"), b"resident lock").unwrap();
-        dirty.mark_dirty("cef.lock");
-        dirty.record_deferred_locked(&crate::writeback::DirtyTracker::normalize("cef.lock"));
-        thread::sleep(crate::writeback::RETREAT_QUIESCENT_MIN_IDLE + Duration::from_millis(30));
-        // Bypass the 15s backoff for unit test determinism.
-        {
-            let mut rm = ctrl.retreat_meta.lock().unwrap_or_else(|e| e.into_inner());
-            rm.backoff_until = None;
-        }
-        dirty.record_hot_write_bytes(50 * 1024 * 1024);
-        let retreated = ctrl.try_update_retreat().unwrap();
-        assert!(matches!(
-            retreated,
-            EntrySwitchOutcome::Switched { mode: EntryMode::Cold, changed: true, .. }
-        ));
-        assert_eq!(ctrl.mode(), EntryMode::Cold);
-        assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::ColdUpdating);
-        assert_eq!(ctrl.dirty_tracker.hot_write_window_bytes(), 0);
-
-        // 5. Path A: ColdStoreWatcher quiet for settle window with live PID -> auto-return Hot.
-        assert!(ctrl.poll_update_retreat_with_settle(Duration::ZERO));
-        assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::ReturningHot);
-        assert!(matches!(
-            ctrl.try_auto_return_hot().unwrap(),
-            EntrySwitchOutcome::Switched { mode: EntryMode::Hot, changed: true, .. }
-        ));
-        assert_eq!(ctrl.mode(), EntryMode::Hot);
-        assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::None);
-
-        // 6. Path B: Retreat again -> fast return on new process after quiet window.
-        dirty.record_hot_write_bytes(50 * 1024 * 1024);
-        assert!(matches!(
-            ctrl.try_update_retreat().unwrap(),
-            EntrySwitchOutcome::Switched { mode: EntryMode::Cold, changed: true, .. }
-        ));
-        assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::ColdUpdating);
-        assert!(ctrl.can_fast_return_hot_with_quiet(Duration::ZERO));
-        assert!(matches!(
-            ctrl.try_auto_return_hot().unwrap(),
-            EntrySwitchOutcome::Switched { mode: EntryMode::Hot, changed: true, .. }
-        ));
-        assert_eq!(ctrl.mode(), EntryMode::Hot);
-        assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::None);
-
-        // 7. Path C: Retreat again -> all tracked PIDs exit -> clear retreat state and stay Cold.
-        dirty.record_hot_write_bytes(50 * 1024 * 1024);
-        assert!(matches!(
-            ctrl.try_update_retreat().unwrap(),
-            EntrySwitchOutcome::Switched { mode: EntryMode::Cold, changed: true, .. }
-        ));
-        assert_eq!(ctrl.mode(), EntryMode::Cold);
-        {
-            let mut st = ctrl.arb.lock().unwrap_or_else(|e| e.into_inner());
-            st.active_pids.clear();
-        }
-        ctrl.poll_update_retreat_with_settle(Duration::ZERO);
-        assert_eq!(ctrl.mode(), EntryMode::Cold);
-        assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::None);
-
-        let _ = fs::remove_dir(&entry_dir);
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_phase12b_auto_passthrough_idle_activation_and_revoke() {
-        let base = std::env::temp_dir().join(format!(
-            "tidecache_phase12b_autopt_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let cold_dir = base.join("cold");
-        let sync_dir = base.join("sync");
-        let entry_dir = base.join("entry");
-        let state_file = base.join("auto_passthrough.json");
-        fs::create_dir_all(cold_dir.join("Logs\\Patch")).unwrap();
-        fs::create_dir_all(sync_dir.join("Logs\\Patch")).unwrap();
-        fs::write(cold_dir.join("Logs\\Patch\\chunk.bin"), b"cold_data").unwrap();
-
-        let dirty = crate::writeback::DirtyTracker::new();
-        let metrics = Arc::new(crate::metrics::RuntimeMetrics::new());
-        let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = crate::fetch_engine::FetchEngine::new(
-            cold_dir.clone(),
-            1,
-            0,
-            access,
-            rules,
-            tbw,
-            false,
-        );
-        let mut cfg = EntrySection::default();
-        cfg.auto_passthrough_threshold_mb = 1; // 1 MiB for test
-        let ctrl = EntryController::new_with_auto_passthrough_file(
-            entry_dir.clone(),
-            cold_dir.clone(),
-            sync_dir.clone(),
-            cfg,
-            Arc::clone(&dirty),
-            fetch,
-            metrics,
-            None,
-            None,
-            Some(state_file.clone()),
-        );
-        ctrl.init_on_startup().unwrap();
-
-        // Promote Logs/Patch via 2 MiB pure writeback (0 CFAPI reads, no core assets).
-        ctrl.auto_passthrough()
-            .record_writeback("Logs\\Patch\\chunk.bin", 2 * 1024 * 1024);
-        // Not yet activated until idle Hot -> Cold transition.
-        assert!(ctrl.auto_passthrough_dirs().is_empty());
-
-        // Simulate Hot -> idle Auto-Cold transition: activates NTFS Junction in sync_root.
-        set_junction_target(&entry_dir, &sync_dir).unwrap();
-        ctrl.mode.store(EntryMode::Hot as u8, Ordering::SeqCst);
-        let epoch = ctrl.arb.lock().unwrap().epoch;
-        let out = ctrl.try_auto_cold(epoch).unwrap();
-        assert!(matches!(out, EntrySwitchOutcome::Switched { mode: EntryMode::Cold, .. }));
-        assert_eq!(ctrl.auto_passthrough_dirs(), vec!["Logs\\Patch".to_string()]);
-        assert!(is_reparse_point(&sync_dir.join("Logs\\Patch")));
-        assert!(state_file.exists());
-
-        // Revoke via remove_auto_passthrough: removes junction shell, preserves cold_store files, excludes dir.
-        let removed = ctrl.remove_auto_passthrough("Logs/Patch").unwrap();
-        assert!(removed);
-        assert!(ctrl.auto_passthrough_dirs().is_empty());
-        assert!(!is_reparse_point(&sync_dir.join("Logs\\Patch")));
-        assert_eq!(
-            fs::read(cold_dir.join("Logs\\Patch\\chunk.bin")).unwrap(),
-            b"cold_data"
-        );
-
-        // Further writeback to excluded dir must never re-promote it.
-        ctrl.auto_passthrough()
-            .record_writeback("Logs\\Patch\\chunk2.bin", 10 * 1024 * 1024);
-        assert!(ctrl.auto_passthrough_dirs().is_empty());
-
-        let _ = fs::remove_dir(&entry_dir);
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_phase12_matrix_hardenings_new_pid_and_returning_cold_burst() {
-        let base = std::env::temp_dir().join(format!(
-            "tidecache_phase12_harden_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let cold_dir = base.join("cold");
-        let sync_dir = base.join("sync");
-        let entry_dir = base.join("entry");
-        fs::create_dir_all(&cold_dir).unwrap();
-        fs::create_dir_all(&sync_dir).unwrap();
-
-        let dirty = crate::writeback::DirtyTracker::new();
-        let metrics = Arc::new(crate::metrics::RuntimeMetrics::new());
-        let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fetch = crate::fetch_engine::FetchEngine::new(
-            cold_dir.clone(),
-            1,
-            0,
-            access,
-            rules,
-            tbw,
-            false,
-        );
-        let ctrl = EntryController::new(
-            entry_dir.clone(),
-            cold_dir.clone(),
-            sync_dir.clone(),
-            EntrySection::default(),
-            Arc::clone(&dirty),
-            fetch,
-            metrics,
-            None,
-            None,
-        );
-        ctrl.init_on_startup().unwrap();
-
-        // Hardening 1 (3B-During): new live PID added after pre_flush_pids snapshot aborts retreat.
-        let my_pid = std::process::id();
-        let empty_pre = HashSet::new();
-        assert!(!ctrl.retreat_aborted_by_new_activity(&empty_pre));
-        ctrl.try_auto_hot(my_pid, true).unwrap();
-        assert!(ctrl.retreat_aborted_by_new_activity(&empty_pre));
-        let mut same_pre = HashSet::new();
-        same_pre.insert(my_pid);
-        assert!(!ctrl.retreat_aborted_by_new_activity(&same_pre));
-
-        // Hardening 2 (2-During): fresh Cold write arriving after ReturningHot is queued aborts flip back to ColdUpdating.
-        dirty.record_hot_write_bytes(50 * 1024 * 1024);
-        assert!(matches!(
-            ctrl.try_update_retreat().unwrap(),
-            EntrySwitchOutcome::Switched { mode: EntryMode::Cold, changed: true, .. }
-        ));
-        assert!(ctrl.poll_update_retreat_with_settle(Duration::ZERO));
-        assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::ReturningHot);
-        ctrl.record_cold_events(vec![("patch\\late.pak".into(), false)], false);
-        let out = ctrl.try_auto_return_hot().unwrap();
-        assert!(matches!(out, EntrySwitchOutcome::AbortedByActivity { mode: EntryMode::Cold, .. }));
-        assert_eq!(ctrl.mode(), EntryMode::Cold);
-        assert_eq!(ctrl.update_retreat_state(), UpdateRetreatState::ColdUpdating);
-
-        let _ = fs::remove_dir(&entry_dir);
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_dogfood_probes_ping_pong_60s_and_retreat_io_profile() {
-        let base = std::env::temp_dir().join(format!(
-            "tidecache_probes_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let cold_dir = base.join("cold");
-        let sync_dir = base.join("sync");
-        let entry_dir = base.join("entry");
-        fs::create_dir_all(&cold_dir).unwrap();
-        fs::create_dir_all(&sync_dir).unwrap();
-        set_junction_target(&entry_dir, &sync_dir).unwrap();
-
-        let mut cfg = EntrySection::default();
-        cfg.default_mode = "hot".into();
-        cfg.smart_auto_hot = true;
-        cfg.retreat_write_mb = 48;
-        let dirty = DirtyTracker::new();
-        let access = Arc::new(crate::eviction::AccessTracker::new(0));
-        let rules = Arc::new(crate::rules::SharedRules::new(
-            crate::rules::RuleEngine::empty(),
-        ));
-        let tbw = Arc::new(crate::tbw::TbwBudget::new(0, None));
-        let fe = FetchEngine::new(
-            cold_dir.clone(),
-            1,
-            0,
-            access,
-            rules,
-            tbw,
-            false,
-        );
-        let metrics = Arc::new(RuntimeMetrics::new());
-        let ctrl = EntryController::new(
-            entry_dir.clone(),
-            cold_dir.clone(),
-            sync_dir.clone(),
-            cfg,
-            Arc::clone(&dirty),
-            fe,
-            metrics,
-            None,
-            None,
-        );
-        ctrl.mode.store(EntryMode::Hot as u8, Ordering::Release);
-        ctrl.track_pid(std::process::id());
-        assert_eq!(ctrl.ping_pong_60s_count(), 0);
-
-        // Simulate 10s CFAPI read + 50 MiB hot write -> Hot -> Cold retreat (not yet ping-pong)
-        dirty.record_cfapi_read_bytes(12 * 1024 * 1024);
-        dirty.record_hot_write_bytes(50 * 1024 * 1024);
-        assert!(matches!(
-            ctrl.try_update_retreat().unwrap(),
-            EntrySwitchOutcome::Switched { mode: EntryMode::Cold, changed: true, .. }
-        ));
-        assert_eq!(ctrl.ping_pong_60s_count(), 0);
-
-        // Return Cold -> Hot within 60s -> triggers 60s ping-pong probe counter
-        assert!(ctrl.poll_update_retreat_with_settle(Duration::ZERO));
-        assert!(matches!(
-            ctrl.try_auto_return_hot().unwrap(),
-            EntrySwitchOutcome::Switched { mode: EntryMode::Hot, changed: true, .. }
-        ));
-        assert_eq!(ctrl.ping_pong_60s_count(), 1);
-
-        let _ = fs::remove_dir(&entry_dir);
-        let _ = fs::remove_dir_all(&base);
-    }
 }

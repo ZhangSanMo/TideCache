@@ -16,6 +16,68 @@ use crate::ipc::{send_ipc_post_json, send_ipc_request, InstanceDiscovery, Status
 use crate::placeholder::{get_compressed_file_size, is_placeholder_in_sync, sync_placeholders};
 use crate::sync_root::{register_sync_root, unregister_sync_root};
 
+/// Hidden helper invoked by scenario tests to create a real top-level Win32 window (triggering
+/// `SetWinEventHook(EVENT_OBJECT_CREATE)`), hold it for `duration_ms`, and exit cleanly.
+pub fn run_test_gui_window(duration_ms: u64) -> Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+        RegisterClassW, ShowWindow, TranslateMessage, MSG, PM_REMOVE, SW_SHOWNOACTIVATE,
+        WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    };
+    use crate::sync_root::to_wide;
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe {
+        let hinst = GetModuleHandleW(None)?;
+        let cls = to_wide("TideCacheScenarioTestWnd");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: PCWSTR(cls.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let title = to_wide("TideCache Scenario Test Window");
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPEDWINDOW,
+            -2000,
+            -2000,
+            120,
+            80,
+            HWND::default(),
+            None,
+            hinst,
+            None,
+        )?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let start = Instant::now();
+        let mut msg = MSG::default();
+        while start.elapsed() < Duration::from_millis(duration_ms) {
+            while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+    Ok(())
+}
+
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
@@ -62,9 +124,7 @@ fn make_base_config(entry_dir: &Path, cold_dir: &Path, sync_dir: &Path) -> TideC
     cfg.entry.default_mode = "cold".to_string();
     cfg.entry.auto_hot_on_launch = true;
     cfg.entry.auto_cold_delay_secs = 2;
-    cfg.entry.ignore_exes = vec!["*updater*.exe".to_string()];
     cfg.entry.passthrough_dirs = Vec::new();
-    cfg.entry.use_usn_sync = false;
     cfg
 }
 
@@ -733,33 +793,24 @@ fn gate5_waf_and_ram_cache_gate(
 
     let app_logical_read_bytes = (seq_len + 4 * 4096) as u64;
     let logical_waf = snap.fetch_xfer_bytes as f64 / app_logical_read_bytes as f64;
-    let sparse_xfer = snap
-        .top_fetch_paths
-        .iter()
-        .find(|p| p.rel_path.eq_ignore_ascii_case("sparse_4k.bin"))
-        .map(|p| p.xfer_bytes)
-        .unwrap_or(0);
 
     if snap.fetch_errors != 0 {
         bail!("fetch_errors={} (expected 0)", snap.fetch_errors);
     }
-    if snap.fetch_waf > 1.50 || logical_waf > 1.50 {
+    if snap.fetch_waf > 1.05 || logical_waf > 1.50 {
         bail!(
-            "WAF regression: fetch_waf={:.2}x, logical_waf={:.2}x > 1.50x (app_read={} B, req={} B, xfer={} B, align_pad={} B, ra={} B)",
+            "WAF regression: fetch_waf={:.2}x (expected <=1.05x), logical_waf={:.2}x > 1.50x (app_read={} B, req={} B, xfer={} B)",
             snap.fetch_waf,
             logical_waf,
             app_logical_read_bytes,
             snap.fetch_req_bytes,
-            snap.fetch_xfer_bytes,
-            snap.fetch_align_pad_bytes,
-            snap.fetch_readahead_bytes
+            snap.fetch_xfer_bytes
         );
     }
-    if sparse_phys > 512 * 1024 || sparse_xfer > 256 * 1024 {
+    if sparse_phys > 512 * 1024 {
         bail!(
-            "5b sparse_4k.bin snowballed: phys={} B, xfer={} B on 1 MiB file (only 16 KiB read)",
-            sparse_phys,
-            sparse_xfer
+            "5b sparse_4k.bin snowballed: phys={} B on 1 MiB file (only 16 KiB read)",
+            sparse_phys
         );
     }
     if snap.ram_cache_hits == 0 {
@@ -770,8 +821,8 @@ fn gate5_waf_and_ram_cache_gate(
     }
 
     Ok(format!(
-        "waf={:.2}x, logical_waf={:.2}x (<=1.50x), sparse_phys={} B / xfer={} B, ram_hits={}, errors=0",
-        snap.fetch_waf, logical_waf, sparse_phys, sparse_xfer, snap.ram_cache_hits
+        "waf={:.2}x (<=1.05x), logical_waf={:.2}x (<=1.50x), sparse_phys={} B, ram_hits={}, errors=0",
+        snap.fetch_waf, logical_waf, sparse_phys, snap.ram_cache_hits
     ))
 }
 
@@ -891,8 +942,8 @@ fn gate6_truncate_and_zero_byte_lifecycle(
     Ok("6a Hot truncate 128K->4K->0B InSync; 6b hydrated Cold truncate 128K->4K aligned cleanly".to_string())
 }
 
-/// Gate 7: `use_usn_sync = true` alignment path + orphaned `.tidecache.tmp` isolation on restart.
-fn gate7_usn_sync_and_orphan_tmp_isolation(
+/// Gate 7: Cold-mode incremental watcher sync, offline reconcile, and orphaned `.tidecache.tmp` isolation.
+fn gate7_cold_incremental_sync_and_orphan_tmp(
     cold_dir: &Path,
     entry_dir: &Path,
     sync_dir: &Path,
@@ -900,14 +951,13 @@ fn gate7_usn_sync_and_orphan_tmp_isolation(
     prepare_fresh_sandbox(cold_dir, entry_dir, sync_dir)?;
     let base_data = pattern_bytes(32 * 1024, 0x91);
     let tmp_garbage = pattern_bytes(16 * 1024, 0xEE);
-    fs::write(cold_dir.join("usn_base.bin"), &base_data)?;
+    fs::write(cold_dir.join("sync_base.bin"), &base_data)?;
     // Simulate a crash-leftover .tidecache.tmp on cold_store
-    fs::write(cold_dir.join(".usn_base.bin.tidecache.tmp"), &tmp_garbage)?;
+    fs::write(cold_dir.join(".sync_base.bin.tidecache.tmp"), &tmp_garbage)?;
     sync_placeholders(cold_dir, sync_dir)?;
 
-    // Run 1: First Cold -> Hot (establishes USN cursor on disk & aligns, isolating orphan .tidecache.tmp)
-    let mut cfg1 = make_base_config(entry_dir, cold_dir, sync_dir);
-    cfg1.entry.use_usn_sync = true;
+    // Run 1: First Cold -> Hot isolates orphan .tidecache.tmp
+    let cfg1 = make_base_config(entry_dir, cold_dir, sync_dir);
     let (shutdown1, _ready1, disc1, handle1) = start_engine(cfg1)?;
 
     let (c1, b1) = switch_mode(&disc1, "manual_hot", false)?;
@@ -915,69 +965,38 @@ fn gate7_usn_sync_and_orphan_tmp_isolation(
         let _ = stop_engine(&shutdown1, handle1);
         bail!("7 first ManualHot failed: HTTP {} {}", c1, b1);
     }
-    let st1 = get_status(&disc1)?;
-    if sync_dir.join(".usn_base.bin.tidecache.tmp").exists() {
+    if sync_dir.join(".sync_base.bin.tidecache.tmp").exists() {
         let _ = stop_engine(&shutdown1, handle1);
         bail!("7b orphan .tidecache.tmp leaked into sync_root as a placeholder!");
     }
-    let read_base = fs::read(sync_dir.join("usn_base.bin"))?;
+    let read_base = fs::read(sync_dir.join("sync_base.bin"))?;
     if sha256_bytes(&read_base) != sha256_bytes(&base_data) {
         let _ = stop_engine(&shutdown1, handle1);
-        bail!("7b usn_base.bin corrupted by orphan .tidecache.tmp");
-    }
-    // Cleanly stop engine (returns to Cold) so Run 2 starts with `needs_startup_reconcile = true`
-    stop_engine(&shutdown1, handle1)?;
-
-    // Run 2: Restart with 0 HDD changes -> Cold -> Hot MUST enter `run_alignment_reconcile_locked`
-    //        and exercise the USN Journal check (fast-skipping full reconcile when elevated/USN active).
-    let mut cfg2 = make_base_config(entry_dir, cold_dir, sync_dir);
-    cfg2.entry.use_usn_sync = true;
-    let (shutdown2, _ready2, disc2, handle2) = start_engine(cfg2)?;
-    let (c2, b2) = switch_mode(&disc2, "manual_hot", false)?;
-    if c2 != 200 {
-        let _ = stop_engine(&shutdown2, handle2);
-        bail!("7 Run 2 ManualHot (USN fast-skip) failed: HTTP {} {}", c2, b2);
-    }
-    let st2 = get_status(&disc2)?;
-    if st1.entry_usn_checked_count == 0 || st2.entry_usn_checked_count == 0 {
-        let _ = stop_engine(&shutdown2, handle2);
-        bail!(
-            "7a USN Journal was NEVER queried (run1_checked={}, run2_checked={}) — check usn_state_file or admin elevation",
-            st1.entry_usn_checked_count,
-            st2.entry_usn_checked_count
-        );
-    }
-    if st2.entry_usn_fast_skip_count == 0 || st2.last_reconcile.is_some() {
-        let _ = stop_engine(&shutdown2, handle2);
-        bail!(
-            "7a USN fast-skip did NOT skip reconcile on 0-change restart (fast_skip={}, last_reconcile={:?})",
-            st2.entry_usn_fast_skip_count,
-            st2.last_reconcile
-        );
+        bail!("7b sync_base.bin corrupted by orphan .tidecache.tmp");
     }
 
     // Flip Cold -> modify & add on cold_store -> Hot (Cold-mode ReadDirectoryChangesW incremental path queue!)
-    let (c4, b4) = switch_mode(&disc2, "manual_cold", false)?;
+    let (c4, b4) = switch_mode(&disc1, "manual_cold", false)?;
     if c4 != 200 {
-        let _ = stop_engine(&shutdown2, handle2);
-        bail!("7 second ManualCold failed: HTTP {} {}", c4, b4);
+        let _ = stop_engine(&shutdown1, handle1);
+        bail!("7 ManualCold failed: HTTP {} {}", c4, b4);
     }
     let updated_data = pattern_bytes(48 * 1024, 0x92);
     let added_data = pattern_bytes(24 * 1024, 0x93);
-    fs::write(cold_dir.join("usn_base.bin"), &updated_data)?;
-    fs::write(cold_dir.join("usn_added.bin"), &added_data)?;
+    fs::write(cold_dir.join("sync_base.bin"), &updated_data)?;
+    fs::write(cold_dir.join("sync_added.bin"), &added_data)?;
     // Brief wait so ColdStoreWatcher delivers the ReadDirectoryChangesW events before Cold -> Hot
     thread::sleep(Duration::from_millis(250));
 
-    let (c5, b5) = switch_mode(&disc2, "manual_hot", false)?;
+    let (c5, b5) = switch_mode(&disc1, "manual_hot", false)?;
     if c5 != 200 {
-        let _ = stop_engine(&shutdown2, handle2);
+        let _ = stop_engine(&shutdown1, handle1);
         bail!("7 ManualHot (after Cold edits under watcher) failed: HTTP {} {}", c5, b5);
     }
-    let st3 = get_status(&disc2)?;
-    let read_upd = fs::read(sync_dir.join("usn_base.bin"))?;
-    let read_add = fs::read(sync_dir.join("usn_added.bin"))?;
-    stop_engine(&shutdown2, handle2)?;
+    let st3 = get_status(&disc1)?;
+    let read_upd = fs::read(sync_dir.join("sync_base.bin"))?;
+    let read_add = fs::read(sync_dir.join("sync_added.bin"))?;
+    stop_engine(&shutdown1, handle1)?;
 
     if st3.last_reconcile.is_none() || st3.entry_cold_incremental_count == 0 {
         bail!(
@@ -987,63 +1006,51 @@ fn gate7_usn_sync_and_orphan_tmp_isolation(
         );
     }
     if sha256_bytes(&read_upd) != sha256_bytes(&updated_data) {
-        bail!("7a Cold-mode incremental sync missed updated usn_base.bin");
+        bail!("7a Cold-mode incremental sync missed updated sync_base.bin");
     }
     if sha256_bytes(&read_add) != sha256_bytes(&added_data) {
-        bail!("7a Cold-mode incremental sync missed newly added usn_added.bin");
+        bail!("7a Cold-mode incremental sync missed newly added sync_added.bin");
     }
 
-    // Run 3: Offline modifications while TideCache is CLOSED (update + add + delete) ->
-    //        Restart MUST replay ONLY the changed paths via NTFS USN Journal incremental replay!
+    // Run 2: Offline modifications while TideCache is CLOSED (update + add + delete) ->
+    //        Restart MUST reconcile all changes before entering Hot.
     let offline_v3 = pattern_bytes(40 * 1024, 0x94);
     let offline_new = pattern_bytes(20 * 1024, 0x95);
-    fs::write(cold_dir.join("usn_base.bin"), &offline_v3)?;
-    fs::write(cold_dir.join("usn_offline.bin"), &offline_new)?;
-    fs::remove_file(cold_dir.join("usn_added.bin"))?;
+    fs::write(cold_dir.join("sync_base.bin"), &offline_v3)?;
+    fs::write(cold_dir.join("sync_offline.bin"), &offline_new)?;
+    fs::remove_file(cold_dir.join("sync_added.bin"))?;
 
-    let mut cfg3 = make_base_config(entry_dir, cold_dir, sync_dir);
-    cfg3.entry.use_usn_sync = true;
-    let (shutdown3, _ready3, disc3, handle3) = start_engine(cfg3)?;
-    let (c6, b6) = switch_mode(&disc3, "manual_hot", false)?;
+    let cfg2 = make_base_config(entry_dir, cold_dir, sync_dir);
+    let (shutdown2, _ready2, disc2, handle2) = start_engine(cfg2)?;
+    let (c6, b6) = switch_mode(&disc2, "manual_hot", false)?;
     if c6 != 200 {
-        let _ = stop_engine(&shutdown3, handle3);
-        bail!("7 Run 3 ManualHot (USN offline incremental) failed: HTTP {} {}", c6, b6);
+        let _ = stop_engine(&shutdown2, handle2);
+        bail!("7 Run 2 ManualHot (offline reconcile) failed: HTTP {} {}", c6, b6);
     }
-    let st4 = get_status(&disc3)?;
-    let read_v3 = fs::read(sync_dir.join("usn_base.bin"))?;
-    let read_off = fs::read(sync_dir.join("usn_offline.bin"))?;
-    let deleted_gone = !sync_dir.join("usn_added.bin").exists();
-    stop_engine(&shutdown3, handle3)?;
+    let read_v3 = fs::read(sync_dir.join("sync_base.bin"))?;
+    let read_off = fs::read(sync_dir.join("sync_offline.bin"))?;
+    let deleted_gone = !sync_dir.join("sync_added.bin").exists();
+    stop_engine(&shutdown2, handle2)?;
 
-    if st4.entry_usn_incremental_count == 0 {
-        bail!(
-            "7a USN offline incremental replay did NOT run (usn_checked={}, usn_incr={}, fast_skip={})",
-            st4.entry_usn_checked_count,
-            st4.entry_usn_incremental_count,
-            st4.entry_usn_fast_skip_count
-        );
-    }
     if sha256_bytes(&read_v3) != sha256_bytes(&offline_v3) {
-        bail!("7a USN offline incremental replay missed updated usn_base.bin");
+        bail!("7a offline reconcile missed updated sync_base.bin");
     }
     if sha256_bytes(&read_off) != sha256_bytes(&offline_new) {
-        bail!("7a USN offline incremental replay missed newly added usn_offline.bin");
+        bail!("7a offline reconcile missed newly added sync_offline.bin");
     }
     if !deleted_gone {
-        bail!("7a USN offline incremental replay missed deleted usn_added.bin");
+        bail!("7a offline reconcile missed deleted sync_added.bin");
     }
 
     Ok(format!(
-        "7a USN verified (fast_skip={}, usn_incr={}, cold_incr={}); 7b orphan .tidecache.tmp isolated",
-        st2.entry_usn_fast_skip_count,
-        st4.entry_usn_incremental_count,
+        "7a cold_incr={} & offline reconcile verified; 7b orphan .tidecache.tmp isolated",
         st3.entry_cold_incremental_count
     ))
 }
 
-/// Gate 8: Real small-VHDX `disk_guard` low-space emergency breaking through TBW Hard freeze,
-/// `max_cache_mb`, and `min_residency_secs`, while strictly protecting `[pin]` and dirty files.
-fn gate8_vhdx_disk_guard_breaks_tbw_hard(
+/// Gate 8: Real small-VHDX `disk_guard` low-space emergency breaking through
+/// `max_cache_mb` and `min_residency_secs`, while strictly protecting dirty files.
+fn gate8_vhdx_disk_guard_protects_dirty(
     cold_dir: &Path,
     entry_dir: &Path,
     vhdx_sync_dir: &Path,
@@ -1065,45 +1072,31 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
         );
     }
 
-    // Use 3 x 2 MiB files (6 MiB total -> disk_guard target low_bytes = 3 MiB).
-    // Hydrate `pinned.pin` and `dirty_edit.bin` FIRST (oldest last_access!) and `normal_a.bin` LAST:
-    // even after evicting `normal_a.bin` (2 MiB), remaining physical = 4 MiB > 3 MiB, so eviction
-    // MUST explicitly confront and skip both `[pin]` and `dirty` rather than stopping early!
+    // Use 2 x 2 MiB files (4 MiB total -> disk_guard target low_bytes = 2 MiB).
+    // Hydrate `dirty_edit.bin` FIRST (oldest last_access!) and `normal_a.bin` LAST:
+    // eviction MUST explicitly skip `dirty_edit.bin` and reclaim `normal_a.bin`.
     let sz = 2 * 1024 * 1024usize;
-    let data_pin = pattern_bytes(sz, 0xA3);
     let data_dirty = pattern_bytes(sz, 0xA4);
     let data_a = pattern_bytes(sz, 0xA1);
-    fs::write(cold_dir.join("pinned.pin"), &data_pin)?;
     fs::write(cold_dir.join("dirty_edit.bin"), &data_dirty)?;
     fs::write(cold_dir.join("normal_a.bin"), &data_a)?;
     sync_placeholders(cold_dir, vhdx_sync_dir)?;
 
-    let rules_path = cold_dir
-        .parent()
-        .unwrap_or(cold_dir)
-        .join("gate8_rules.toml");
-    fs::write(&rules_path, "[pin]\nextensions = [\".pin\"]\n")?;
-
     let mut cfg = make_base_config(entry_dir, cold_dir, vhdx_sync_dir);
-    cfg.mount.rules_file = Some(rules_path.clone());
-    cfg.cache.max_cache_mb = 500; // Way above 6 MiB so normal watermark NEVER triggers
+    cfg.cache.max_cache_mb = 500; // Way above 4 MiB so normal watermark NEVER triggers
     cfg.cache.high_watermark = 85;
     cfg.cache.low_watermark = 50;
     cfg.cache.min_residency_secs = 3600; // 1h residency lock
-    cfg.tbw.daily_budget_mb = 1; // 1 MiB budget -> hydrating 6 MiB enters TBW Hard freeze!
     cfg.writeback.debounce_ms = 60_000; // Keep dirty_edit.bin dirty during eviction check
 
     let (shutdown, _ready, disc, handle) = start_engine(cfg)?;
     let (c_hot, b_hot) = switch_mode(&disc, "manual_hot", false)?;
     if c_hot != 200 {
         let _ = stop_engine(&shutdown, handle);
-        let _ = fs::remove_file(&rules_path);
         bail!("ManualHot failed: HTTP {} {}", c_hot, b_hot);
     }
 
-    // Hydrate pinned & dirty FIRST (oldest last_access), normal_a LAST -> triggers TBW Hard freeze
-    let _ = fs::read(vhdx_sync_dir.join("pinned.pin"))?;
-    thread::sleep(Duration::from_millis(30));
+    // Hydrate dirty FIRST (oldest last_access), normal_a LAST
     let _ = fs::read(vhdx_sync_dir.join("dirty_edit.bin"))?;
     thread::sleep(Duration::from_millis(30));
     let _ = fs::read(vhdx_sync_dir.join("normal_a.bin"))?;
@@ -1119,16 +1112,10 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     }
     thread::sleep(Duration::from_millis(250));
 
-    let st_hard = get_status(&disc)?;
+    let st_pre = get_status(&disc)?;
     let dirty_is_unsync = !is_placeholder_in_sync(&vhdx_sync_dir.join("dirty_edit.bin")).unwrap_or(true);
-    if st_hard.tbw_level != "hard" {
+    if st_pre.dirty_pending == 0 && !dirty_is_unsync {
         let _ = stop_engine(&shutdown, handle);
-        let _ = fs::remove_file(&rules_path);
-        bail!("expected tbw_level == hard, got {}", st_hard.tbw_level);
-    }
-    if st_hard.dirty_pending == 0 && !dirty_is_unsync {
-        let _ = stop_engine(&shutdown, handle);
-        let _ = fs::remove_file(&rules_path);
         bail!("Gate 8 precondition failed: dirty_edit.bin is neither dirty_pending nor NOT_IN_SYNC");
     }
 
@@ -1136,14 +1123,12 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     let (ce1, be1) = send_ipc_request(&disc, "POST", "/api/actions/evict")?;
     if ce1 != 200 && ce1 != 202 {
         let _ = stop_engine(&shutdown, handle);
-        let _ = fs::remove_file(&rules_path);
         bail!("first evict returned HTTP {} {}", ce1, be1);
     }
     thread::sleep(Duration::from_millis(600));
     let phys_a_before = get_compressed_file_size(&vhdx_sync_dir.join("normal_a.bin"))?;
     if phys_a_before < sz as u64 {
         let _ = stop_engine(&shutdown, handle);
-        let _ = fs::remove_file(&rules_path);
         bail!(
             "premature eviction while VHDX had plenty of free space (free={} MiB, a={})",
             free_init / (1024 * 1024),
@@ -1170,16 +1155,14 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     if !crit {
         let _ = fs::remove_file(&balloon_path);
         let _ = stop_engine(&shutdown, handle);
-        let _ = fs::remove_file(&rules_path);
         bail!("balloon fill did not reach is_volume_critically_low == true");
     }
 
-    // Step 3: Trigger evict -> disk_guard MUST break through TBW Hard + max_cache_mb + min_residency
+    // Step 3: Trigger evict -> disk_guard MUST break through max_cache_mb + min_residency
     let (ce2, be2) = send_ipc_request(&disc, "POST", "/api/actions/evict")?;
     if ce2 != 200 && ce2 != 202 {
         let _ = fs::remove_file(&balloon_path);
         let _ = stop_engine(&shutdown, handle);
-        let _ = fs::remove_file(&rules_path);
         bail!("emergency evict returned HTTP {} {}", ce2, be2);
     }
     let dl = Instant::now() + Duration::from_secs(5);
@@ -1188,7 +1171,6 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
         thread::sleep(Duration::from_millis(100));
         phys_a_after = get_compressed_file_size(&vhdx_sync_dir.join("normal_a.bin"))?;
     }
-    let phys_pin_after = get_compressed_file_size(&vhdx_sync_dir.join("pinned.pin"))?;
     let phys_dirty_after = get_compressed_file_size(&vhdx_sync_dir.join("dirty_edit.bin"))?;
 
     // Release balloon space and verify evicted normal file re-hydrates byte-exact
@@ -1200,18 +1182,14 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     };
 
     stop_engine(&shutdown, handle)?;
-    let _ = fs::remove_file(&rules_path);
     let _ = unregister_sync_root(vhdx_sync_dir);
     let _ = fs::remove_dir_all(vhdx_sync_dir);
 
     if phys_a_after > 0 {
         bail!(
-            "disk_guard failed to break TBW Hard freeze (normal_a={})",
+            "disk_guard failed to reclaim clean file under <5% free space (normal_a={})",
             phys_a_after
         );
-    }
-    if phys_pin_after < sz as u64 {
-        bail!("disk_guard violated [pin] immunity (pinned.pin phys={})", phys_pin_after);
     }
     if phys_dirty_after < sz as u64 {
         bail!("disk_guard violated dirty immunity (dirty_edit.bin phys={})", phys_dirty_after);
@@ -1221,9 +1199,8 @@ fn gate8_vhdx_disk_guard_breaks_tbw_hard(
     }
 
     Ok(format!(
-        "VHDX {} MiB <5% broke TBW Hard (normal_a=0 B); oldest pinned={} B & dirty={} B actively protected; re-hydration SHA OK",
+        "VHDX {} MiB <5% disk_guard reclaimed normal_a=0 B; oldest dirty={} B actively protected; re-hydration SHA OK",
         total_now / (1024 * 1024),
-        phys_pin_after,
         phys_dirty_after
     ))
 }
@@ -1397,184 +1374,174 @@ enable_file_logging = false
     Ok("hard-kill in Hot mode: new + existing dirty rescued SHA-256 exact, Hot->Cold self-healed, post-reconcile .tmp isolated".to_string())
 }
 
-/// Gate 10: Phase 12 Smart Auto-Switch, Safe Update Retreat (locked .tmp guard + small .log tolerance),
-/// Path A Auto-Return Hot, and Phase 12B Auto-Passthrough Junction activation + one-click revoke.
-fn gate10_phase12_smart_auto_switch(
+/// Gate 10: Consolidated Phase 11 core checks — 4-thread concurrent reads across 20 atomic
+/// Cold<->Hot flips, dirty-drain 409->200 gate, and ManualCold/Auto/ManualHot policy arbitration.
+fn gate10_concurrent_flips_dirty_drain_and_policy_arbitration(
     cold_dir: &Path,
     entry_dir: &Path,
     sync_dir: &Path,
 ) -> Result<String> {
     prepare_fresh_sandbox(cold_dir, entry_dir, sync_dir)?;
-    fs::create_dir_all(cold_dir.join("Logs\\Patch"))?;
-    fs::write(cold_dir.join("base.txt"), b"phase12_gate10")?;
-    register_sync_root(sync_dir)?;
+    let shared_data = pattern_bytes(128 * 1024, 0x71);
+    let shared_sha = sha256_bytes(&shared_data);
+    fs::write(cold_dir.join("shared.bin"), &shared_data)?;
+    let drain_init = pattern_bytes(32 * 1024, 0x72);
+    fs::write(cold_dir.join("drain_test.bin"), &drain_init)?;
+    let current_exe = std::env::current_exe()?;
+    fs::copy(&current_exe, cold_dir.join("fake_game.exe"))?;
+    sync_placeholders(cold_dir, sync_dir)?;
 
-    let mut cfg = make_base_config(entry_dir, cold_dir, sync_dir);
-    cfg.entry.smart_auto_hot = true;
-    cfg.entry.retreat_write_mb = 4;
-    cfg.entry.auto_passthrough_threshold_mb = 4;
-    cfg.entry.auto_cold_delay_secs = 2;
-
+    let cfg = make_base_config(entry_dir, cold_dir, sync_dir);
     let (shutdown, _ready, disc, handle) = start_engine(cfg)?;
-    let res: Result<String> = (|| {
-        let s0 = get_status(&disc)?;
-        if s0.entry_mode != "cold" || !s0.smart_auto_hot {
-            bail!(
-                "expected initial cold + smart_auto_hot=true, got mode={} smart={}",
-                s0.entry_mode,
-                s0.smart_auto_hot
-            );
-        }
 
-        // 1. Track current PID & Auto-Hot.
-        let pid = std::process::id();
-        let (c_trk, b_trk) = send_ipc_request(
-            &disc,
-            "POST",
-            &format!("/api/actions/track-pid?pid={}&auto_hot=true", pid),
-        )?;
-        if c_trk != 200 {
-            bail!("track-pid failed HTTP {}: {}", c_trk, b_trk);
-        }
-        let s1 = get_status(&disc)?;
-        if s1.entry_mode != "hot" {
-            bail!("expected hot after track-pid auto_hot, got {}", s1.entry_mode);
-        }
-
-        // 2. Exclusive-locked large (>= 5 MiB) patch.tmp blocks Update Retreat even under a 5 MiB write burst.
-        let mut tmp_handle = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .share_mode(0)
-            .open(entry_dir.join("patch.tmp"))
-            .context("open patch.tmp")?;
-        tmp_handle
-            .write_all(&pattern_bytes(6 * 1024 * 1024, 0x5C))
-            .context("write 6 MiB to locked patch.tmp")?;
-        tmp_handle.flush().context("flush patch.tmp")?;
-        fs::create_dir_all(entry_dir.join("Logs\\Patch"))
-            .context("create_dir_all Logs\\Patch in entry")?;
-        let chunk1 = pattern_bytes(5 * 1024 * 1024, 0x3A);
-        let chunk1_hash = sha256_bytes(&chunk1);
-        fs::write(entry_dir.join("Logs\\Patch\\chunk1.bin"), &chunk1)
-            .context("write chunk1.bin")?;
-        // Wait past the 3.5s retreat drain timeout + poll interval so try_update_retreat
-        // genuinely hits BlockedByLockedNonLog and enters its 15s retry backoff.
-        thread::sleep(Duration::from_millis(5000));
-        let s_blk = get_status(&disc)?;
-        if s_blk.entry_mode != "hot" || !s_blk.update_retreat_state.is_empty() {
-            bail!(
-                "expected locked patch.tmp to block Update Retreat, but mode={} retreat={}",
-                s_blk.entry_mode,
-                s_blk.update_retreat_state
-            );
-        }
-        drop(tmp_handle);
-
-        // 3. Keep an exclusive-locked small (< 5 MiB) .log open; after the 15s backoff expires,
-        //    a fresh 5 MiB burst triggers safe Update Retreat -> ColdUpdating!
-        let log_handle = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .share_mode(0)
-            .open(entry_dir.join("launcher.log"))
-            .context("open launcher.log")?;
-        // Wait for the 15s backoff from the blocked retreat to clear, then emit a fresh 5 MiB burst.
-        thread::sleep(Duration::from_secs(16));
-        let chunk2 = pattern_bytes(5 * 1024 * 1024, 0x7C);
-        let chunk2_hash = sha256_bytes(&chunk2);
-        fs::write(entry_dir.join("Logs\\Patch\\chunk2.bin"), &chunk2)
-            .context("write chunk2.bin")?;
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let mut retreated = false;
-        while Instant::now() < deadline {
-            let st = get_status(&disc)?;
-            if st.entry_mode == "cold" && st.update_retreat_state == "cold_updating" {
-                retreated = true;
-                break;
+    // 10a: 4-thread concurrent reads across 20 atomic Cold <-> Hot flips (0 errors)
+    let stop_readers = Arc::new(AtomicBool::new(false));
+    let read_errors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let read_ok = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let stop = Arc::clone(&stop_readers);
+        let errs = Arc::clone(&read_errors);
+        let oks = Arc::clone(&read_ok);
+        let p = entry_dir.join("shared.bin");
+        workers.push(thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match fs::read(&p) {
+                    Ok(buf) if sha256_bytes(&buf) == shared_sha => {
+                        oks.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {
+                        errs.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
             }
-            thread::sleep(Duration::from_millis(400));
-        }
-        if !retreated {
-            let st = get_status(&disc)?;
-            bail!(
-                "Update Retreat did not enter cold_updating (mode={}, retreat={}, dirty={})",
-                st.entry_mode,
-                st.update_retreat_state,
-                st.dirty_pending
-            );
-        }
-        drop(log_handle);
-        if sha256_file(&cold_dir.join("Logs\\Patch\\chunk1.bin"))
-            .context("sha256 cold chunk1.bin")? != chunk1_hash
-            || sha256_file(&cold_dir.join("Logs\\Patch\\chunk2.bin"))
-                .context("sha256 cold chunk2.bin")? != chunk2_hash
-        {
-            bail!("cold_store SHA-256 mismatch after Update Retreat flush");
-        }
+        }));
+    }
 
-        // 4. Path A: Cold quiet 8s with live tracked PID -> automatic return Hot.
-        let ret_deadline = Instant::now() + Duration::from_secs(16);
-        let mut returned_hot = false;
-        while Instant::now() < ret_deadline {
-            let st = get_status(&disc)?;
-            if st.entry_mode == "hot" && st.update_retreat_state.is_empty() {
-                returned_hot = true;
-                break;
+    for i in 0..20 {
+        let target = if i % 2 == 0 { "manual_hot" } else { "manual_cold" };
+        let (code, body) = switch_mode(&disc, target, false)?;
+        if code != 200 {
+            stop_readers.store(true, Ordering::Relaxed);
+            for w in workers {
+                let _ = w.join();
             }
-            thread::sleep(Duration::from_millis(400));
+            let _ = stop_engine(&shutdown, handle);
+            bail!("10a flip {} ({}) failed: HTTP {} {}", i, target, code, body);
         }
-        if !returned_hot {
-            let st = get_status(&disc)?;
-            bail!(
-                "Path A auto-return Hot did not complete (mode={}, retreat={})",
-                st.entry_mode,
-                st.update_retreat_state
-            );
-        }
+    }
+    stop_readers.store(true, Ordering::Relaxed);
+    for w in workers {
+        let _ = w.join();
+    }
+    let errs = read_errors.load(Ordering::Relaxed);
+    let oks = read_ok.load(Ordering::Relaxed);
+    if errs > 0 || oks == 0 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("10a concurrent reads across 20 flips failed: ok={}, errors={}", oks, errs);
+    }
 
-        // 5. Phase 12B: Cold transition activates Logs\Patch NTFS Junction, then one-click revoke removes it safely.
-        let (c_mc, b_mc) = send_ipc_request(&disc, "POST", "/api/actions/set-mode?policy=manual_cold&force=true")?;
-        if c_mc != 200 {
-            bail!("manual_cold failed HTTP {}: {}", c_mc, b_mc);
-        }
-        let s_cold = get_status(&disc)?;
-        if !s_cold.auto_passthrough_dirs.iter().any(|d| d.eq_ignore_ascii_case("Logs\\Patch")) {
-            bail!(
-                "expected Logs\\Patch in auto_passthrough_dirs, got {:?}",
-                s_cold.auto_passthrough_dirs
-            );
-        }
-        if !crate::entry::is_reparse_point(&sync_dir.join("Logs\\Patch")) {
-            bail!("sync_dir\\Logs\\Patch is not an NTFS Junction reparse point");
-        }
-        let (c_rev, b_rev) = send_ipc_post_json(
-            &disc,
-            "/api/actions/remove-auto-passthrough",
-            r#"{"dir":"Logs\\Patch"}"#,
-        )?;
-        if c_rev != 200 {
-            bail!("remove-auto-passthrough failed HTTP {}: {}", c_rev, b_rev);
-        }
-        let s_rev = get_status(&disc)?;
-        if !s_rev.auto_passthrough_dirs.is_empty() {
-            bail!("auto_passthrough_dirs not empty after revoke: {:?}", s_rev.auto_passthrough_dirs);
-        }
-        if crate::entry::is_reparse_point(&sync_dir.join("Logs\\Patch")) {
-            bail!("sync_dir\\Logs\\Patch still a reparse point after revoke");
-        }
-        if sha256_file(&cold_dir.join("Logs\\Patch\\chunk1.bin"))? != chunk1_hash {
-            bail!("cold_store file damaged after auto-passthrough revoke");
-        }
+    // 10b: Dirty-drain gate — exclusive-locked dirty file blocks Hot->Cold (409), unlocks -> 200 & flushed
+    let (ch, bh) = switch_mode(&disc, "manual_hot", false)?;
+    if ch != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("10b ManualHot failed: HTTP {} {}", ch, bh);
+    }
+    let drain_new = pattern_bytes(32 * 1024, 0x79);
+    {
+        let mut locked = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(entry_dir.join("drain_test.bin"))?;
+        locked.seek(SeekFrom::Start(0))?;
+        locked.write_all(&drain_new)?;
+        locked.flush()?;
+        thread::sleep(Duration::from_millis(150));
 
-        Ok("locked .tmp blocked retreat -> small .log tolerated & retreated to cold_updating (SHA-256 exact) -> Path A returned Hot -> Logs\\Patch auto-passthrough Junction activated & one-click revoked cleanly".to_string())
-    })();
+        let (c_blk, b_blk) = switch_mode(&disc, "manual_cold", false)?;
+        if c_blk != 409 {
+            drop(locked);
+            let _ = stop_engine(&shutdown, handle);
+            bail!("10b expected 409 Conflict while dirty file exclusively locked, got HTTP {} {}", c_blk, b_blk);
+        }
+    }
+    let (c_ok, b_ok) = switch_mode(&disc, "manual_cold", false)?;
+    if c_ok != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("10b ManualCold after unlock failed: HTTP {} {}", c_ok, b_ok);
+    }
+    let cold_flushed = fs::read(cold_dir.join("drain_test.bin"))?;
+    if sha256_bytes(&cold_flushed) != sha256_bytes(&drain_new) {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("10b cold_store/drain_test.bin did not receive byte-exact flushed bytes");
+    }
 
-    let _ = stop_engine(&shutdown, handle);
-    let _ = unregister_sync_root(sync_dir);
-    res
+    // 10c: Policy arbitration — ManualCold blocks auto-hot; Auto triggers hot & returns cold; ManualHot resists auto-cold
+    let mut blocked_game = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "1200"])
+        .spawn()?;
+    thread::sleep(Duration::from_millis(700));
+    let st_mc = get_status(&disc)?;
+    let _ = blocked_game.wait();
+    if st_mc.entry_mode != "cold" {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("10c ManualCold failed to block auto-hot (mode={})", st_mc.entry_mode);
+    }
+
+    let (ca, ba) = switch_mode(&disc, "auto", false)?;
+    if ca != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("10c switch to auto failed: HTTP {} {}", ca, ba);
+    }
+    let mut auto_game = std::process::Command::new(entry_dir.join("fake_game.exe"))
+        .args(["test-gui-window", "--duration-ms", "1200"])
+        .spawn()?;
+    let hot_dl = Instant::now() + Duration::from_secs(3);
+    let mut saw_hot = false;
+    while Instant::now() < hot_dl {
+        if get_status(&disc)?.entry_mode == "hot" {
+            saw_hot = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    let _ = auto_game.wait();
+    if !saw_hot {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("10c Auto policy did not switch to Hot on GUI launch");
+    }
+    let cold_dl = Instant::now() + Duration::from_secs(6);
+    let mut saw_auto_cold = false;
+    while Instant::now() < cold_dl {
+        if get_status(&disc)?.entry_mode == "cold" {
+            saw_auto_cold = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if !saw_auto_cold {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("10c Auto policy did not return to Cold after exit cooldown");
+    }
+
+    let (cmh, bmh) = switch_mode(&disc, "manual_hot", false)?;
+    if cmh != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("10c ManualHot failed: HTTP {} {}", cmh, bmh);
+    }
+    thread::sleep(Duration::from_millis(2600));
+    let st_mh = get_status(&disc)?;
+    stop_engine(&shutdown, handle)?;
+    if st_mh.entry_mode != "hot" {
+        bail!("10c ManualHot failed to resist auto-cold after cooldown (mode={})", st_mh.entry_mode);
+    }
+
+    Ok(format!(
+        "10a 20 flips/{} concurrent reads 0 err; 10b dirty-drain 409->200 flushed; 10c ManualCold/Auto/ManualHot arbitration OK",
+        oks
+    ))
 }
 
 pub fn run_scenario_test(
@@ -1606,9 +1573,9 @@ pub fn run_scenario_test(
         (4, "Phase 11 Foolproofing (force=true + ExternalDrift)", gate4_foolproofing_force_and_drift),
         (5, "WAF <= 1.5x & RamReadCache Regression Gate", gate5_waf_and_ram_cache_gate),
         (6, "File Truncate (128K->4K->0B) & Cold Truncate", gate6_truncate_and_zero_byte_lifecycle),
-        (7, "USN Sync Alignment & Orphan .tidecache.tmp Isolation", gate7_usn_sync_and_orphan_tmp_isolation),
+        (7, "Cold Incremental Sync, Offline Reconcile & Orphan .tidecache.tmp Isolation", gate7_cold_incremental_sync_and_orphan_tmp),
         (9, "Hard-Kill (TerminateProcess) Hot+Dirty+Tmp Crash Recovery", gate9_hard_kill_hot_dirty_and_tmp_recovery),
-        (10, "Phase 12 Smart Auto-Switch, Update Retreat & Auto-Passthrough", gate10_phase12_smart_auto_switch),
+        (10, "Concurrent Flips, Dirty-Drain Gate & Policy Arbitration", gate10_concurrent_flips_dirty_drain_and_policy_arbitration),
     ];
 
     let mut passed = 0usize;
@@ -1646,13 +1613,13 @@ pub fn run_scenario_test(
         }
     }
 
-    // Gate 8: VHDX disk_guard low-space emergency breaking TBW Hard freeze
+    // Gate 8: VHDX disk_guard low-space emergency preserving dirty files
     if gate_filter.is_none() || gate_filter == Some(8) {
-        let name = "VHDX disk_guard Low-Space Breaks TBW Hard Freeze";
+        let name = "VHDX disk_guard Low-Space Reclamation Preserving Dirty Files";
         println!("\n[Scenario Gate 8] {}...", name);
         if let Some(vhdx_dir) = vhdx_sync_root {
             let t0 = Instant::now();
-            match gate8_vhdx_disk_guard_breaks_tbw_hard(&cold_dir, &entry_dir, vhdx_dir) {
+            match gate8_vhdx_disk_guard_protects_dirty(&cold_dir, &entry_dir, vhdx_dir) {
                 Ok(detail) => {
                     passed += 1;
                     println!(

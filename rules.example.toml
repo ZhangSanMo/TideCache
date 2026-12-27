@@ -1,7 +1,0 @@
-# TideCache Cache Policy Rules (Example)
-# Paths are relative to the Sync Root (case-insensitive, "/" or "\", supports glob *, **, ?).
-
-[pin]
-# Keep small configs, saves, shader caches, and executables hot on SSD (never evicted)
-extensions = [".ini", ".cfg", ".json", ".toml", ".sav", ".save", ".exe", ".dll", ".dxbc", ".pso"]
-paths = ["config/", "saves/", "shaders/"]

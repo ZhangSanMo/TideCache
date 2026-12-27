@@ -1,4 +1,3 @@
-pub mod auto_passthrough;
 pub mod bench;
 pub mod callback;
 pub mod config;
@@ -10,20 +9,11 @@ pub mod ipc;
 #[macro_use]
 pub mod logging;
 pub mod metrics;
-pub mod phase1_test;
-pub mod phase2_test;
-pub mod phase4_test;
-pub mod phase5_test;
-pub mod phase6_test;
-pub mod phase7_test;
-pub mod phase8_test;
-pub mod phase11_test;
 pub mod placeholder;
-pub mod poc;
 pub mod reconcile;
-pub mod rules;
 pub mod scenario_test;
 pub mod sync_root;
 pub mod tbw;
 pub mod tray;
+pub mod write_alert;
 pub mod writeback;

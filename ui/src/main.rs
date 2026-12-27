@@ -264,7 +264,7 @@ const ACCENT_GREEN: Color = Color::from_rgb(0.098, 0.529, 0.329); // #198754
 const ACCENT_AMBER: Color = Color::from_rgb(0.753, 0.427, 0.0); // #C06D00
 const ACCENT_RED: Color = Color::from_rgb(0.788, 0.165, 0.165); // #C92A2A
 const ACCENT_BLUE: Color = Color::from_rgb(0.098, 0.443, 0.761); // #1971C2
-const GRID_LINE: Color = Color::from_rgb(0.902, 0.925, 0.953); // #E6ECF3
+
 
 fn app_bg_style(_theme: &Theme) -> container::Style {
     container::Style {
@@ -317,12 +317,6 @@ struct InstanceDiscovery {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
-struct RulesSummary {
-    pin_extensions: Vec<String>,
-    pin_paths: Vec<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 struct StatusSnapshot {
     pid: u32,
@@ -339,11 +333,10 @@ struct StatusSnapshot {
     last_scan_ts_ms: u64,
     fetch_requests: u64,
     fetch_aligned: u64,
-    fetch_seq_coalesced: u64,
     fetch_req_bytes: u64,
     fetch_xfer_bytes: u64,
     fetch_waf: f64,
-    fetch_dedup: u64,
+    ram_cache_hits: u64,
     fetch_cancel_saved: u64,
     fetch_errors: u64,
     fetch_cancels: u64,
@@ -354,27 +347,16 @@ struct StatusSnapshot {
     dirty_pending: usize,
     tbw_today_bytes: u64,
     tbw_session_bytes: u64,
-    tbw_daily_limit_bytes: u64,
-    tbw_level: String,
     ghost_hits: u64,
     rehydration_churn: u64,
     reconcile_running: bool,
     evict_running: bool,
-    rules: RulesSummary,
-    #[serde(default)]
-    rules_file: Option<String>,
-    #[serde(default)]
-    rules_reload_seq: u64,
-    #[serde(default)]
-    last_rules_reload_error: Option<String>,
     #[serde(default)]
     config_file: Option<String>,
     #[serde(default)]
     can_restart: bool,
     #[serde(default)]
     log_level: String,
-    #[serde(default)]
-    profile: String,
     #[serde(default)]
     entry_path: String,
     #[serde(default)]
@@ -398,11 +380,7 @@ struct StatusSnapshot {
     #[serde(default)]
     entry_blocked_items: Vec<String>,
     #[serde(default)]
-    smart_auto_hot: bool,
-    #[serde(default)]
-    update_retreat_state: String,
-    #[serde(default)]
-    auto_passthrough_dirs: Vec<String>,
+    write_alert: Option<WriteAlertInfo>,
     #[serde(default)]
     cold_penetration_active: bool,
     #[serde(default)]
@@ -415,6 +393,18 @@ struct StatusSnapshot {
     cold_penetration_pid: Option<u32>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+struct WriteAlertInfo {
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    dir: String,
+    #[serde(default)]
+    current_bytes: u64,
+    #[serde(default)]
+    baseline_bytes: u64,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 struct LogEntryDto {
     seq: u64,
@@ -424,115 +414,6 @@ struct LogEntryDto {
     message: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-struct TimeSeriesPoint {
-    ts_ms: u64,
-    hydrated_delta_bytes: u64,
-    interval_waf: f64,
-    dirty_pending: usize,
-    estimated_cache_bytes: u64,
-    error_delta: u64,
-}
-
-#[derive(Debug, Clone, Default)]
-struct RulesEditor {
-    initialized: bool,
-    loaded_from: String,
-    pin_ext: String,
-    pin_paths: String,
-    error: Option<String>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct ProfilePreset {
-    id: String,
-    label: String,
-    label_en: String,
-    daily_budget_gb: u64,
-    min_residency_secs: u64,
-}
-
-impl ProfilePreset {
-    fn display_label(&self, lang: Lang) -> &str {
-        match lang {
-            Lang::En if !self.label_en.trim().is_empty() => self.label_en.as_str(),
-            _ if !self.label.trim().is_empty() => self.label.as_str(),
-            _ => self.id.as_str(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-struct PinPreset {
-    id: String,
-    label: String,
-    label_en: String,
-    extensions: Vec<String>,
-    paths: Vec<String>,
-}
-
-impl PinPreset {
-    fn display_label(&self, lang: Lang) -> &str {
-        match lang {
-            Lang::En if !self.label_en.trim().is_empty() => self.label_en.as_str(),
-            _ if !self.label.trim().is_empty() => self.label.as_str(),
-            _ => self.id.as_str(),
-        }
-    }
-}
-
-fn default_profiles() -> Vec<ProfilePreset> {
-    vec![
-        ProfilePreset {
-            id: "performance".into(),
-            label: "极速性能".into(),
-            label_en: "Performance".into(),
-            daily_budget_gb: 50,
-            min_residency_secs: 60,
-        },
-        ProfilePreset {
-            id: "balanced".into(),
-            label: "均衡护盘".into(),
-            label_en: "Balanced".into(),
-            daily_budget_gb: 20,
-            min_residency_secs: 120,
-        },
-        ProfilePreset {
-            id: "eco".into(),
-            label: "极致省盘".into(),
-            label_en: "Eco".into(),
-            daily_budget_gb: 10,
-            min_residency_secs: 240,
-        },
-    ]
-}
-
-fn default_pin_presets() -> Vec<PinPreset> {
-    vec![
-        PinPreset {
-            id: "saves".into(),
-            label: "存档与配置".into(),
-            label_en: "Saves & Configs".into(),
-            extensions: vec![
-                ".ini".into(),
-                ".cfg".into(),
-                ".json".into(),
-                ".toml".into(),
-                ".sav".into(),
-                ".save".into(),
-            ],
-            paths: vec!["config/".into(), "saves/".into()],
-        },
-        PinPreset {
-            id: "shaders".into(),
-            label: "程序与着色器".into(),
-            label_en: "Binaries & Shaders".into(),
-            extensions: vec![".exe".into(), ".dll".into(), ".dxbc".into(), ".pso".into()],
-            paths: vec!["shaders/".into()],
-        },
-    ]
-}
-
 #[derive(Debug, Clone, Default)]
 struct ConfigEditor {
     initialized: bool,
@@ -540,17 +421,9 @@ struct ConfigEditor {
     entry_path: String,
     cold_store: String,
     sync_root: String,
-    ignore_exes: String,
-    ignore_exes_draft: String,
     passthrough_dirs: String,
     passthrough_dirs_draft: String,
-    smart_auto_hot: bool,
-    show_advanced_entry: bool,
-    profile: String,
     max_cache_gb: String,
-    daily_budget_gb: String,
-    profiles: Vec<ProfilePreset>,
-    pin_presets: Vec<PinPreset>,
     error: Option<String>,
 }
 
@@ -558,10 +431,6 @@ impl ConfigEditor {
     /// Flushes any uncommitted tag-editor draft inputs into their CSV fields so
     /// clicking "Save Config" never drops text the user typed without pressing Enter.
     fn flush_tag_drafts(&mut self) {
-        if !self.ignore_exes_draft.trim().is_empty() {
-            self.ignore_exes = append_csv_tags(&self.ignore_exes, &self.ignore_exes_draft);
-            self.ignore_exes_draft.clear();
-        }
         if !self.passthrough_dirs_draft.trim().is_empty() {
             self.passthrough_dirs =
                 append_csv_tags(&self.passthrough_dirs, &self.passthrough_dirs_draft);
@@ -633,7 +502,6 @@ fn pack_tag_rows(items: &[String], max_row_units: usize) -> Vec<Vec<(usize, Stri
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Overview,
-    Trends,
     Config,
     Logs,
 }
@@ -643,7 +511,6 @@ struct PollResult {
     discovery: Option<InstanceDiscovery>,
     status: Option<StatusSnapshot>,
     logs: Vec<LogEntryDto>,
-    series: Vec<TimeSeriesPoint>,
     error: Option<String>,
 }
 
@@ -673,30 +540,16 @@ enum Message {
     StartService,
     OpenSetupFromDisconnected,
     ExportDiagBundle,
-    // Rules editor
-    PinExtChanged(String),
-    PinPathsChanged(String),
-    ApplyPinPreset(String),
-    SaveAndReloadRules,
-    ReloadRulesFromDisk,
     // Config editor (streamlined)
     CfgEntryPathChanged(String),
     CfgColdStoreChanged(String),
     CfgSyncRootChanged(String),
-    CfgIgnoreExesDraftChanged(String),
-    CfgIgnoreExesAdd,
-    CfgIgnoreExesRemove(usize),
-    CfgIgnoreExesEdit(usize),
     CfgPassthroughDirsDraftChanged(String),
     CfgPassthroughDirsAdd,
     CfgPassthroughDirsRemove(usize),
     CfgPassthroughDirsEdit(usize),
-    CfgSmartAutoHotChanged(bool),
-    ToggleAdvancedEntryDrawer,
-    RemoveAutoPassthrough(String),
-    CfgProfileSelected(String),
+    WriteAlertAction(&'static str, String),
     CfgMaxCacheGbChanged(String),
-    CfgTbwBudgetGbChanged(String),
     ToggleRuntimeDebugLog,
     SaveConfig,
     SaveAndRestartConfig,
@@ -715,16 +568,13 @@ struct TideUi {
     lang: Lang,
     status: Option<StatusSnapshot>,
     logs: Vec<LogEntryDto>,
-    series: Vec<TimeSeriesPoint>,
     log_level: String,
     log_query: String,
     conn_error: Option<String>,
     toast: Option<(String, bool)>, // (message, is_error)
     transition: ServiceTransition,
     transition_ticks: u32,
-    pending_rules_reload_seq: Option<u64>,
     pending_switch_seq: Option<u64>,
-    rules_ed: RulesEditor,
     cfg_ed: ConfigEditor,
 }
 
@@ -767,257 +617,12 @@ fn default_config_path() -> PathBuf {
     }
 }
 
-fn default_rules_path() -> PathBuf {
-    if let Some(base) = std::env::var_os("APPDATA") {
-        PathBuf::from(base).join("TideCache").join("rules.toml")
-    } else {
-        PathBuf::from("rules.toml")
-    }
-}
-
-fn split_strict_csv(s: &str) -> Vec<&str> {
-    s.split([',', '，', '\n'])
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
-fn push_unique(out: &mut Vec<String>, item: String) {
-    if !out.contains(&item) {
-        out.push(item);
-    }
-}
-
-fn parse_and_validate_extensions(
-    label: &str,
-    raw: &str,
-    lang: Lang,
-) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    for tok in split_strict_csv(raw) {
-        if tok.contains(';') {
-            return Err(lang.err_semicolon_ext(label, tok));
-        }
-        if !tok.starts_with('.') {
-            return Err(lang.err_missing_dot(label, tok));
-        }
-        let body = &tok[1..];
-        if body.is_empty() || body.len() > 15 {
-            return Err(lang.err_ext_len(label, tok));
-        }
-        if !body
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(lang.err_ext_chars(label, tok));
-        }
-        push_unique(&mut out, tok.to_ascii_lowercase());
-    }
-    Ok(out)
-}
-
-fn parse_and_validate_paths(
-    label: &str,
-    raw: &str,
-    lang: Lang,
-) -> Result<Vec<String>, String> {
-    let mut out = Vec::new();
-    for tok in split_strict_csv(raw) {
-        if tok.contains(';') {
-            return Err(lang.err_semicolon_path(label, tok));
-        }
-        if tok
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '|' | '"'))
-        {
-            return Err(lang.err_illegal_path(label, tok));
-        }
-        let norm = tok.replace('\\', "/").trim_matches('/').to_string();
-        if norm.is_empty() {
-            return Err(lang.err_empty_path(label, tok));
-        }
-        if norm.split('/').any(|seg| seg.is_empty() || seg == "..") {
-            return Err(lang.err_bad_segment(label, tok));
-        }
-        push_unique(&mut out, norm);
-    }
-    Ok(out)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ValidatedRules {
-    pin_ext: Vec<String>,
-    pin_paths: Vec<String>,
-}
-
-fn validate_rules_editor(ed: &RulesEditor, lang: Lang) -> Result<ValidatedRules, String> {
-    let pin_ext = parse_and_validate_extensions(
-        lang.tr("[pin] extensions", "[pin] 常驻扩展名"),
-        &ed.pin_ext,
-        lang,
-    )?;
-    let pin_paths = parse_and_validate_paths(
-        lang.tr("[pin] paths", "[pin] 常驻路径"),
-        &ed.pin_paths,
-        lang,
-    )?;
-
-    Ok(ValidatedRules { pin_ext, pin_paths })
-}
-
-fn format_csv_list(items: &[String]) -> String {
-    items.join(", ")
-}
-
-fn format_toml_array(items: &[String]) -> String {
-    let quoted: Vec<String> = items
-        .iter()
-        .map(|s| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
-        .collect();
-    format!("[{}]", quoted.join(", "))
-}
-
-fn load_rules_into_editor(path: &Path, fallback: &RulesSummary) -> RulesEditor {
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(val) = raw.parse::<toml::Value>() {
-            let get_arr = |section: &str, key: &str| -> Vec<String> {
-                val.get(section)
-                    .and_then(|s| s.get(key))
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            return RulesEditor {
-                initialized: true,
-                loaded_from: path.display().to_string(),
-                pin_ext: format_csv_list(&get_arr("pin", "extensions")),
-                pin_paths: format_csv_list(&get_arr("pin", "paths")),
-                error: None,
-            };
-        }
-    }
-    RulesEditor {
-        initialized: true,
-        loaded_from: path.display().to_string(),
-        pin_ext: format_csv_list(&fallback.pin_extensions),
-        pin_paths: format_csv_list(&fallback.pin_paths),
-        error: None,
-    }
-}
-
-fn write_rules_toml(path: &Path, vr: &ValidatedRules) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {}", e))?;
-    }
-    let body = format!(
-        "[pin]\nextensions = {}\npaths = {}\n",
-        format_toml_array(&vr.pin_ext),
-        format_toml_array(&vr.pin_paths),
-    );
-    body.parse::<toml::Value>()
-        .map_err(|e| format!("invalid TOML generated: {}", e))?;
-    std::fs::write(path, body).map_err(|e| format!("write rules.toml failed: {}", e))?;
-    Ok(())
-}
-
 fn mb_to_gb_string(mb: u64) -> String {
     if mb == 0 {
         "0".into()
     } else {
         ((mb + 512) / 1024).max(1).to_string()
     }
-}
-
-fn normalize_profile_key(s: &str) -> &'static str {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "performance" | "perf" | "fast" => "performance",
-        "eco" | "saver" | "strict" | "tbw" => "eco",
-        _ => "balanced",
-    }
-}
-
-fn profile_defaults(profile: &str) -> (u64 /* tbw_gb */, i64 /* min_res_secs */) {
-    match normalize_profile_key(profile) {
-        "performance" => (50, 60),
-        "eco" => (10, 240),
-        _ => (20, 120),
-    }
-}
-
-fn parse_profiles_from_toml(val: &toml::Value) -> Vec<ProfilePreset> {
-    let Some(arr) = val.get("profiles").and_then(|v| v.as_array()) else {
-        return default_profiles();
-    };
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(tbl) = item.as_table() else { continue };
-        let Some(id) = tbl.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let label = tbl.get("label").and_then(|x| x.as_str()).unwrap_or(id).to_string();
-        let label_en = tbl.get("label_en").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let mb = tbl.get("daily_budget_mb").and_then(|x| x.as_integer()).unwrap_or(20480).max(0) as u64;
-        let gb = if mb == 0 { 0 } else { ((mb + 512) / 1024).max(1) };
-        let min_res = tbl.get("min_residency_secs").and_then(|x| x.as_integer()).unwrap_or(120).max(0) as u64;
-        out.push(ProfilePreset {
-            id: id.to_ascii_lowercase(),
-            label,
-            label_en,
-            daily_budget_gb: gb,
-            min_residency_secs: min_res,
-        });
-    }
-    if out.is_empty() {
-        default_profiles()
-    } else {
-        out
-    }
-}
-
-fn parse_pin_presets_from_toml(val: &toml::Value) -> Vec<PinPreset> {
-    let Some(arr) = val.get("pin_presets").and_then(|v| v.as_array()) else {
-        return default_pin_presets();
-    };
-    let mut out = Vec::new();
-    for item in arr {
-        let Some(tbl) = item.as_table() else { continue };
-        let Some(id) = tbl.get("id").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let label = tbl.get("label").and_then(|x| x.as_str()).unwrap_or(id).to_string();
-        let label_en = tbl.get("label_en").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let extensions = tbl
-            .get("extensions")
-            .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        let paths = tbl
-            .get("paths")
-            .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        out.push(PinPreset {
-            id: id.to_string(),
-            label,
-            label_en,
-            extensions,
-            paths,
-        });
-    }
-    if out.is_empty() {
-        default_pin_presets()
-    } else {
-        out
-    }
-}
-
-fn find_profile<'a>(profiles: &'a [ProfilePreset], id: &str) -> Option<&'a ProfilePreset> {
-    let needle = id.trim().to_ascii_lowercase();
-    profiles.iter().find(|p| p.id.eq_ignore_ascii_case(&needle))
 }
 
 fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> ConfigEditor {
@@ -1027,37 +632,16 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
         entry_path: status.map(|s| s.entry_path.clone()).unwrap_or_default(),
         cold_store: status.map(|s| s.cold_store.clone()).unwrap_or_default(),
         sync_root: status.map(|s| s.sync_root.clone()).unwrap_or_default(),
-        ignore_exes: "*unins*.exe, *卸载*.exe, *crash*.exe, *bugreport*.exe".into(),
-        ignore_exes_draft: String::new(),
         passthrough_dirs: String::new(),
         passthrough_dirs_draft: String::new(),
-        smart_auto_hot: status.map(|s| s.smart_auto_hot).unwrap_or(true),
-        show_advanced_entry: false,
-        profile: status
-            .map(|s| s.profile.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "balanced".into()),
         max_cache_gb: status
             .map(|s| mb_to_gb_string(s.max_cache_bytes / (1024 * 1024)))
             .unwrap_or_else(|| "50".into()),
-        daily_budget_gb: status
-            .map(|s| mb_to_gb_string(s.tbw_daily_limit_bytes / (1024 * 1024)))
-            .unwrap_or_else(|| "20".into()),
-        profiles: default_profiles(),
-        pin_presets: default_pin_presets(),
         error: None,
     };
 
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(val) = raw.parse::<toml::Value>() {
-            ed.profiles = parse_profiles_from_toml(&val);
-            ed.pin_presets = parse_pin_presets_from_toml(&val);
-            if let Some(v) = val.get("profile").and_then(|x| x.as_str()) {
-                let norm = v.trim().to_ascii_lowercase();
-                if !norm.is_empty() {
-                    ed.profile = norm;
-                }
-            }
             if let Some(v) = val.get("mount").and_then(|c| c.get("entry_path")).and_then(|x| x.as_str()) {
                 ed.entry_path = v.to_string();
             }
@@ -1067,13 +651,6 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
             if let Some(v) = val.get("mount").and_then(|c| c.get("sync_root")).and_then(|x| x.as_str()) {
                 ed.sync_root = v.to_string();
             }
-            if let Some(v) = val.get("entry").and_then(|c| c.get("smart_auto_hot")).and_then(|x| x.as_bool()) {
-                ed.smart_auto_hot = v;
-            }
-            if let Some(arr) = val.get("entry").and_then(|c| c.get("ignore_exes")).and_then(|x| x.as_array()) {
-                let list: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
-                ed.ignore_exes = list.join(", ");
-            }
             if let Some(arr) = val.get("entry").and_then(|c| c.get("passthrough_dirs")).and_then(|x| x.as_array()) {
                 let list: Vec<String> = arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
                 ed.passthrough_dirs = list.join(", ");
@@ -1081,43 +658,10 @@ fn load_config_into_editor(path: &Path, status: Option<&StatusSnapshot>) -> Conf
             if let Some(v) = val.get("cache").and_then(|c| c.get("max_cache_mb")).and_then(|x| x.as_integer()) {
                 ed.max_cache_gb = mb_to_gb_string(v.max(0) as u64);
             }
-            if let Some(v) = val.get("tbw").and_then(|c| c.get("daily_budget_mb")).and_then(|x| x.as_integer()) {
-                ed.daily_budget_gb = mb_to_gb_string(v.max(0) as u64);
-            }
         }
     }
     ed
 }
-
-fn ensure_rules_file_in_config(cfg_path: &Path, rules_path: &Path) -> Result<(), String> {
-    let mut root: toml::Value = if cfg_path.exists() {
-        let raw = std::fs::read_to_string(cfg_path)
-            .map_err(|e| format!("read config.toml failed: {}", e))?;
-        raw.parse::<toml::Value>()
-            .map_err(|e| format!("parse config.toml failed: {}", e))?
-    } else {
-        toml::Value::Table(toml::map::Map::new())
-    };
-    let tbl = root
-        .as_table_mut()
-        .ok_or_else(|| "config.toml root is not a TOML table".to_string())?;
-    let mount = tbl
-        .entry("mount".to_string())
-        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
-        .as_table_mut()
-        .ok_or_else(|| "[mount] is not a TOML table".to_string())?;
-    mount.insert(
-        "rules_file".into(),
-        toml::Value::String(rules_path.display().to_string()),
-    );
-    if let Some(parent) = cfg_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {}", e))?;
-    }
-    let out = toml::to_string_pretty(&root).map_err(|e| format!("serialize TOML failed: {}", e))?;
-    std::fs::write(cfg_path, out).map_err(|e| format!("write config.toml failed: {}", e))?;
-    Ok(())
-}
-
 fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
     let parse_u64 = |label: &str, s: &str| -> Result<u64, String> {
         s.trim()
@@ -1125,25 +669,10 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
             .map_err(|_| format!("{} must be a non-negative integer", label))
     };
     let max_cache_gb = parse_u64("Max Cache (GB)", &ed.max_cache_gb)?;
-    let daily_budget_gb = parse_u64("Daily TBW Budget (GB)", &ed.daily_budget_gb)?;
 
     if max_cache_gb != 0 && !(1..=16_384).contains(&max_cache_gb) {
         return Err("Max Cache (GB) must be 0 (unlimited) or between 1 and 16384".into());
     }
-    if daily_budget_gb != 0 && !(1..=16_384).contains(&daily_budget_gb) {
-        return Err("Daily TBW Budget (GB) must be 0 (unlimited) or between 1 and 16384".into());
-    }
-
-    let profile_key = ed.profile.trim().to_ascii_lowercase();
-    let profile_key = if profile_key.is_empty() {
-        "balanced".to_string()
-    } else {
-        profile_key
-    };
-    let profile_min_res = find_profile(&ed.profiles, &profile_key)
-        .map(|p| p.min_residency_secs as i64)
-        .unwrap_or_else(|| profile_defaults(&profile_key).1);
-
     let mut root: toml::Value = if path.exists() {
         let raw = std::fs::read_to_string(path)
             .map_err(|e| format!("read config.toml failed: {}", e))?;
@@ -1167,7 +696,6 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
             .unwrap()
     }
 
-    tbl.insert("profile".into(), toml::Value::String(profile_key.to_string()));
     {
         let mount = ensure_table(tbl, "mount");
         let ep = ed.entry_path.trim();
@@ -1182,32 +710,12 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
         if !sr.is_empty() {
             mount.insert("sync_root".into(), toml::Value::String(sr.to_string()));
         }
-        let rf_missing = mount
-            .get("rules_file")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(true);
-        if rf_missing {
-            mount.insert(
-                "rules_file".into(),
-                toml::Value::String(default_rules_path().display().to_string()),
-            );
-        }
     }
     {
         let entry = ensure_table(tbl, "entry");
         if !entry.contains_key("default_mode") {
             entry.insert("default_mode".into(), toml::Value::String("cold".into()));
         }
-        entry.insert("smart_auto_hot".into(), toml::Value::Boolean(ed.smart_auto_hot));
-        let ignore_list: Vec<toml::Value> = ed
-            .ignore_exes
-            .split([',', '\n'])
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(|s| toml::Value::String(s.to_string()))
-            .collect();
-        entry.insert("ignore_exes".into(), toml::Value::Array(ignore_list));
         let pass_list: Vec<toml::Value> = ed
             .passthrough_dirs
             .split([',', '\n'])
@@ -1223,83 +731,8 @@ fn save_config_toml(path: &Path, ed: &ConfigEditor) -> Result<(), String> {
             "max_cache_mb".into(),
             toml::Value::Integer((max_cache_gb * 1024) as i64),
         );
-        cache.insert("min_residency_secs".into(), toml::Value::Integer(profile_min_res));
         cache.remove("never_cache_idle_secs");
     }
-    {
-        let tbw = ensure_table(tbl, "tbw");
-        tbw.insert(
-            "daily_budget_mb".into(),
-            toml::Value::Integer((daily_budget_gb * 1024) as i64),
-        );
-    }
-
-    // Materialize built-in presets into config.toml if missing or empty so users
-    // can discover and customize them directly without reading docs.
-    let profiles_missing = tbl
-        .get("profiles")
-        .and_then(|v| v.as_array())
-        .map(|a| a.is_empty())
-        .unwrap_or(true);
-    if profiles_missing {
-        let src = if ed.profiles.is_empty() {
-            default_profiles()
-        } else {
-            ed.profiles.clone()
-        };
-        let arr: Vec<toml::Value> = src
-            .into_iter()
-            .map(|p| {
-                let mut m = toml::map::Map::new();
-                m.insert("id".into(), toml::Value::String(p.id));
-                m.insert("label".into(), toml::Value::String(p.label));
-                m.insert("label_en".into(), toml::Value::String(p.label_en));
-                m.insert(
-                    "daily_budget_mb".into(),
-                    toml::Value::Integer((p.daily_budget_gb * 1024) as i64),
-                );
-                m.insert(
-                    "min_residency_secs".into(),
-                    toml::Value::Integer(p.min_residency_secs as i64),
-                );
-                toml::Value::Table(m)
-            })
-            .collect();
-        tbl.insert("profiles".into(), toml::Value::Array(arr));
-    }
-
-    let pin_presets_missing = tbl
-        .get("pin_presets")
-        .and_then(|v| v.as_array())
-        .map(|a| a.is_empty())
-        .unwrap_or(true);
-    if pin_presets_missing {
-        let src = if ed.pin_presets.is_empty() {
-            default_pin_presets()
-        } else {
-            ed.pin_presets.clone()
-        };
-        let arr: Vec<toml::Value> = src
-            .into_iter()
-            .map(|p| {
-                let mut m = toml::map::Map::new();
-                m.insert("id".into(), toml::Value::String(p.id));
-                m.insert("label".into(), toml::Value::String(p.label));
-                m.insert("label_en".into(), toml::Value::String(p.label_en));
-                m.insert(
-                    "extensions".into(),
-                    toml::Value::Array(p.extensions.into_iter().map(toml::Value::String).collect()),
-                );
-                m.insert(
-                    "paths".into(),
-                    toml::Value::Array(p.paths.into_iter().map(toml::Value::String).collect()),
-                );
-                toml::Value::Table(m)
-            })
-            .collect();
-        tbl.insert("pin_presets".into(), toml::Value::Array(arr));
-    }
-
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {}", e))?;
     }
@@ -1375,7 +808,6 @@ fn do_poll(
                 discovery: None,
                 status: None,
                 logs: Vec::new(),
-                series: Vec::new(),
                 error: Some("No running TideCache instance found".into()),
             };
         }
@@ -1389,7 +821,6 @@ fn do_poll(
                     discovery: Some(disc),
                     status: None,
                     logs: Vec::new(),
-                    series: Vec::new(),
                     error: Some(format!(
                         "IPC schema mismatch (daemon/UI version out of sync?): {}",
                         e
@@ -1402,7 +833,6 @@ fn do_poll(
                 discovery: None,
                 status: None,
                 logs: Vec::new(),
-                series: Vec::new(),
                 error: Some(format!("HTTP {}: {}", code, body)),
             };
         }
@@ -1411,7 +841,6 @@ fn do_poll(
                 discovery: None,
                 status: None,
                 logs: Vec::new(),
-                series: Vec::new(),
                 error: Some(e),
             };
         }
@@ -1433,22 +862,10 @@ fn do_poll(
         })
         .unwrap_or_default();
 
-    let series = http_req(&disc, "GET", "/api/timeseries?limit=180")
-        .ok()
-        .and_then(|(c, b)| {
-            if c == 200 {
-                serde_json::from_str(&b).ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or_default();
-
     PollResult {
         discovery: Some(disc),
         status,
         logs,
-        series,
         error: None,
     }
 }
@@ -1634,16 +1051,13 @@ impl TideUi {
             lang: load_lang_pref(),
             status: None,
             logs: Vec::new(),
-            series: Vec::new(),
             log_level: "INFO".to_string(),
             log_query: String::new(),
             conn_error: None,
             toast: None,
             transition: ServiceTransition::None,
             transition_ticks: 0,
-            pending_rules_reload_seq: None,
             pending_switch_seq: None,
-            rules_ed: RulesEditor::default(),
             cfg_ed,
         };
         let task = if setup_mode {
@@ -1652,14 +1066,6 @@ impl TideUi {
             ui.spawn_poll()
         };
         (ui, task)
-    }
-
-    fn active_rules_path(&self) -> PathBuf {
-        self.status
-            .as_ref()
-            .and_then(|s| s.rules_file.as_ref())
-            .map(PathBuf::from)
-            .unwrap_or_else(default_rules_path)
     }
 
     fn active_config_path(&self) -> PathBuf {
@@ -1675,14 +1081,6 @@ impl TideUi {
 
     fn ensure_editors_loaded(&mut self) {
         if let Some(ref s) = self.status {
-            if !self.rules_ed.initialized {
-                let rp = s
-                    .rules_file
-                    .as_ref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(default_rules_path);
-                self.rules_ed = load_rules_into_editor(&rp, &s.rules);
-            }
             if !self.cfg_ed.initialized {
                 let cp = s
                     .config_file
@@ -1779,12 +1177,11 @@ impl TideUi {
                     ""
                 };
                 format!(
-                    "{}{}{} — {} ({})",
+                    "{}{}{} — {}",
                     self.lang.tr("TideCache", "TideCache"),
                     entry_tag,
                     dirty_tag,
                     self.lang.health_label(&s.cold_store_health),
-                    self.lang.tbw_level_label(&s.tbw_level)
                 )
             }
             None => self
@@ -1844,7 +1241,6 @@ impl TideUi {
                                 self.transition = ServiceTransition::None;
                                 self.transition_ticks = 0;
                                 self.cfg_ed.initialized = false;
-                                self.rules_ed.initialized = false;
                                 self.toast = Some((
                                     self.lang
                                         .tr(
@@ -1863,7 +1259,6 @@ impl TideUi {
                             self.transition = ServiceTransition::None;
                             self.transition_ticks = 0;
                             self.cfg_ed.initialized = false;
-                            self.rules_ed.initialized = false;
                             self.toast = Some((
                                 self.lang
                                     .tr(
@@ -1879,33 +1274,6 @@ impl TideUi {
                             return Task::none();
                         }
                         ServiceTransition::None => {}
-                    }
-                    if let Some(prev_seq) = self.pending_rules_reload_seq {
-                        if s.rules_reload_seq > prev_seq {
-                            self.pending_rules_reload_seq = None;
-                            if let Some(ref err) = s.last_rules_reload_error {
-                                let msg = match self.lang {
-                                    Lang::En => format!(
-                                        "Hot-reload failed (previous rules kept): {}",
-                                        err
-                                    ),
-                                    Lang::Zh => format!(
-                                        "规则热重载失败（已保留旧规则）：{}",
-                                        err
-                                    ),
-                                };
-                                self.rules_ed.error = Some(msg.clone());
-                                self.toast = Some((msg, true));
-                            } else {
-                                self.rules_ed.error = None;
-                                self.toast = Some((
-                                    self.lang
-                                        .tr("Rules hot-reloaded by daemon", "后台已成功热重载规则")
-                                        .to_string(),
-                                    false,
-                                ));
-                            }
-                        }
                     }
                     if let Some(prev_seq) = self.pending_switch_seq {
                         if s.entry_switch_seq > prev_seq {
@@ -1962,7 +1330,6 @@ impl TideUi {
                     }
                     self.status = Some(s);
                     self.logs = res.logs;
-                    self.series = res.series;
                     self.conn_error = None;
                     self.ensure_editors_loaded();
                 } else {
@@ -1988,7 +1355,6 @@ impl TideUi {
             Message::ToggleLang => {
                 self.lang = self.lang.toggle();
                 save_lang_pref(self.lang);
-                self.rules_ed.error = None;
                 self.cfg_ed.error = None;
                 self.toast = None;
                 Task::none()
@@ -2135,7 +1501,6 @@ impl TideUi {
             Message::ActionDone(t) => {
                 let is_err = t.starts_with("ERR:");
                 if is_err {
-                    self.pending_rules_reload_seq = None;
                     self.pending_switch_seq = None;
                 }
                 let clean = t.strip_prefix("ERR: ").unwrap_or(&t).to_string();
@@ -2311,165 +1676,8 @@ impl TideUi {
                     Message::ActionDone,
                 )
             }
-            Message::PinExtChanged(v) => {
-                self.rules_ed.pin_ext = v;
-                self.rules_ed.error = None;
-                Task::none()
-            }
-            Message::PinPathsChanged(v) => {
-                self.rules_ed.pin_paths = v;
-                self.rules_ed.error = None;
-                Task::none()
-            }
-            Message::ApplyPinPreset(preset_id) => {
-                if let Some(p) = self.cfg_ed.pin_presets.iter().find(|x| x.id == preset_id) {
-                    let mut existing_ext: Vec<String> = split_strict_csv(&self.rules_ed.pin_ext)
-                        .into_iter()
-                        .map(|s| s.to_ascii_lowercase())
-                        .collect();
-                    for ext in &p.extensions {
-                        let norm = if ext.starts_with('.') {
-                            ext.to_ascii_lowercase()
-                        } else {
-                            format!(".{}", ext.to_ascii_lowercase())
-                        };
-                        if !existing_ext.iter().any(|e| e == &norm) {
-                            existing_ext.push(norm);
-                        }
-                    }
-                    self.rules_ed.pin_ext = format_csv_list(&existing_ext);
-
-                    let mut existing_paths: Vec<String> = split_strict_csv(&self.rules_ed.pin_paths)
-                        .into_iter()
-                        .map(|s| s.replace('\\', "/").trim_matches('/').to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    for path in &p.paths {
-                        let norm = path.replace('\\', "/").trim_matches('/').to_string();
-                        if !norm.is_empty() && !existing_paths.iter().any(|x| x.eq_ignore_ascii_case(&norm)) {
-                            existing_paths.push(norm);
-                        }
-                    }
-                    self.rules_ed.pin_paths = format_csv_list(&existing_paths);
-                    self.rules_ed.error = None;
-                }
-                Task::none()
-            }
-            Message::SaveAndReloadRules => {
-                let vr = match validate_rules_editor(&self.rules_ed, self.lang) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.rules_ed.error = Some(e.clone());
-                        self.toast = Some((e, true));
-                        return Task::none();
-                    }
-                };
-                let path = self.active_rules_path();
-                if let Err(e) = write_rules_toml(&path, &vr) {
-                    self.rules_ed.error = Some(e.clone());
-                    self.toast = Some((e, true));
-                    return Task::none();
-                }
-                // Write normalized, deduplicated values back so the user sees the clean result.
-                self.rules_ed.pin_ext = format_csv_list(&vr.pin_ext);
-                self.rules_ed.pin_paths = format_csv_list(&vr.pin_paths);
-                self.rules_ed.error = None;
-                self.rules_ed.loaded_from = path.display().to_string();
-                let disc_opt = self.discovery.clone();
-                let daemon_has_rules_file = self
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.rules_file.as_ref())
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-                if disc_opt.is_some() && !daemon_has_rules_file {
-                    // Auto-wire [mount].rules_file into config.toml so the user never hits
-                    // a raw 409 {"error":"no rules_file configured"} error.
-                    let cfg_path = self.active_config_path();
-                    let _ = ensure_rules_file_in_config(&cfg_path, &path);
-                    self.toast = Some((
-                        match self.lang {
-                            Lang::En => format!(
-                                "Saved {} and enabled mount.rules_file in config.toml — restart service once to activate hot-reload",
-                                path.display()
-                            ),
-                            Lang::Zh => format!(
-                                "已保存 {} 并自动写入 config.toml — 点击「重启服务」一次即可启用热重载",
-                                path.display()
-                            ),
-                        },
-                        false,
-                    ));
-                    return Task::none();
-                }
-                let current_seq = self
-                    .status
-                    .as_ref()
-                    .map(|s| s.rules_reload_seq)
-                    .unwrap_or(0);
-                if disc_opt.is_some() {
-                    self.pending_rules_reload_seq = Some(current_seq);
-                }
-                Task::perform(
-                    async move {
-                        if let Some(disc) = disc_opt {
-                            match http_req(&disc, "POST", "/api/actions/reload-rules") {
-                                Ok((c, _)) if c == 200 || c == 202 => {
-                                    format!("Saved {}, awaiting daemon reload...", path.display())
-                                }
-                                Ok((409, b)) => format!(
-                                    "ERR: Saved {}, but daemon rejected reload (409): {}",
-                                    path.display(),
-                                    b
-                                ),
-                                Ok((c, b)) => format!(
-                                    "ERR: Saved {}, reload returned HTTP {}: {}",
-                                    path.display(),
-                                    c,
-                                    b
-                                ),
-                                Err(e) => {
-                                    format!("ERR: Saved {}, reload failed: {}", path.display(), e)
-                                }
-                            }
-                        } else {
-                            format!("Saved rules: {} (no daemon connected)", path.display())
-                        }
-                    },
-                    Message::ActionDone,
-                )
-            }
-            Message::ReloadRulesFromDisk => {
-                let path = self.active_rules_path();
-                let fallback = self
-                    .status
-                    .as_ref()
-                    .map(|s| s.rules.clone())
-                    .unwrap_or_default();
-                self.rules_ed = load_rules_into_editor(&path, &fallback);
-                self.toast = Some((format!("Loaded rules from {}", path.display()), false));
-                Task::none()
-            }
-            Message::CfgProfileSelected(prof_id) => {
-                if let Some(p) = find_profile(&self.cfg_ed.profiles, &prof_id) {
-                    self.cfg_ed.profile = p.id.clone();
-                    self.cfg_ed.daily_budget_gb = p.daily_budget_gb.to_string();
-                } else {
-                    let key = normalize_profile_key(&prof_id);
-                    let (tbw_gb, _) = profile_defaults(key);
-                    self.cfg_ed.profile = key.to_string();
-                    self.cfg_ed.daily_budget_gb = tbw_gb.to_string();
-                }
-                self.cfg_ed.error = None;
-                Task::none()
-            }
             Message::CfgMaxCacheGbChanged(v) => {
                 self.cfg_ed.max_cache_gb = v;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::CfgTbwBudgetGbChanged(v) => {
-                self.cfg_ed.daily_budget_gb = v;
                 self.cfg_ed.error = None;
                 Task::none()
             }
@@ -2485,41 +1693,6 @@ impl TideUi {
             }
             Message::CfgSyncRootChanged(v) => {
                 self.cfg_ed.sync_root = v;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::CfgIgnoreExesDraftChanged(v) => {
-                self.cfg_ed.ignore_exes_draft = v;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::CfgIgnoreExesAdd => {
-                if !self.cfg_ed.ignore_exes_draft.trim().is_empty() {
-                    self.cfg_ed.ignore_exes =
-                        append_csv_tags(&self.cfg_ed.ignore_exes, &self.cfg_ed.ignore_exes_draft);
-                    self.cfg_ed.ignore_exes_draft.clear();
-                    self.cfg_ed.error = None;
-                }
-                Task::none()
-            }
-            Message::CfgIgnoreExesRemove(idx) => {
-                let (updated, _) = remove_csv_tag(&self.cfg_ed.ignore_exes, idx);
-                self.cfg_ed.ignore_exes = updated;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::CfgIgnoreExesEdit(idx) => {
-                // Commit any in-progress draft first so switching chips never loses text.
-                if !self.cfg_ed.ignore_exes_draft.trim().is_empty() {
-                    self.cfg_ed.ignore_exes =
-                        append_csv_tags(&self.cfg_ed.ignore_exes, &self.cfg_ed.ignore_exes_draft);
-                    self.cfg_ed.ignore_exes_draft.clear();
-                }
-                let (updated, removed) = remove_csv_tag(&self.cfg_ed.ignore_exes, idx);
-                self.cfg_ed.ignore_exes = updated;
-                if let Some(item) = removed {
-                    self.cfg_ed.ignore_exes_draft = item;
-                }
                 self.cfg_ed.error = None;
                 Task::none()
             }
@@ -2561,16 +1734,7 @@ impl TideUi {
                 self.cfg_ed.error = None;
                 Task::none()
             }
-            Message::CfgSmartAutoHotChanged(v) => {
-                self.cfg_ed.smart_auto_hot = v;
-                self.cfg_ed.error = None;
-                Task::none()
-            }
-            Message::ToggleAdvancedEntryDrawer => {
-                self.cfg_ed.show_advanced_entry = !self.cfg_ed.show_advanced_entry;
-                Task::none()
-            }
-            Message::RemoveAutoPassthrough(dir) => {
+            Message::WriteAlertAction(action, dir) => {
                 let lang = self.lang;
                 let Some(disc) = self.discovery.clone() else {
                     self.toast = Some((
@@ -2580,18 +1744,22 @@ impl TideUi {
                     ));
                     return Task::none();
                 };
-                let payload = serde_json::json!({ "dir": dir }).to_string();
+                let payload = serde_json::json!({ "action": action, "dir": dir }).to_string();
                 Task::perform(
                     async move {
-                        match http_post_json(&disc, "/api/actions/remove-auto-passthrough", &payload) {
-                            Ok((200, _)) => match lang {
-                                Lang::Zh => format!("已撤销自动直通并加入排除名单：{}", dir),
-                                Lang::En => format!("Revoked auto-passthrough and excluded: {}", dir),
+                        match http_post_json(&disc, "/api/actions/write-alert", &payload) {
+                            Ok((200, _)) => match (lang, action) {
+                                (Lang::Zh, "mute") => {
+                                    format!("本次开机将不再提示「{}」的写入提醒", dir)
+                                }
+                                (Lang::En, "mute") => {
+                                    format!("Muted write alerts for '{}' until reboot", dir)
+                                }
+                                (Lang::Zh, _) => format!("已忽略本次「{}」写入提醒", dir),
+                                (Lang::En, _) => format!("Dismissed write alert for '{}'", dir),
                             },
-                            Ok((code, body)) => {
-                                format!("remove-auto-passthrough HTTP {}: {}", code, body)
-                            }
-                            Err(e) => format!("remove-auto-passthrough failed: {}", e),
+                            Ok((code, body)) => format!("write-alert HTTP {}: {}", code, body),
+                            Err(e) => format!("write-alert failed: {}", e),
                         }
                     },
                     Message::ActionDone,
@@ -2814,7 +1982,6 @@ impl TideUi {
             text("TideCache").size(18).color(TEXT_PRIMARY),
             Space::with_width(10),
             tab_btn(lang.tr("Overview", "概览"), Tab::Overview, self.tab),
-            tab_btn(lang.tr("Trends (1h)", "趋势 (1h)"), Tab::Trends, self.tab),
             tab_btn(lang.tr("Rules & Config", "规则与配置"), Tab::Config, self.tab),
             tab_btn(lang.tr("Logs", "日志"), Tab::Logs, self.tab),
             Space::with_width(Length::Fill),
@@ -3071,8 +2238,7 @@ impl TideUi {
         } else if let Some(ref s) = self.status {
             match self.tab {
                 Tab::Overview => view_overview(s, lang),
-                Tab::Trends => view_trends(&self.series, lang),
-                Tab::Config => view_config(s, &self.rules_ed, &self.cfg_ed, lang),
+                Tab::Config => view_config(s, &self.cfg_ed, lang),
                 Tab::Logs => view_logs(
                     &self.logs,
                     &self.log_level,
@@ -3184,11 +2350,6 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
     } else {
         0.0
     };
-    let tbw_ratio = if s.tbw_daily_limit_bytes > 0 {
-        (s.tbw_today_bytes as f32 / s.tbw_daily_limit_bytes as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
 
     let (health_fg, health_bg) = match s.cold_store_health.as_str() {
         "healthy" => (ACCENT_GREEN, Color::from_rgb(0.91, 0.97, 0.93)),
@@ -3220,13 +2381,12 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
             cache_sub,
         ),
         card(
-            lang.tr("TODAY TBW", "今日 TBW 写入"),
+            lang.tr("TODAY SSD WRITES", "今日 SSD 写入"),
             fmt_mib_or_gib(s.tbw_today_bytes),
             format!(
-                "{} · {} {}",
-                lang.tbw_level_label(&s.tbw_level),
-                lang.tr("Limit", "上限"),
-                fmt_mib_or_gib(s.tbw_daily_limit_bytes)
+                "{} {}",
+                lang.tr("Session", "本次会话"),
+                fmt_mib_or_gib(s.tbw_session_bytes)
             ),
         ),
         card(
@@ -3265,15 +2425,6 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
                     .color(TEXT_SECONDARY),
             ],
             progress_bar(0.0..=1.0, cache_ratio).height(10),
-            Space::with_height(10),
-            row![
-                text(lang.tr("Daily TBW Budget", "每日 TBW 预算")).size(13).color(TEXT_PRIMARY),
-                Space::with_width(Length::Fill),
-                text(format!("{:.1}%", tbw_ratio * 100.0))
-                    .size(13)
-                    .color(TEXT_SECONDARY),
-            ],
-            progress_bar(0.0..=1.0, tbw_ratio).height(10),
         ]
         .spacing(6),
     )
@@ -3403,39 +2554,7 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
                     .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
             );
         }
-        if !s.update_retreat_state.is_empty() {
-            let (rt_fg, rt_bg, rt_txt) = match s.update_retreat_state.as_str() {
-                "retreating" => (
-                    ACCENT_AMBER,
-                    Color::from_rgb(0.99, 0.96, 0.89),
-                    lang.tr(
-                        "Update write detected · Retreating to Cold...",
-                        "检测到更新写入 · 正在安全退冷...",
-                    ),
-                ),
-                "cold_updating" => (
-                    ACCENT_BLUE,
-                    Color::from_rgb(0.91, 0.95, 1.0),
-                    lang.tr(
-                        "Updating · Cold 0-TBW Guard",
-                        "更新写入中 · 冷盘 0-TBW 保护",
-                    ),
-                ),
-                _ => (
-                    ACCENT_GREEN,
-                    Color::from_rgb(0.91, 0.97, 0.93),
-                    lang.tr(
-                        "Writes settled · Returning to Hot...",
-                        "写入已停止，即将自动切回热盘...",
-                    ),
-                ),
-            };
-            header_row = header_row.push(
-                container(text(rt_txt).size(11).color(rt_fg))
-                    .padding([3, 8])
-                    .style(badge_style(rt_bg, rt_fg)),
-            );
-        } else if is_switching {
+        if is_switching {
             let sw_txt = if s.entry_switching == "to_hot" {
                 lang.tr("Aligning -> Hot...", "正在对齐切热盘...")
             } else {
@@ -3575,6 +2694,61 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
                 .style(badge_style(banner_bg, banner_fg)),
         );
     }
+    if let Some(ref wa) = s.write_alert {
+        let cur_mb = wa.current_bytes as f64 / (1024.0 * 1024.0);
+        let wa_msg = match lang {
+            Lang::Zh => {
+                if wa.baseline_bytes > 0 {
+                    let base_mb = wa.baseline_bytes as f64 / (1024.0 * 1024.0);
+                    format!(
+                        "⚠ 目录「{}」近期写入 {:.0} MB（平时约 {:.0} MB），写入量明显偏高。如在更新或下载，可切至冷盘或将该目录设为直通。",
+                        wa.dir, cur_mb, base_mb
+                    )
+                } else {
+                    format!(
+                        "⚠ 目录「{}」近期写入 {:.0} MB，写入量明显偏高。如在更新或下载，可切至冷盘或将该目录设为直通。",
+                        wa.dir, cur_mb
+                    )
+                }
+            }
+            Lang::En => {
+                if wa.baseline_bytes > 0 {
+                    let base_mb = wa.baseline_bytes as f64 / (1024.0 * 1024.0);
+                    format!(
+                        "⚠ Directory '{}' wrote {:.0} MB (usual ~{:.0} MB). Consider switching to Cold or adding it to passthrough directories.",
+                        wa.dir, cur_mb, base_mb
+                    )
+                } else {
+                    format!(
+                        "⚠ Directory '{}' wrote {:.0} MB, much higher than usual. Consider switching to Cold or adding it to passthrough directories.",
+                        wa.dir, cur_mb
+                    )
+                }
+            }
+        };
+        let ack_btn = button(text(lang.tr("Got it", "知道了")).size(11))
+            .style(button::secondary)
+            .padding([4, 10])
+            .on_press(Message::WriteAlertAction("ack", wa.dir.clone()));
+        let mute_btn = button(text(lang.tr("Don't remind (this boot)", "不再提示")).size(11))
+            .style(button::secondary)
+            .padding([4, 10])
+            .on_press(Message::WriteAlertAction("mute", wa.dir.clone()));
+        let wa_row = row![
+            text(wa_msg).size(12).color(ACCENT_AMBER),
+            Space::with_width(Length::Fill),
+            ack_btn,
+            mute_btn,
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        meta_col = meta_col.push(
+            container(wa_row)
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
+        );
+    }
     if !s.entry_path.is_empty() {
         meta_col = meta_col.push(
             text(format!(
@@ -3600,11 +2774,10 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
         )
         .push(
             text(format!(
-                "Fetch: req={} aligned={} seq_coalesced={} dedup={} cancel_saved={} B err={}",
+                "Fetch: req={} aligned={} ram_hits={} cancel_saved={} B err={}",
                 s.fetch_requests,
                 s.fetch_aligned,
-                s.fetch_seq_coalesced,
-                s.fetch_dedup,
+                s.ram_cache_hits,
                 s.fetch_cancel_saved,
                 s.fetch_errors
             ))
@@ -3617,190 +2790,6 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
     column![top_cards, bars, meta].spacing(12).into()
 }
 
-fn bar_fill_style(color: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(color)),
-        border: Border {
-            color,
-            width: 0.0,
-            radius: 2.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn chart_plot_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgb(0.976, 0.984, 0.992))), // #F9FBFE
-        border: Border {
-            color: GRID_LINE,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        ..Default::default()
-    }
-}
-
-fn trend_card<'a>(
-    title: String,
-    values: &[f32],
-    color: Color,
-    unit: &'static str,
-    lang: Lang,
-) -> Element<'a, Message> {
-    let clean: Vec<f32> = values
-        .iter()
-        .map(|&v| if v.is_finite() && v > 0.0 { v } else { 0.0 })
-        .collect();
-    let max_v = clean.iter().copied().fold(0.0f32, f32::max);
-    let last_v = clean.last().copied().unwrap_or(0.0);
-
-    let stats_text = if clean.is_empty() {
-        lang.tr("Waiting for samples...", "等待采样数据...").to_string()
-    } else if unit == "x" {
-        format!(
-            "{} {:.2}x · {} {:.2}x",
-            lang.tr("Now", "当前"),
-            last_v,
-            lang.tr("Peak", "峰值"),
-            max_v
-        )
-    } else {
-        format!(
-            "{} {:.1} {} · {} {:.1} {}",
-            lang.tr("Now", "当前"),
-            last_v,
-            unit,
-            lang.tr("Peak", "峰值"),
-            max_v,
-            unit
-        )
-    };
-
-    let header = row![
-        text(title).size(13).color(TEXT_PRIMARY),
-        Space::with_width(Length::Fill),
-        text(stats_text).size(12).color(TEXT_SECONDARY),
-    ]
-    .align_y(iced::Alignment::Center);
-
-    let plot: Element<'a, Message> = if clean.is_empty() {
-        container(
-            text(lang.tr(
-                "No time-series samples yet (10s interval).",
-                "暂无趋势采样数据（每 10 秒记录一次）。",
-            ))
-            .size(12)
-            .color(TEXT_MUTED),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(104.0))
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .style(chart_plot_style)
-        .into()
-    } else {
-        let gap = if clean.len() <= 60 { 3.0 } else { 1.0 };
-        let mut bars = row![].spacing(gap).height(Length::Fill).width(Length::Fill);
-        for v in clean {
-            let bar_col: Element<'a, Message> = if max_v <= 0.0 || v <= 0.0 {
-                column![
-                    Space::with_height(Length::Fill),
-                    container(Space::with_height(2.0))
-                        .width(Length::Fill)
-                        .height(Length::Fixed(2.0))
-                        .style(bar_fill_style(GRID_LINE)),
-                ]
-                .width(Length::FillPortion(1))
-                .height(Length::Fill)
-                .into()
-            } else {
-                let pct = ((v / max_v) * 1000.0).round() as u16;
-                let bar_portion = pct.max(25).min(1000);
-                let top_portion = 1000u16.saturating_sub(bar_portion);
-                if top_portion == 0 {
-                    column![container(Space::with_height(Length::Fill))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .style(bar_fill_style(color)),]
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fill)
-                    .into()
-                } else {
-                    column![
-                        Space::with_height(Length::FillPortion(top_portion)),
-                        container(Space::with_height(Length::Fill))
-                            .width(Length::Fill)
-                            .height(Length::FillPortion(bar_portion))
-                            .style(bar_fill_style(color)),
-                    ]
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fill)
-                    .into()
-                }
-            };
-            bars = bars.push(bar_col);
-        }
-
-        container(bars)
-            .padding([8, 10])
-            .width(Length::Fill)
-            .height(Length::Fixed(104.0))
-            .style(chart_plot_style)
-            .into()
-    };
-
-    container(column![header, plot].spacing(8))
-        .padding([12, 14])
-        .width(Length::Fill)
-        .style(card_style)
-        .into()
-}
-
-fn view_trends(series: &[TimeSeriesPoint], lang: Lang) -> Element<'_, Message> {
-    let hyd: Vec<f32> = series
-        .iter()
-        .map(|p| p.hydrated_delta_bytes as f32 / 1024.0)
-        .collect();
-    let cache: Vec<f32> = series
-        .iter()
-        .map(|p| p.estimated_cache_bytes as f32 / (1024.0 * 1024.0))
-        .collect();
-    let waf: Vec<f32> = series.iter().map(|p| p.interval_waf as f32).collect();
-
-    let content = column![
-        trend_card(
-            format!(
-                "{} — {} {}",
-                lang.tr("Hydrated Bytes / 10s Interval (KiB)", "10秒水化流量 (KiB)"),
-                series.len(),
-                lang.tr("samples", "个采样点")
-            ),
-            &hyd,
-            ACCENT_BLUE,
-            "KiB",
-            lang,
-        ),
-        trend_card(
-            lang.tr("Estimated Cache Footprint (MiB)", "估算缓存占用 (MiB)")
-                .to_string(),
-            &cache,
-            ACCENT_GREEN,
-            "MiB",
-            lang,
-        ),
-        trend_card(
-            lang.tr("Interval WAF", "区间写放大 WAF").to_string(),
-            &waf,
-            ACCENT_AMBER,
-            "x",
-            lang,
-        ),
-    ]
-    .spacing(12);
-
-    scrollable(content).height(Length::Fill).into()
-}
 
 /// Workaround for two `iced_tiny_skia` / `iced_graphics` 0.13 bugs on `text_input`:
 /// 1. `iced_tiny_skia` ignores `Text::Paragraph.clip_bounds` (`clip_bounds: _, // TODO`),
@@ -4105,94 +3094,9 @@ fn inline_error_banner<'a>(err: &'a str) -> Element<'a, Message> {
 
 fn view_config<'a>(
     s: &'a StatusSnapshot,
-    rules_ed: &'a RulesEditor,
     cfg_ed: &'a ConfigEditor,
     lang: Lang,
 ) -> Element<'a, Message> {
-    let mut rules_col = column![
-        row![
-            column![
-                text(lang.tr("Rules (Hot-Reloadable)", "缓存规则（保存即热生效）"))
-                    .size(15)
-                    .color(TEXT_PRIMARY),
-                text(format!(
-                    "{}: {}",
-                    lang.tr("File", "文件"),
-                    rules_ed.loaded_from
-                ))
-                .size(11)
-                .color(TEXT_MUTED),
-            ]
-            .spacing(2),
-            Space::with_width(Length::Fill),
-            button(text(lang.tr("Reload", "重新加载")).size(12))
-                .style(button::secondary)
-                .on_press(Message::ReloadRulesFromDisk),
-            button(text(lang.tr("Save & Apply Rules", "保存并热生效")).size(12))
-                .style(button::primary)
-                .on_press(Message::SaveAndReloadRules),
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center),
-        text(lang.tr(
-            "[pin] = keep on SSD after first read (never evicted). Ideal for saves, configs, and shaders.",
-            "[pin] 常驻 SSD（首次读取后永不驱逐，适合游戏存档、配置文件与着色器等小文件）"
-        ))
-        .size(11)
-        .color(TEXT_MUTED),
-        {
-            let mut preset_row = row![
-                text(lang.tr("Quick presets:", "快捷预设："))
-                    .size(12)
-                    .color(TEXT_SECONDARY),
-            ]
-            .spacing(8)
-            .align_y(iced::Alignment::Center);
-            for p in &cfg_ed.pin_presets {
-                let lbl = format!("+ {}", p.display_label(lang));
-                preset_row = preset_row.push(
-                    button(text(lbl).size(11))
-                        .style(button::secondary)
-                        .padding([4, 10])
-                        .on_press(Message::ApplyPinPreset(p.id.clone())),
-                );
-            }
-            preset_row
-        },
-        row![
-            field_row(
-                lang.tr("[pin] extensions (comma-separated)", "[pin] 常驻扩展名（逗号分隔）"),
-                ".ini, .cfg, .json, .sav",
-                &rules_ed.pin_ext,
-                Message::PinExtChanged,
-            ),
-            field_row(
-                lang.tr("[pin] paths (prefix or glob *, **, ?)", "[pin] 常驻路径（前缀或 glob）"),
-                "config/, saves/, shaders/",
-                &rules_ed.pin_paths,
-                Message::PinPathsChanged,
-            ),
-        ]
-        .spacing(12),
-        text(format!(
-            "{} — Ghost Hits: {} · Churn: {}",
-            lang.tr("Live counters", "实时热度计数"),
-            s.ghost_hits,
-            s.rehydration_churn
-        ))
-        .size(12)
-        .color(TEXT_SECONDARY),
-    ]
-    .spacing(10);
-    if let Some(ref err) = rules_ed.error {
-        rules_col = rules_col.push(inline_error_banner(err));
-    }
-
-    let rules_card = container(rules_col)
-        .padding(16)
-        .width(Length::Fill)
-        .style(card_style);
-
     let mut cfg_header = row![
         column![
             text(lang.tr(
@@ -4241,216 +3145,49 @@ fn view_config<'a>(
         );
     }
 
-    let active_prof = cfg_ed.profile.trim().to_ascii_lowercase();
-    let mut profile_row = row![
-        text(lang.tr("Protection Mode:", "护盘模式："))
-            .size(12)
-            .color(TEXT_SECONDARY),
-    ]
-    .spacing(8)
-    .align_y(iced::Alignment::Center);
-    for p in &cfg_ed.profiles {
-        let is_active = active_prof == p.id.to_ascii_lowercase();
-        let b = button(text(p.display_label(lang)).size(12)).padding([6, 12]);
-        let btn = if is_active {
-            b.style(button::primary)
-                .on_press(Message::CfgProfileSelected(p.id.clone()))
-        } else {
-            b.style(button::secondary)
-                .on_press(Message::CfgProfileSelected(p.id.clone()))
-        };
-        profile_row = profile_row.push(btn);
-    }
-    let profile_desc = if let Some(p) = find_profile(&cfg_ed.profiles, &active_prof) {
+    let pt_manual_count = parse_csv_tags(&cfg_ed.passthrough_dirs).len();
+    let passthrough_editor = tag_list_editor(
         match lang {
-            Lang::En => format!(
-                "{}: {} GB/day TBW budget · {}s base residency",
-                p.display_label(lang),
-                p.daily_budget_gb,
-                p.min_residency_secs
-            ),
             Lang::Zh => format!(
-                "{}：每日 {} GB TBW 预算 · {} 秒基准驻留",
-                p.display_label(lang),
-                p.daily_budget_gb,
-                p.min_residency_secs
+                "冷盘直通目录 (passthrough_dirs，共 {} 项)",
+                pt_manual_count
             ),
-        }
-    } else {
+            Lang::En => format!("Passthrough Directories ({} patterns)", pt_manual_count),
+        },
         lang.tr(
-            "Custom values active (customize presets via [[profiles]] in config.toml)",
-            "当前为自定义参数（可在 config.toml 中通过 [[profiles]] 配置快捷预设）",
-        )
-        .to_string()
-    };
-
-    // Phase 12C: Smart Auto-Switch segmented control + collapsed-by-default advanced drawer.
-    let smart_btn = button(
-        text(lang.tr(
-            "Smart Auto-Switch (Recommended)",
-            "智能热启与更新退冷（推荐）",
-        ))
-        .size(12),
-    )
-    .padding([5, 12])
-    .style(if cfg_ed.smart_auto_hot {
-        button::primary
-    } else {
-        button::secondary
-    })
-    .on_press(Message::CfgSmartAutoHotChanged(true));
-    let classic_btn = button(
-        text(lang.tr("Classic List Mode", "传统名单模式")).size(12),
-    )
-    .padding([5, 12])
-    .style(if !cfg_ed.smart_auto_hot {
-        button::primary
-    } else {
-        button::secondary
-    })
-    .on_press(Message::CfgSmartAutoHotChanged(false));
-    let smart_row = row![
-        text(lang.tr("Smart Auto-Switch:", "自动冷热识别："))
-            .size(12)
-            .color(TEXT_SECONDARY),
-        smart_btn,
-        classic_btn,
-    ]
-    .spacing(8)
-    .align_y(iced::Alignment::Center);
-    let smart_desc = text(lang.tr(
-        "Auto-hots apps on launch; safely retreats to Cold during heavy updates to protect SSD TBW, then returns Hot once settled.",
-        "自动放行目录内程序热启；检测到大量更新写入时自动安全退冷防损耗，更新完毕后自动切回。",
-    ))
-    .size(11)
-    .color(TEXT_MUTED);
-
-    let auto_pt_count = s.auto_passthrough_dirs.len();
-    let drawer_arrow = if cfg_ed.show_advanced_entry { "▲" } else { "▼" };
-    let drawer_label = match lang {
-        Lang::Zh => format!(
-            "{} 手动补充与自动直通（已自动直通 {} 个目录）",
-            drawer_arrow, auto_pt_count
+            "No passthrough directories configured.",
+            "暂无冷盘直通目录。",
         ),
-        Lang::En => format!(
-            "{} Manual Rules & Auto-Passthrough ({} auto-detected)",
-            drawer_arrow, auto_pt_count
+        lang.tr(
+            "Add dir glob (e.g. Logs, **/Game/Logs) and press Enter",
+            "输入目录规则按回车添加（如 Logs, **/Game/Logs，支持逗号批量添加）",
         ),
-    };
-    let drawer_toggle = button(text(drawer_label).size(12).color(TEXT_SECONDARY))
-        .padding([5, 10])
-        .style(button::secondary)
-        .on_press(Message::ToggleAdvancedEntryDrawer);
-
-    let mut advanced_drawer_col = column![drawer_toggle].spacing(8);
-    if cfg_ed.show_advanced_entry {
-        let mut pt_section = column![
-            text(lang.tr(
-                "Auto-passthrough write-only directories (click × to revoke and exclude):",
-                "引擎已自动直通的纯写目录（点击 × 撤销并永久排除）：",
-            ))
-            .size(11)
-            .color(TEXT_SECONDARY),
-        ]
-        .spacing(6);
-        if s.auto_passthrough_dirs.is_empty() {
-            pt_section = pt_section.push(
-                text(lang.tr(
-                    "None yet — automatically detected when pure writes reach 256 MB with 0 reads.",
-                    "暂无自动直通目录（单目录纯写入满 256 MB 且无读取命中时自动识别）。",
-                ))
-                .size(11)
-                .color(TEXT_MUTED),
-            );
-        } else {
-            for chunk in s.auto_passthrough_dirs.chunks(4) {
-                let mut chip_row = row![].spacing(6).align_y(iced::Alignment::Center);
-                for dir in chunk {
-                    let chip = container(
-                        row![
-                            text(dir.as_str()).size(11).color(ACCENT_BLUE),
-                            button(text("×").size(11).color(TEXT_SECONDARY))
-                                .padding([0, 4])
-                                .style(button::text)
-                                .on_press(Message::RemoveAutoPassthrough(dir.clone())),
-                        ]
-                        .spacing(4)
-                        .align_y(iced::Alignment::Center),
-                    )
-                    .padding([3, 8])
-                    .style(badge_style(Color::from_rgb(0.91, 0.95, 1.0), ACCENT_BLUE));
-                    chip_row = chip_row.push(chip);
-                }
-                pt_section = pt_section.push(chip_row);
-            }
-        }
-        let ignore_count = parse_csv_tags(&cfg_ed.ignore_exes).len();
-        let pt_manual_count = parse_csv_tags(&cfg_ed.passthrough_dirs).len();
-        advanced_drawer_col = advanced_drawer_col
-            .push(pt_section)
-            .push(tag_list_editor(
-                match lang {
-                    Lang::Zh => format!("手动补充忽略程序 (ignore_exes，共 {} 项)", ignore_count),
-                    Lang::En => format!("Extra ignore_exes ({} patterns)", ignore_count),
-                },
-                lang.tr("No manual ignore patterns.", "暂无手动忽略程序规则。"),
-                lang.tr(
-                    "Add glob (e.g. *unins*.exe) and press Enter — commas supported",
-                    "输入规则按回车添加（如 *unins*.exe，支持逗号批量添加）",
-                ),
-                &cfg_ed.ignore_exes,
-                &cfg_ed.ignore_exes_draft,
-                lang,
-                Message::CfgIgnoreExesDraftChanged,
-                Message::CfgIgnoreExesAdd,
-                Message::CfgIgnoreExesEdit,
-                Message::CfgIgnoreExesRemove,
-            ))
-            .push(tag_list_editor(
-                match lang {
-                    Lang::Zh => format!(
-                        "手动补充冷盘直通目录 (passthrough_dirs，共 {} 项)",
-                        pt_manual_count
-                    ),
-                    Lang::En => format!("Extra passthrough_dirs ({} patterns)", pt_manual_count),
-                },
-                lang.tr("No manual passthrough directories.", "暂无手动冷盘直通目录。"),
-                lang.tr(
-                    "Add dir glob (e.g. Logs, **/Game/Logs) and press Enter",
-                    "输入目录规则按回车添加（如 Logs, **/Game/Logs，支持逗号批量添加）",
-                ),
-                &cfg_ed.passthrough_dirs,
-                &cfg_ed.passthrough_dirs_draft,
-                lang,
-                Message::CfgPassthroughDirsDraftChanged,
-                Message::CfgPassthroughDirsAdd,
-                Message::CfgPassthroughDirsEdit,
-                Message::CfgPassthroughDirsRemove,
-            ));
-    }
+        &cfg_ed.passthrough_dirs,
+        &cfg_ed.passthrough_dirs_draft,
+        lang,
+        Message::CfgPassthroughDirsDraftChanged,
+        Message::CfgPassthroughDirsAdd,
+        Message::CfgPassthroughDirsEdit,
+        Message::CfgPassthroughDirsRemove,
+    );
 
     let mut cfg_col = column![
         cfg_header,
-        profile_row,
-        text(profile_desc).size(11).color(TEXT_MUTED),
-        row![
-            field_row(
-                lang.tr("Max Cache Quota (GB, 0=unlimited)", "SSD 缓存上限 (GB，0=不限)"),
-                "50",
-                &cfg_ed.max_cache_gb,
-                Message::CfgMaxCacheGbChanged,
-            ),
-            field_row(
-                lang.tr("Daily TBW Budget (GB, 0=unlimited)", "每日 TBW 预算 (GB，0=不限)"),
-                "20",
-                &cfg_ed.daily_budget_gb,
-                Message::CfgTbwBudgetGbChanged,
-            ),
-        ]
-        .spacing(12),
-        smart_row,
-        smart_desc,
-        advanced_drawer_col,
+        field_row(
+            lang.tr("Max Cache Quota (GB, 0=unlimited)", "SSD 缓存上限 (GB，0=不限)"),
+            "50",
+            &cfg_ed.max_cache_gb,
+            Message::CfgMaxCacheGbChanged,
+        ),
+        passthrough_editor,
+        text(format!(
+            "{} — Ghost Hits: {} · Churn: {}",
+            lang.tr("Live counters", "实时热度计数"),
+            s.ghost_hits,
+            s.rehydration_churn
+        ))
+        .size(12)
+        .color(TEXT_SECONDARY),
         text(lang.tr(
             "Watermarks (70/85/95%), SSD free-space guard (<10 GB emergency reclaim), churn damping, and scan cadence are managed automatically (advanced overrides remain supported in config.toml).",
             "水位滞回 (70/85/95%)、SSD 物理剩余空间红线 (<10 GB 紧急回收)、回流防抖驻留及扫描周期均由引擎自动管理（高级参数仍可在 config.toml 中覆写）。"
@@ -4468,7 +3205,7 @@ fn view_config<'a>(
         .width(Length::Fill)
         .style(card_style);
 
-    scrollable(column![rules_card, cfg_card].spacing(12))
+    scrollable(column![cfg_card].spacing(12))
         .height(Length::Fill)
         .into()
 }
@@ -4736,27 +3473,6 @@ fn view_setup<'a>(
     .align_y(iced::Alignment::Center);
 
     let cache_hint = format_gb_hint(&cfg_ed.max_cache_gb, lang);
-    let tbw_hint = format_gb_hint(&cfg_ed.daily_budget_gb, lang);
-    let active_prof = cfg_ed.profile.trim().to_ascii_lowercase();
-    let mut setup_prof_row = row![
-        text(lang.tr("Protection mode:", "护盘模式："))
-            .size(12)
-            .color(TEXT_SECONDARY),
-    ]
-    .spacing(8)
-    .align_y(iced::Alignment::Center);
-    for p in &cfg_ed.profiles {
-        let is_active = active_prof == p.id.to_ascii_lowercase();
-        let b = button(text(p.display_label(lang)).size(12)).padding([5, 11]);
-        let btn = if is_active {
-            b.style(button::primary)
-                .on_press(Message::CfgProfileSelected(p.id.clone()))
-        } else {
-            b.style(button::secondary)
-                .on_press(Message::CfgProfileSelected(p.id.clone()))
-        };
-        setup_prof_row = setup_prof_row.push(btn);
-    }
 
     let mut form = column![
         text(lang.tr(
@@ -4803,46 +3519,24 @@ fn view_setup<'a>(
                 .size(13),
         ),
         Space::with_height(4),
-        setup_prof_row,
-        row![
-            column![
-                row![
-                    text(lang.tr("Max cache (GB)", "最大缓存上限 (GB)"))
-                        .size(12)
-                        .color(TEXT_SECONDARY),
-                    Space::with_width(Length::Fill),
-                    text(cache_hint).size(11).color(TEXT_MUTED),
-                ],
-                clip_layer(
-                    text_input("50", &cfg_ed.max_cache_gb)
-                        .on_input(Message::CfgMaxCacheGbChanged)
-                        .style(setup_input_style)
-                        .padding([8, 11])
-                        .size(13),
-                ),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-            column![
-                row![
-                    text(lang.tr("Daily TBW budget (GB)", "每日 TBW 预算 (GB)"))
-                        .size(12)
-                        .color(TEXT_SECONDARY),
-                    Space::with_width(Length::Fill),
-                    text(tbw_hint).size(11).color(TEXT_MUTED),
-                ],
-                clip_layer(
-                    text_input("20", &cfg_ed.daily_budget_gb)
-                        .on_input(Message::CfgTbwBudgetGbChanged)
-                        .style(setup_input_style)
-                        .padding([8, 11])
-                        .size(13),
-                ),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
+        column![
+            row![
+                text(lang.tr("Max cache (GB)", "最大缓存上限 (GB)"))
+                    .size(12)
+                    .color(TEXT_SECONDARY),
+                Space::with_width(Length::Fill),
+                text(cache_hint).size(11).color(TEXT_MUTED),
+            ],
+            clip_layer(
+                text_input("50", &cfg_ed.max_cache_gb)
+                    .on_input(Message::CfgMaxCacheGbChanged)
+                    .style(setup_input_style)
+                    .padding([8, 11])
+                    .size(13),
+            ),
         ]
-        .spacing(14),
+        .spacing(4)
+        .width(Length::Fill),
         Space::with_height(2),
         text(format!(
             "{}: {}",
@@ -4965,61 +3659,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_semicolon_and_missing_dot_extensions() {
-        let err = parse_and_validate_extensions("[pin] extensions", ".ini, .cfg, .json;djf", Lang::En)
-            .unwrap_err();
-        assert!(err.contains("';'"), "unexpected error: {}", err);
-
-        let err2 =
-            parse_and_validate_extensions("[pin] extensions", ".ini, djf", Lang::En).unwrap_err();
-        assert!(err2.contains("start with '.'"), "unexpected error: {}", err2);
-
-        let err_zh =
-            parse_and_validate_extensions("[pin] 常驻扩展名", ".ini, .cfg, .json;djf", Lang::Zh)
-                .unwrap_err();
-        assert!(err_zh.contains("分隔符"), "unexpected zh error: {}", err_zh);
-    }
-
-    #[test]
-    fn normalizes_and_dedups_valid_extensions() {
-        let got = parse_and_validate_extensions(
-            "[pin] extensions",
-            ".INI, .cfg， .ini, .7z_1",
-            Lang::En,
-        )
-        .unwrap();
-        assert_eq!(got, vec![".ini", ".cfg", ".7z_1"]);
-    }
-
-    #[test]
-    fn validates_pin_rules_cleanly() {
-        let ed = RulesEditor {
-            pin_ext: ".INI, .cfg, .sav".into(),
-            pin_paths: "saves/, games/meta/*.ini".into(),
-            ..Default::default()
-        };
-        let vr = validate_rules_editor(&ed, Lang::En).unwrap();
-        assert_eq!(vr.pin_ext, vec![".ini", ".cfg", ".sav"]);
-        assert_eq!(vr.pin_paths, vec!["saves", "games/meta/*.ini"]);
-    }
-
-    #[test]
-    fn profile_and_gb_conversion() {
+    fn gb_conversion_works() {
         assert_eq!(mb_to_gb_string(0), "0");
         assert_eq!(mb_to_gb_string(51200), "50");
         assert_eq!(mb_to_gb_string(20480), "20");
-        assert_eq!(profile_defaults("performance"), (50, 60));
-        assert_eq!(profile_defaults("balanced"), (20, 120));
-        assert_eq!(profile_defaults("eco"), (10, 240));
     }
-
-    #[test]
-    fn validates_path_globs() {
-        assert!(parse_and_validate_paths("[pin] paths", r"games\meta\*", Lang::En).is_ok());
-        assert!(parse_and_validate_paths("[pin] paths", "games/../secret/*", Lang::En).is_err());
-        assert!(parse_and_validate_paths("[pin] paths", "games/a;games/b", Lang::En).is_err());
-    }
-
     #[test]
     fn validates_setup_paths_constraints() {
         let mut ed = ConfigEditor::default();
@@ -5061,9 +3705,7 @@ never_cache_idle_secs = 30
         let bad = ConfigEditor {
             cold_store: r"F:\Games".into(),
             sync_root: r"E:\TideCacheRoot".into(),
-            profile: "balanced".into(),
             max_cache_gb: "-5".into(),
-            daily_budget_gb: "20".into(),
             ..Default::default()
         };
         assert!(save_config_toml(&tmp, &bad).is_err());
@@ -5078,132 +3720,15 @@ never_cache_idle_secs = 30
         let good = ConfigEditor {
             cold_store: r"F:\Games".into(),
             sync_root: r"E:\TideCacheRoot".into(),
-            profile: "eco".into(),
             max_cache_gb: "80".into(),
-            daily_budget_gb: "10".into(),
             ..Default::default()
         };
         save_config_toml(&tmp, &good).unwrap();
         let saved: toml::Value = std::fs::read_to_string(&tmp).unwrap().parse().unwrap();
-        assert_eq!(saved["profile"].as_str(), Some("eco"));
         assert_eq!(saved["mount"]["workers"].as_integer(), Some(6));
         assert_eq!(saved["cache"]["high_watermark"].as_integer(), Some(90));
         assert_eq!(saved["cache"]["max_cache_mb"].as_integer(), Some(80 * 1024));
-        assert_eq!(saved["cache"]["min_residency_secs"].as_integer(), Some(240));
         assert!(saved["cache"].get("never_cache_idle_secs").is_none());
-        assert_eq!(saved["tbw"]["daily_budget_mb"].as_integer(), Some(10 * 1024));
-
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn save_config_materializes_builtin_presets_and_rules_file() {
-        let tmp = std::env::temp_dir().join(format!(
-            "tidecache_ui_materialize_test_{}.toml",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&tmp);
-
-        let ed = ConfigEditor {
-            cold_store: r"F:\Games".into(),
-            sync_root: r"E:\TideCacheRoot".into(),
-            profile: "balanced".into(),
-            max_cache_gb: "50".into(),
-            daily_budget_gb: "20".into(),
-            ..Default::default()
-        };
-        save_config_toml(&tmp, &ed).unwrap();
-
-        let saved: toml::Value = std::fs::read_to_string(&tmp).unwrap().parse().unwrap();
-        let profs = saved["profiles"].as_array().unwrap();
-        assert_eq!(profs.len(), 3);
-        assert_eq!(profs[0]["id"].as_str(), Some("performance"));
-        assert_eq!(profs[1]["id"].as_str(), Some("balanced"));
-        assert_eq!(profs[2]["id"].as_str(), Some("eco"));
-
-        let pins = saved["pin_presets"].as_array().unwrap();
-        assert_eq!(pins.len(), 2);
-        assert_eq!(pins[0]["id"].as_str(), Some("saves"));
-        assert_eq!(pins[1]["id"].as_str(), Some("shaders"));
-
-        let rf = saved["mount"]["rules_file"].as_str().unwrap_or("");
-        assert!(!rf.is_empty(), "mount.rules_file should be auto-populated");
-
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn save_config_preserves_custom_presets_and_rules_file() {
-        let tmp = std::env::temp_dir().join(format!(
-            "tidecache_ui_custom_presets_test_{}.toml",
-            std::process::id()
-        ));
-        let initial = r#"
-profile = "ultra_eco"
-
-[mount]
-cold_store = "F:\\Games"
-sync_root = "E:\\TideCacheRoot"
-rules_file = "D:\\Custom\\my_rules.toml"
-
-[[profiles]]
-id = "ultra_eco"
-label = "超级无敌保守"
-label_en = "Ultra Eco"
-daily_budget_mb = 4096
-min_residency_secs = 600
-
-[[pin_presets]]
-id = "images"
-label = "图片相关"
-label_en = "Images"
-extensions = [".png", ".jpg"]
-paths = ["images/"]
-"#;
-        std::fs::write(&tmp, initial).unwrap();
-
-        let ed = ConfigEditor {
-            cold_store: r"F:\Games".into(),
-            sync_root: r"E:\TideCacheRoot".into(),
-            profile: "ultra_eco".into(),
-            max_cache_gb: "50".into(),
-            daily_budget_gb: "4".into(),
-            ..Default::default()
-        };
-        save_config_toml(&tmp, &ed).unwrap();
-
-        let saved: toml::Value = std::fs::read_to_string(&tmp).unwrap().parse().unwrap();
-        assert_eq!(
-            saved["mount"]["rules_file"].as_str(),
-            Some(r"D:\Custom\my_rules.toml")
-        );
-        let profs = saved["profiles"].as_array().unwrap();
-        assert_eq!(profs.len(), 1);
-        assert_eq!(profs[0]["id"].as_str(), Some("ultra_eco"));
-        let pins = saved["pin_presets"].as_array().unwrap();
-        assert_eq!(pins.len(), 1);
-        assert_eq!(pins[0]["id"].as_str(), Some("images"));
-
-        let _ = std::fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn ensure_rules_file_in_config_sets_mount_rules_file() {
-        let tmp = std::env::temp_dir().join(format!(
-            "tidecache_ui_ensure_rf_test_{}.toml",
-            std::process::id()
-        ));
-        std::fs::write(&tmp, "profile = \"eco\"\n").unwrap();
-
-        let rules_path = Path::new(r"C:\Users\Test\AppData\Roaming\TideCache\rules.toml");
-        ensure_rules_file_in_config(&tmp, rules_path).unwrap();
-
-        let saved: toml::Value = std::fs::read_to_string(&tmp).unwrap().parse().unwrap();
-        assert_eq!(saved["profile"].as_str(), Some("eco"));
-        assert_eq!(
-            saved["mount"]["rules_file"].as_str(),
-            Some(r"C:\Users\Test\AppData\Roaming\TideCache\rules.toml")
-        );
 
         let _ = std::fs::remove_file(&tmp);
     }
@@ -5268,43 +3793,41 @@ paths = ["images/"]
     }
 
     #[test]
-    fn phase12_config_editor_smart_auto_hot_and_snapshot_roundtrip() {
+    fn config_editor_passthrough_dirs_and_write_alert_snapshot_roundtrip() {
         let tmp = std::env::temp_dir().join(format!(
-            "tidecache_ui_phase12_test_{}.toml",
+            "tidecache_ui_write_alert_test_{}.toml",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&tmp);
 
-        // Default editor has smart_auto_hot = true, collapsed drawer, and slimmed ignore_exes.
         let mut ed = load_config_into_editor(&tmp, None);
-        assert!(ed.smart_auto_hot);
-        assert!(!ed.show_advanced_entry);
-        assert!(ed.ignore_exes.contains("*unins*.exe"));
-        assert!(!ed.ignore_exes.contains("*updater*.exe"));
-
-        // Save smart_auto_hot = false and reload.
         ed.entry_path = r"F:\Games".into();
         ed.cold_store = r"F:\Games_Cold".into();
         ed.sync_root = r"E:\TideCacheRoot\Games".into();
-        ed.smart_auto_hot = false;
+        ed.passthrough_dirs = "Logs, Replays".into();
         save_config_toml(&tmp, &ed).unwrap();
 
         let reloaded = load_config_into_editor(&tmp, None);
-        assert!(!reloaded.smart_auto_hot);
+        assert_eq!(parse_csv_tags(&reloaded.passthrough_dirs), vec!["Logs", "Replays"]);
         let _ = std::fs::remove_file(&tmp);
 
-        // StatusSnapshot deserializes Phase 12C fields cleanly.
+        // StatusSnapshot deserializes write_alert cleanly.
         let snap: StatusSnapshot = serde_json::from_str(
             r#"{
-                "smart_auto_hot": true,
-                "update_retreat_state": "cold_updating",
-                "auto_passthrough_dirs": ["Logs\\Patch", "Replays"]
+                "write_alert": {
+                    "seq": 3,
+                    "dir": "GameA\\Patch",
+                    "current_bytes": 314572800,
+                    "baseline_bytes": 52428800
+                }
             }"#,
         )
         .unwrap();
-        assert!(snap.smart_auto_hot);
-        assert_eq!(snap.update_retreat_state, "cold_updating");
-        assert_eq!(snap.auto_passthrough_dirs, vec!["Logs\\Patch", "Replays"]);
+        let wa = snap.write_alert.expect("expected write_alert");
+        assert_eq!(wa.seq, 3);
+        assert_eq!(wa.dir, r"GameA\Patch");
+        assert_eq!(wa.current_bytes, 314_572_800);
+        assert_eq!(wa.baseline_bytes, 52_428_800);
     }
 
     #[test]
@@ -5366,16 +3889,12 @@ paths = ["images/"]
 
         // Flushing drafts commits uncommitted text before saving.
         let mut ed = ConfigEditor {
-            ignore_exes: "*unins*.exe".into(),
-            ignore_exes_draft: "TenioDL.exe".into(),
             passthrough_dirs: "Logs".into(),
             passthrough_dirs_draft: "Replays，Cache".into(),
             ..Default::default()
         };
         ed.flush_tag_drafts();
-        assert!(ed.ignore_exes_draft.is_empty());
         assert!(ed.passthrough_dirs_draft.is_empty());
-        assert_eq!(parse_csv_tags(&ed.ignore_exes), vec!["*unins*.exe", "TenioDL.exe"]);
         assert_eq!(
             parse_csv_tags(&ed.passthrough_dirs),
             vec!["Logs", "Replays", "Cache"]
