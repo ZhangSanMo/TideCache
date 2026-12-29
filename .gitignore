@@ -9,3 +9,6 @@
 /*.ps1
 Cargo.lock
 /.scratch/
+
+/.env
+/.env.*
