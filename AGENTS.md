@@ -31,6 +31,7 @@ Windows Cloud Files API (`cldapi.dll` + `cldflt.sys`) HDD-to-SSD tiering cache i
 - Live CFAPI suites (interactive desktop session; wrap with the `ScheduledTask` recipe in [`docs/cfapi-gotchas.md`](docs/cfapi-gotchas.md) when `SessionId == 0`):
   - `tidecache-cli scenario-test [--vhdx-sync-root V:\sync_guard] [--gate <1..11>]`
   - `tidecache-cli bench --cold-sandbox F:\.tidecache_bench_sandbox --sync-root E:\TideCache\.sandbox_bench_sync --size-mb 256`
+- Release: build both crates into a separate `CARGO_TARGET_DIR` (a running `tidecache-tray.exe` locks `target/release/tidecache-tray.exe`), zip the three exes with `README.md` and `LICENSE` as `TideCache-v<version>-windows-x64.zip`, then create the GitHub Release for the pushed `v<version>` tag and upload the zip via API. Load `GH_TOKEN` from `.env` inside the process (gitignored; never echo it, pass it in argv, or commit it).
 
 ## Agent skills
 
