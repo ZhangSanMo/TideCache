@@ -3,6 +3,7 @@ name = "tidecache-ui"
 version = "0.1.0"
 edition = "2021"
 description = "TideCache native desktop stats & control UI (iced, isolated IPC client)"
+license-file = "../LICENSE"
 
 [dependencies]
 iced = { version = "0.13", default-features = false, features = ["tiny-skia", "canvas", "tokio", "advanced"] }

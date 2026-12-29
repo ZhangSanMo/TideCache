@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 autobins = false
 description = "TideCache: Windows Cloud Files API SSD tiering cache for HDD"
+license-file = "LICENSE"
 
 [[bin]]
 name = "tidecache-cli"
