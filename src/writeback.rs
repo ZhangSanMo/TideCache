@@ -1231,26 +1231,53 @@ where
     }
 }
 
+fn is_not_found_anyhow_err(err: &anyhow::Error) -> bool {
+    if let Some(ioe) = err.downcast_ref::<std::io::Error>() {
+        if ioe.kind() == std::io::ErrorKind::NotFound
+            || matches!(ioe.raw_os_error(), Some(2) | Some(3))
+        {
+            return true;
+        }
+    }
+    if let Some(we) = err.downcast_ref::<windows::core::Error>() {
+        let code = we.code().0 as u32;
+        if code == 0x8007_0002 || code == 0x8007_0003 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Fallback dirty check for `cldflt.sys` edge cases (such as `FILE_APPEND_DATA` / `append(true)`
 /// writes on an existing hydrated placeholder under `CF_INSYNC_POLICY_NONE`) where Windows leaves
-/// `CF_IN_SYNC_STATE_IN_SYNC` set even though the placeholder's size or LastWriteTime diverged
-/// from `cold_store`. Normal CFAPI hydration never alters logical size or LastWriteTime.
+/// `CF_IN_SYNC_STATE_IN_SYNC` set even though the placeholder's size or LastWriteTime grew past
+/// `cold_store`.
+///
+/// Only called for files that are already `CF_IN_SYNC_STATE_IN_SYNC` placeholders (never for
+/// newly created plain files or `set_len` truncates / cross-dir moves, which clear `InSyncState`):
+/// - Missing or unreadable `cold_path` returns `false` (external cold delete or transient cold I/O
+///   error must never mark a clean placeholder dirty and resurrect/overwrite it).
+/// - Strictly newer `cold_store` mtime (`> sync_mtime + 10ms`) returns `false` (prevents a stale
+///   placeholder from overwriting a newer external cold-store update in Hot mode).
+/// - Strictly larger logical size (`sync_len > cold_len`) or strictly newer `sync_mtime`
+///   (`> cold_mtime + 10ms`) returns `true`.
 fn sync_diverged_from_cold(sync_meta: &fs::Metadata, cold_path: &Path) -> bool {
     let Ok(cold_meta) = fs::metadata(cold_path) else {
-        // Placeholder exists in sync_root but has no cold counterpart -> treat as dirty
-        return true;
+        return false;
     };
-    if sync_meta.len() != cold_meta.len() {
-        return true;
-    }
     if let (Ok(sm), Ok(cm)) = (sync_meta.modified(), cold_meta.modified()) {
-        if let Ok(delta) = sm.duration_since(cm) {
-            if delta > Duration::from_millis(10) {
+        if let Ok(cold_ahead) = cm.duration_since(sm) {
+            if cold_ahead > Duration::from_millis(10) {
+                return false;
+            }
+        }
+        if let Ok(sync_ahead) = sm.duration_since(cm) {
+            if sync_ahead > Duration::from_millis(10) {
                 return true;
             }
         }
     }
-    false
+    sync_meta.len() > cold_meta.len()
 }
 
 fn drain_and_classify_raw_events(
@@ -1284,9 +1311,22 @@ fn drain_and_classify_raw_events(
         // where cldflt.sys leaves InSyncState == IN_SYNC).
         if let Ok(meta) = fs::metadata(&full_path) {
             if meta.is_file() {
-                let dirty = !is_placeholder_in_sync(&full_path).unwrap_or(false)
-                    || sync_diverged_from_cold(&meta, &cold_store.join(rel_name));
-                if dirty {
+                let (confirmed_dirty, defer_recheck) = match is_placeholder_in_sync(&full_path) {
+                    Ok(false) => (true, false),
+                    Ok(true) => (
+                        sync_diverged_from_cold(&meta, &cold_store.join(rel_name)),
+                        false,
+                    ),
+                    Err(ref err) if is_not_found_anyhow_err(err) => (false, false),
+                    Err(_) => {
+                        // Transient attribute-read error (e.g. AV / DELETE_PENDING / ACCESS_DENIED):
+                        // queue for post-debounce re-verification in `flush_one_file_with_buf`
+                        // without reporting to `WriteAlertTracker`, preventing false alerts and
+                        // accidental full hydration while preserving writeback durability.
+                        (false, true)
+                    }
+                };
+                if confirmed_dirty {
                     tracker.record_hot_dirty_size(rel_name, meta.len());
                     if tracker.is_cold_mode() {
                         tracker
@@ -1308,6 +1348,9 @@ fn drain_and_classify_raw_events(
                             cold_exists
                         );
                     }
+                    return true;
+                }
+                if defer_recheck {
                     return true;
                 }
             }
@@ -1396,6 +1439,14 @@ fn process_pending_ops(
                 if let Some(cb) = on_cold_change {
                     let _ = cb(Some(&orig_rel));
                 }
+            }
+            Ok(FlushOutcome::SkippedClean) => {
+                tracker.clear_if_unchanged(&norm_key, ts);
+                crate::tc_debug!(
+                    "WRITEBACK",
+                    "skipped clean IN_SYNC placeholder before open: {}",
+                    orig_rel
+                );
             }
             Ok(FlushOutcome::SkippedStaleCold) => {
                 tracker.clear_if_unchanged(&norm_key, ts);
@@ -1794,6 +1845,10 @@ pub enum FlushOutcome {
     Flushed(u64),
     ModifiedDuringFlush(u64),
     DeferredLocked,
+    /// Skipped before `File::open` because the target is an `IN_SYNC` placeholder whose
+    /// `FileIdentity` already matches `rel_path` and whose metadata has not diverged from
+    /// `cold_store` (prevents accidental full hydration and redundant HDD rewrites).
+    SkippedClean,
     /// Skipped overwriting `cold_store` because `cold_store` already holds a strictly newer copy
     /// (during Cold mode or for a tolerated small `.log`); caller clears dirty state and schedules
     /// alignment so the stale SSD copy is refreshed from `cold_store`.
@@ -1909,6 +1964,31 @@ fn flush_one_file_with_buf(
     let pre_mtime_sys = pre_meta.modified().ok();
     let pre_usn = read_file_usn(&sync_path);
 
+    let cold_path = cold_store.join(rel_path);
+
+    // Pre-open anti-hydration gate for existing placeholders: if `FileIdentity` already
+    // matches `rel_path` (not a cross-directory move), re-verify `InSyncState` before
+    // `File::open` so a falsely queued or transiently errored clean placeholder can never
+    // be force-hydrated and rewritten to HDD.
+    if let Some(ref cur_id) = existing_id {
+        if DirtyTracker::normalize(cur_id) == DirtyTracker::normalize(rel_path) {
+            match is_placeholder_in_sync(&sync_path) {
+                Ok(true) => {
+                    if !sync_diverged_from_cold(&pre_meta, &cold_path) {
+                        return Ok(FlushOutcome::SkippedClean);
+                    }
+                }
+                Ok(false) => {}
+                Err(ref err) if is_not_found_anyhow_err(err) => {
+                    return Ok(FlushOutcome::SkippedClean);
+                }
+                Err(_) => {
+                    return Ok(FlushOutcome::DeferredLocked);
+                }
+            }
+        }
+    }
+
     let mut src = match File::open(&sync_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FlushOutcome::Flushed(0)),
@@ -1922,7 +2002,6 @@ fn flush_one_file_with_buf(
         }
     };
 
-    let cold_path = cold_store.join(rel_path);
     // Universal Cold-mode stale-overwrite guard (zero extension hardcoding):
     // during Cold mode, if cold_store already holds a strictly newer copy (> 1s newer mtime),
     // skip overwriting cold_store and best-effort clear the stale SSD file's NOT_IN_SYNC state
@@ -2469,6 +2548,104 @@ mod tests {
 
         let _ = fs::remove_dir(&junc);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_sync_diverged_from_cold_missing_and_newer_cold_stay_clean() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_diverge_edges_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cold = base.join("cold.pak");
+        let sync = base.join("sync.pak");
+        fs::write(&sync, b"0123456789abcdef").unwrap();
+
+        // 1. Missing cold file (external cold delete / offline drive) -> must NOT mark dirty
+        let sync_meta = fs::metadata(&sync).unwrap();
+        assert!(!sync_diverged_from_cold(&sync_meta, &cold));
+
+        // 2. Cold file strictly newer and smaller (Hot-mode external cold update) -> must NOT mark dirty
+        let now = std::time::SystemTime::now();
+        let older = now - Duration::from_secs(5);
+        fs::write(&cold, b"short").unwrap();
+        File::options()
+            .write(true)
+            .open(&sync)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&cold)
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+        let sync_meta_old = fs::metadata(&sync).unwrap();
+        assert!(!sync_diverged_from_cold(&sync_meta_old, &cold));
+
+        // 3. Same mtime, cold larger (sync_len < cold_len) -> unidirectional check stays clean
+        fs::write(&cold, b"0123456789abcdef_much_larger").unwrap();
+        File::options()
+            .write(true)
+            .open(&cold)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+        assert!(!sync_diverged_from_cold(&sync_meta_old, &cold));
+
+        // 4. Same mtime, sync larger (FILE_APPEND_DATA growth) -> must mark dirty
+        fs::write(&cold, b"short").unwrap();
+        File::options()
+            .write(true)
+            .open(&cold)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+        assert!(sync_diverged_from_cold(&sync_meta_old, &cold));
+
+        // 5. Same size, sync strictly newer (>10ms) -> must mark dirty
+        fs::write(&cold, b"0123456789abcdef").unwrap();
+        File::options()
+            .write(true)
+            .open(&cold)
+            .unwrap()
+            .set_modified(older)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&sync)
+            .unwrap()
+            .set_modified(now)
+            .unwrap();
+        let sync_meta_new = fs::metadata(&sync).unwrap();
+        assert!(sync_diverged_from_cold(&sync_meta_new, &cold));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_is_not_found_anyhow_err_classification() {
+        let io_nf: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "gone").into();
+        assert!(is_not_found_anyhow_err(&io_nf));
+
+        let win_nf: anyhow::Error =
+            windows::core::Error::from(windows::core::HRESULT(0x8007_0002u32 as i32)).into();
+        assert!(is_not_found_anyhow_err(&win_nf));
+
+        let win_path_nf: anyhow::Error =
+            windows::core::Error::from(windows::core::HRESULT(0x8007_0003u32 as i32)).into();
+        assert!(is_not_found_anyhow_err(&win_path_nf));
+
+        let io_denied: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into();
+        assert!(!is_not_found_anyhow_err(&io_denied));
+
+        let win_denied: anyhow::Error =
+            windows::core::Error::from(windows::core::HRESULT(0x8007_0005u32 as i32)).into();
+        assert!(!is_not_found_anyhow_err(&win_denied));
     }
 
     #[test]
