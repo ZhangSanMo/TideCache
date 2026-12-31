@@ -1,5 +1,7 @@
 use anyhow::{bail, Context, Result};
-use globset::{GlobBuilder, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -35,7 +37,8 @@ use crate::config::EntrySection;
 use crate::fetch_engine::FetchEngine;
 use crate::metrics::{ReconcileSummary, RuntimeMetrics};
 use crate::reconcile::{
-    reconcile_cold_to_sync_cancellable, reconcile_single_path_with_dir_walk, ReconcileStats,
+    reconcile_cold_to_sync_with_passthrough, reconcile_single_path_with_passthrough,
+    PassthroughIntercept, ReconcileStats,
 };
 use crate::sync_root::to_wide_path;
 use crate::writeback::{DirtyTracker, WritebackFlushHandle};
@@ -532,113 +535,236 @@ fn has_glob_meta(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[') || s.contains('{')
 }
 
-/// Expand `passthrough_dirs` entries into concrete relative Windows paths (`\`-separated)
-/// under `cold_store`.
-///
-/// - Literal entries (no `*`, `?`, `[`, `{`) are returned verbatim (so non-existent dirs can
-///   still be pre-created as passthrough junctions, preserving backward compatibility).
-/// - Glob entries (e.g. `**/Game/Logs`, `**/Logs`, `WeGameApps/**/tgppatches`) are matched
-///   case-insensitively against existing directories under `cold_store` using path-aware
-///   `globset` semantics (`*` single segment, `**` recursive, symlinks/junctions skipped).
-/// - Overlapping ancestor/descendant matches are pruned so we never create a nested junction
-///   inside an already-junctioned passthrough directory.
-pub fn resolve_passthrough_dirs(cold_store: &Path, passthrough_dirs: &[String]) -> Vec<String> {
-    let mut candidates: Vec<String> = Vec::new();
-    let mut glob_builder = GlobSetBuilder::new();
-    let mut glob_count = 0usize;
+const PASSTHROUGH_CACHE_VERSION: u32 = 1;
 
-    for raw in passthrough_dirs {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let slash_norm = trimmed.replace('\\', "/");
-        if slash_norm.split('/').any(|seg| seg == "..")
-            || slash_norm.starts_with("//")
-            || (slash_norm.len() >= 2 && slash_norm.as_bytes()[1] == b':')
-        {
-            crate::tc_warn!("ENTRY", "skipping invalid passthrough_dirs entry: {:?}", raw);
-            continue;
-        }
-        if has_glob_meta(&slash_norm) {
-            let pat = normalize_glob_pattern(trimmed);
-            let pat = pat.trim_matches('/').to_string();
-            if pat.is_empty() {
+/// Compiled partition of `passthrough_dirs` into exact literal relative paths and
+/// case-insensitive path-aware glob patterns, plus a stable fingerprint for the glob set.
+#[derive(Debug, Clone)]
+pub struct PassthroughRules {
+    literals: Vec<String>,
+    glob_set: Option<GlobSet>,
+    patterns_hash: Option<String>,
+}
+
+impl PassthroughRules {
+    pub fn compile(passthrough_dirs: &[String]) -> Self {
+        let mut literals_raw: Vec<String> = Vec::new();
+        let mut glob_patterns_norm: Vec<String> = Vec::new();
+        let mut glob_builder = GlobSetBuilder::new();
+        let mut glob_count = 0usize;
+
+        for raw in passthrough_dirs {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
                 continue;
             }
-            match GlobBuilder::new(&pat)
-                .case_insensitive(true)
-                .literal_separator(true)
-                .build()
+            let slash_norm = trimmed.replace('\\', "/");
+            if slash_norm.split('/').any(|seg| seg == "..")
+                || slash_norm.starts_with("//")
+                || (slash_norm.len() >= 2 && slash_norm.as_bytes()[1] == b':')
             {
-                Ok(glob) => {
-                    glob_builder.add(glob);
-                    glob_count += 1;
-                }
-                Err(e) => {
-                    crate::tc_warn!(
-                        "ENTRY",
-                        "skipping invalid passthrough_dirs glob pattern {:?}: {}",
-                        raw,
-                        e
-                    );
-                }
-            }
-        } else {
-            let rel = trimmed.replace('/', "\\");
-            let rel = rel.trim_matches('\\');
-            if rel.is_empty() || Path::new(rel).is_absolute() {
                 crate::tc_warn!("ENTRY", "skipping invalid passthrough_dirs entry: {:?}", raw);
                 continue;
             }
-            candidates.push(rel.to_string());
-        }
-    }
-
-    if glob_count > 0 && cold_store.is_dir() {
-        if let Ok(glob_set) = glob_builder.build() {
-            let mut stack: Vec<(PathBuf, String)> = vec![(cold_store.to_path_buf(), String::new())];
-            while let Some((cur_dir, rel_prefix)) = stack.pop() {
-                let Ok(rd) = fs::read_dir(&cur_dir) else {
+            if has_glob_meta(&slash_norm) {
+                let pat = normalize_glob_pattern(trimmed);
+                let pat = pat.trim_matches('/').to_string();
+                if pat.is_empty() {
                     continue;
-                };
-                for entry in rd.flatten() {
-                    let Ok(ft) = entry.file_type() else {
-                        continue;
-                    };
-                    if !ft.is_dir() || ft.is_symlink() {
-                        continue;
-                    }
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let rel_fwd = if rel_prefix.is_empty() {
-                        name
-                    } else {
-                        format!("{}/{}", rel_prefix, name)
-                    };
-                    if glob_set.is_match(&rel_fwd) {
-                        candidates.push(rel_fwd.replace('/', "\\"));
-                        // Do not descend into an already-matched passthrough directory.
-                        continue;
-                    }
-                    stack.push((entry.path(), rel_fwd));
                 }
+                match GlobBuilder::new(&pat)
+                    .case_insensitive(true)
+                    .literal_separator(true)
+                    .build()
+                {
+                    Ok(glob) => {
+                        glob_builder.add(glob);
+                        glob_patterns_norm.push(pat.to_ascii_lowercase());
+                        glob_count += 1;
+                    }
+                    Err(e) => {
+                        crate::tc_warn!(
+                            "ENTRY",
+                            "skipping invalid passthrough_dirs glob pattern {:?}: {}",
+                            raw,
+                            e
+                        );
+                    }
+                }
+            } else {
+                let rel = trimmed.replace('/', "\\");
+                let rel = rel.trim_matches('\\');
+                if rel.is_empty() || Path::new(rel).is_absolute() {
+                    crate::tc_warn!("ENTRY", "skipping invalid passthrough_dirs entry: {:?}", raw);
+                    continue;
+                }
+                literals_raw.push(rel.to_string());
             }
         }
+
+        let literals = prune_and_sort_rel_dirs(literals_raw);
+        let (glob_set, patterns_hash) = if glob_count > 0 {
+            glob_patterns_norm.sort();
+            glob_patterns_norm.dedup();
+            let mut hasher = Sha256::new();
+            for pat in &glob_patterns_norm {
+                hasher.update(pat.as_bytes());
+                hasher.update(b"\n");
+            }
+            let digest = hasher.finalize();
+            let hash_hex = digest.iter().map(|b| format!("{:02x}", b)).collect::<String>();
+            match glob_builder.build() {
+                Ok(gs) => (Some(gs), Some(hash_hex)),
+                Err(e) => {
+                    crate::tc_warn!("ENTRY", "failed to build passthrough GlobSet: {}", e);
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
+        Self {
+            literals,
+            glob_set,
+            patterns_hash,
+        }
     }
 
-    // Sort shallowest first so ancestors always precede descendants, then prune duplicates
-    // and any descendant whose ancestor is already a passthrough junction.
-    candidates.sort_by(|a, b| {
+    pub fn literals(&self) -> &[String] {
+        &self.literals
+    }
+
+    pub fn has_globs(&self) -> bool {
+        self.glob_set.is_some()
+    }
+
+    pub fn patterns_hash(&self) -> Option<&str> {
+        self.patterns_hash.as_deref()
+    }
+
+    pub fn is_glob_match(&self, rel_path: &str) -> bool {
+        let Some(ref gs) = self.glob_set else {
+            return false;
+        };
+        let norm = rel_path.replace('\\', "/");
+        let trimmed = norm.trim_matches('/');
+        if trimmed.is_empty() {
+            return false;
+        }
+        gs.is_match(trimmed)
+    }
+}
+
+/// Persisted state cache mapping a compiled glob-rule fingerprint (`patterns_hash`) to the
+/// concrete relative directories previously matched under `cold_store`, enabling O(1) cold boot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PassthroughStateCache {
+    pub version: u32,
+    pub patterns_hash: String,
+    pub resolved_dirs: Vec<String>,
+}
+
+impl PassthroughStateCache {
+    pub fn load(path: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(path).ok()?;
+        let parsed: Self = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                crate::tc_warn!(
+                    "ENTRY",
+                    "passthrough state cache {} is unreadable (treating as cache miss): {}",
+                    path.display(),
+                    e
+                );
+                return None;
+            }
+        };
+        if parsed.version != PASSTHROUGH_CACHE_VERSION || parsed.patterns_hash.is_empty() {
+            return None;
+        }
+        Some(Self {
+            version: parsed.version,
+            patterns_hash: parsed.patterns_hash,
+            resolved_dirs: prune_and_sort_rel_dirs(parsed.resolved_dirs),
+        })
+    }
+
+    pub fn save_atomic(path: &Path, patterns_hash: &str, resolved_dirs: &[String]) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create passthrough state cache directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+        let payload = Self {
+            version: PASSTHROUGH_CACHE_VERSION,
+            patterns_hash: patterns_hash.to_string(),
+            resolved_dirs: prune_and_sort_rel_dirs(resolved_dirs.to_vec()),
+        };
+        let bytes = serde_json::to_vec_pretty(&payload)?;
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
+        fs::write(&tmp, bytes).with_context(|| {
+            format!(
+                "failed to write temporary passthrough state cache {}",
+                tmp.display()
+            )
+        })?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| {
+                format!(
+                    "failed to atomically replace passthrough state cache {}",
+                    path.display()
+                )
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Default per-mount passthrough state cache path under `%LOCALAPPDATA%\TideCache\state\`,
+/// isolated by `guid_short_for_sync_root` (matching `heat_<guid>.state` and `cache_<guid>.state`).
+pub fn default_passthrough_state_file(sync_root: &Path) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("TideCache")
+        .join("state");
+    let guid = crate::ipc::guid_short_for_sync_root(sync_root);
+    base.join(format!("passthrough_{}.json", guid))
+}
+
+/// Sort shallowest first (case-insensitive tie-break), deduplicate, and prune any descendant
+/// whose ancestor is already in the set so nested junctions are never created.
+pub fn prune_and_sort_rel_dirs(candidates: Vec<String>) -> Vec<String> {
+    let mut normalized: Vec<String> = candidates
+        .into_iter()
+        .filter_map(|raw| {
+            let rel = raw.trim().replace('/', "\\");
+            let rel = rel.trim_matches('\\');
+            if rel.is_empty() {
+                None
+            } else {
+                Some(rel.to_string())
+            }
+        })
+        .collect();
+    normalized.sort_by(|a, b| {
         let da = a.matches('\\').count();
         let db = b.matches('\\').count();
         da.cmp(&db)
-            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+            .then_with(|| a.to_lowercase().cmp(&b.to_lowercase()))
     });
 
     let mut kept: Vec<String> = Vec::new();
     let mut kept_lower: Vec<String> = Vec::new();
-    for rel in candidates {
-        let lower = rel.to_ascii_lowercase();
+    for rel in normalized {
+        let lower = rel.to_lowercase();
         let covered = kept_lower.iter().any(|anc| {
             lower == *anc
                 || (lower.starts_with(anc.as_str())
@@ -650,6 +776,162 @@ pub fn resolve_passthrough_dirs(cold_store: &Path, passthrough_dirs: &[String]) 
         }
     }
     kept
+}
+
+/// Ensure a single relative directory `rel` inside `sync_root` is an NTFS Directory Junction
+/// pointing to `cold_store\<rel>`, enforcing the zero-dirty-file safety check before migrating
+/// any pre-existing placeholder directory.
+///
+/// - When `create_cold_if_missing == true` (literal rules), creates `cold_store\<rel>` if absent.
+/// - When `create_cold_if_missing == false` (cached glob entries / reconcile), skips silently if
+///   `cold_store\<rel>` no longer exists on HDD so deleted directories are never recreated.
+///
+/// Returns `true` if the junction is verified or created in place, `false` if skipped/refused/failed.
+pub fn ensure_single_passthrough_junction(
+    cold_store: &Path,
+    sync_root: &Path,
+    rel: &str,
+    create_cold_if_missing: bool,
+) -> bool {
+    let cold_sub = cold_store.join(rel);
+    let sync_sub = sync_root.join(rel);
+
+    if create_cold_if_missing {
+        if let Err(e) = fs::create_dir_all(&cold_sub) {
+            crate::tc_warn!(
+                "ENTRY",
+                "failed to ensure passthrough cold dir {}: {:#}",
+                cold_sub.display(),
+                e
+            );
+            return false;
+        }
+    } else if !cold_sub.is_dir() {
+        crate::tc_debug!(
+            "ENTRY",
+            "skipping stale cached passthrough dir {} (cold_store dir no longer exists)",
+            rel
+        );
+        return false;
+    }
+
+    if let Ok(Some(existing)) = get_junction_target(&sync_sub) {
+        if normalize_win_path(&existing) == normalize_win_path(&cold_sub) {
+            return true;
+        }
+    }
+
+    // If sync_sub already exists as a non-junction directory (e.g. CFAPI placeholder dir),
+    // FSCTL_SET_REPARSE_POINT will fail with ERROR_CLOUD_FILE_ACCESS_DENIED (0x8007018B)
+    // or ERROR_DIR_NOT_EMPTY. Safely migrate it ONLY when zero dirty files exist inside.
+    if let Ok(meta) = fs::symlink_metadata(&sync_sub) {
+        if !meta.file_type().is_symlink() {
+            if !meta.is_dir() {
+                crate::tc_warn!(
+                    "ENTRY",
+                    "skipping passthrough_dirs {}: {} exists and is not a directory",
+                    rel,
+                    sync_sub.display()
+                );
+                return false;
+            }
+            match find_first_dirty_file_in_dir(&sync_sub) {
+                Ok(Some(dirty_path)) => {
+                    crate::tc_warn!(
+                        "ENTRY",
+                        "refusing to migrate {} to passthrough junction: un-flushed dirty file detected ({})",
+                        sync_sub.display(),
+                        dirty_path.display()
+                    );
+                    return false;
+                }
+                Err(e) => {
+                    crate::tc_warn!(
+                        "ENTRY",
+                        "refusing to migrate {} to passthrough junction: dirty check failed ({:#})",
+                        sync_sub.display(),
+                        e
+                    );
+                    return false;
+                }
+                Ok(None) => {
+                    if let Err(e) = fs::remove_dir_all(&sync_sub) {
+                        crate::tc_warn!(
+                            "ENTRY",
+                            "failed to remove clean placeholder dir {} before passthrough junction creation: {:#}",
+                            sync_sub.display(),
+                            e
+                        );
+                        return false;
+                    }
+                    crate::tc_info!(
+                        "ENTRY",
+                        "migrated clean placeholder directory {} to passthrough junction -> {}",
+                        sync_sub.display(),
+                        cold_sub.display()
+                    );
+                }
+            }
+        }
+    }
+
+    if let Err(e) = set_junction_target(&sync_sub, &cold_sub) {
+        crate::tc_warn!(
+            "ENTRY",
+            "failed to create passthrough junction {} -> {}: {:#}",
+            sync_sub.display(),
+            cold_sub.display(),
+            e
+        );
+        return false;
+    }
+    true
+}
+
+/// Expand `passthrough_dirs` entries into concrete relative Windows paths (`\`-separated)
+/// under `cold_store`.
+///
+/// - Literal entries (no `*`, `?`, `[`, `{`) are returned verbatim (so non-existent dirs can
+///   still be pre-created as passthrough junctions, preserving backward compatibility).
+/// - Glob entries (e.g. `**/Game/Logs`, `**/Logs`, `WeGameApps/**/tgppatches`) are matched
+///   case-insensitively against existing directories under `cold_store` using path-aware
+///   `globset` semantics (`*` single segment, `**` recursive, symlinks/junctions skipped).
+/// - Overlapping ancestor/descendant matches are pruned so we never create a nested junction
+///   inside an already-junctioned passthrough directory.
+pub fn resolve_passthrough_dirs(cold_store: &Path, passthrough_dirs: &[String]) -> Vec<String> {
+    let rules = PassthroughRules::compile(passthrough_dirs);
+    let mut candidates: Vec<String> = rules.literals().to_vec();
+
+    if rules.has_globs() && cold_store.is_dir() {
+        let mut stack: Vec<(PathBuf, String)> = vec![(cold_store.to_path_buf(), String::new())];
+        while let Some((cur_dir, rel_prefix)) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&cur_dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() || ft.is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let rel_fwd = if rel_prefix.is_empty() {
+                    name
+                } else {
+                    format!("{}/{}", rel_prefix, name)
+                };
+                if rules.is_glob_match(&rel_fwd) {
+                    candidates.push(rel_fwd.replace('/', "\\"));
+                    // Do not descend into an already-matched passthrough directory.
+                    continue;
+                }
+                stack.push((entry.path(), rel_fwd));
+            }
+        }
+    }
+
+    prune_and_sort_rel_dirs(candidates)
 }
 
 /// Ensure configured `passthrough_dirs` exist as NTFS Junctions inside `sync_root`
@@ -670,84 +952,9 @@ pub fn ensure_passthrough_junctions(
     let resolved = resolve_passthrough_dirs(cold_store, passthrough_dirs);
     let mut configured = 0usize;
     for rel in &resolved {
-        let cold_sub = cold_store.join(rel);
-        let sync_sub = sync_root.join(rel);
-        fs::create_dir_all(&cold_sub).with_context(|| {
-            format!(
-                "failed to ensure passthrough cold dir {}",
-                cold_sub.display()
-            )
-        })?;
-        if let Ok(Some(existing)) = get_junction_target(&sync_sub) {
-            if normalize_win_path(&existing) == normalize_win_path(&cold_sub) {
-                configured += 1;
-                continue;
-            }
+        if ensure_single_passthrough_junction(cold_store, sync_root, rel, true) {
+            configured += 1;
         }
-        // If sync_sub already exists as a non-junction directory (e.g. CFAPI placeholder dir),
-        // FSCTL_SET_REPARSE_POINT will fail with ERROR_CLOUD_FILE_ACCESS_DENIED (0x8007018B)
-        // or ERROR_DIR_NOT_EMPTY. Safely migrate it ONLY when zero dirty files exist inside.
-        if let Ok(meta) = fs::symlink_metadata(&sync_sub) {
-            if !meta.file_type().is_symlink() {
-                if !meta.is_dir() {
-                    crate::tc_warn!(
-                        "ENTRY",
-                        "skipping passthrough_dirs {}: {} exists and is not a directory",
-                        rel,
-                        sync_sub.display()
-                    );
-                    continue;
-                }
-                match find_first_dirty_file_in_dir(&sync_sub) {
-                    Ok(Some(dirty_path)) => {
-                        crate::tc_warn!(
-                            "ENTRY",
-                            "refusing to migrate {} to passthrough junction: un-flushed dirty file detected ({})",
-                            sync_sub.display(),
-                            dirty_path.display()
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        crate::tc_warn!(
-                            "ENTRY",
-                            "refusing to migrate {} to passthrough junction: dirty check failed ({:#})",
-                            sync_sub.display(),
-                            e
-                        );
-                        continue;
-                    }
-                    Ok(None) => {
-                        if let Err(e) = fs::remove_dir_all(&sync_sub) {
-                            crate::tc_warn!(
-                                "ENTRY",
-                                "failed to remove clean placeholder dir {} before passthrough junction creation: {:#}",
-                                sync_sub.display(),
-                                e
-                            );
-                            continue;
-                        }
-                        crate::tc_info!(
-                            "ENTRY",
-                            "migrated clean placeholder directory {} to passthrough junction -> {}",
-                            sync_sub.display(),
-                            cold_sub.display()
-                        );
-                    }
-                }
-            }
-        }
-        if let Err(e) = set_junction_target(&sync_sub, &cold_sub) {
-            crate::tc_warn!(
-                "ENTRY",
-                "failed to create passthrough junction {} -> {}: {:#}",
-                sync_sub.display(),
-                cold_sub.display(),
-                e
-            );
-            continue;
-        }
-        configured += 1;
     }
     Ok(configured)
 }
@@ -881,6 +1088,10 @@ pub struct EntryController {
     cold_store: PathBuf,
     sync_root: PathBuf,
     cfg: RwLock<EntrySection>,
+    passthrough_rules: RwLock<Arc<PassthroughRules>>,
+    passthrough_state_file: RwLock<PathBuf>,
+    passthrough_cached_dirs: Mutex<Vec<String>>,
+    passthrough_refresh_pending: AtomicBool,
     mode: AtomicU8,
     policy_atomic: AtomicU8,
     switching_to: AtomicU8,
@@ -929,11 +1140,17 @@ impl EntryController {
         let initial_mode = EntryMode::parse(&entry_cfg.default_mode).unwrap_or(EntryMode::Cold);
         let defer = Arc::new(AtomicBool::new(initial_mode == EntryMode::Cold));
         let init_ov = dirty_tracker.watcher_overflows.load(Ordering::Acquire);
+        let initial_rules = Arc::new(PassthroughRules::compile(&entry_cfg.passthrough_dirs));
+        let state_file = default_passthrough_state_file(&sync_root);
         Arc::new(Self {
             entry_path,
             cold_store,
             sync_root,
             cfg: RwLock::new(entry_cfg),
+            passthrough_rules: RwLock::new(initial_rules),
+            passthrough_state_file: RwLock::new(state_file),
+            passthrough_cached_dirs: Mutex::new(Vec::new()),
+            passthrough_refresh_pending: AtomicBool::new(false),
             mode: AtomicU8::new(initial_mode as u8),
             policy_atomic: AtomicU8::new(EntryControlPolicy::Auto as u8),
             switching_to: AtomicU8::new(0),
@@ -1288,9 +1505,12 @@ impl EntryController {
         self.cold_changes_pending.store(true, Ordering::Release);
     }
 
-    /// Returns `true` when Cold mode has pending startup or idle-settled changes that should
-    /// be pre-reconciled in the background so the next `Cold -> Hot` switch is instant (0 ms).
+    /// Returns `true` when pending startup, idle-settled cold changes, or a pending
+    /// passthrough glob refresh should be reconciled in the background.
     pub fn should_background_pre_reconcile(&self) -> bool {
+        if self.passthrough_refresh_pending.load(Ordering::Acquire) {
+            return true;
+        }
         if self.mode() != EntryMode::Cold {
             return false;
         }
@@ -1310,7 +1530,7 @@ impl EntryController {
         }
     }
 
-    /// Run startup/idle background pre-reconcile while staying in Cold mode.
+    /// Run startup/idle background pre-reconcile (or a deferred passthrough glob refresh).
     /// Uses non-blocking `try_lock` so foreground manual/auto switches are never stalled.
     pub fn try_background_pre_reconcile(&self) -> Result<bool> {
         if !self.should_background_pre_reconcile() {
@@ -1325,18 +1545,23 @@ impl EntryController {
         let cfg = self.config_snapshot();
         let t0 = Instant::now();
         let has_skipped_errors = self.run_alignment_reconcile_locked(&cfg)?;
-        self.needs_startup_reconcile.store(false, Ordering::Release);
-        let still_pending = has_skipped_errors || {
-            let dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
-            dc.need_full_reconcile || !dc.paths.is_empty()
-        };
+        if self.mode() == EntryMode::Cold {
+            self.needs_startup_reconcile.store(false, Ordering::Release);
+        }
+        let still_pending = has_skipped_errors
+            || self.passthrough_refresh_pending.load(Ordering::Acquire)
+            || {
+                let dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+                dc.need_full_reconcile || !dc.paths.is_empty()
+            };
         self.cold_changes_pending
             .store(still_pending, Ordering::Release);
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         crate::tc_info!(
             "ENTRY",
-            "background pre-reconcile completed in {} ms (cold mode active; skipped_errors={})",
+            "background pre-reconcile completed in {} ms (mode={}; skipped_errors={})",
             elapsed_ms,
+            self.mode().as_str(),
             has_skipped_errors
         );
         Ok(true)
@@ -1346,11 +1571,158 @@ impl EntryController {
         self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// Override the persisted passthrough state cache file path (primarily for isolated tests).
+    pub fn set_passthrough_state_file(&self, path: PathBuf) {
+        *self
+            .passthrough_state_file
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = path;
+    }
+
+    pub fn passthrough_refresh_pending(&self) -> bool {
+        self.passthrough_refresh_pending.load(Ordering::Acquire)
+    }
+
+    pub fn passthrough_rules_snapshot(&self) -> Arc<PassthroughRules> {
+        Arc::clone(
+            &self
+                .passthrough_rules
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// Atomically replace the persisted passthrough glob cache after a clean full reconcile.
+    /// Guards against concurrent `update_config` by verifying `run_patterns_hash` inside
+    /// `passthrough_cached_dirs.lock()` (after `update_config` has already published any newer
+    /// `passthrough_rules`) before persisting or clearing `passthrough_refresh_pending`.
+    pub fn commit_passthrough_cache_snapshot(
+        &self,
+        run_patterns_hash: &str,
+        matched_dirs: &[String],
+    ) {
+        let pruned = prune_and_sort_rel_dirs(matched_dirs.to_vec());
+        let state_file = self
+            .passthrough_state_file
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut cached = self
+            .passthrough_cached_dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rules = self.passthrough_rules_snapshot();
+        if !rules.has_globs() || rules.patterns_hash() != Some(run_patterns_hash) {
+            return;
+        }
+        *cached = pruned.clone();
+        if let Err(e) =
+            PassthroughStateCache::save_atomic(&state_file, run_patterns_hash, &pruned)
+        {
+            crate::tc_warn!(
+                "ENTRY",
+                "failed to persist passthrough state cache {}: {:#}",
+                state_file.display(),
+                e
+            );
+        }
+        self.passthrough_refresh_pending
+            .store(false, Ordering::Release);
+    }
+
+    /// Merge newly discovered passthrough directories from incremental sync into the cache.
+    pub fn record_discovered_passthrough_dirs(&self, newly_matched: &[String]) {
+        if newly_matched.is_empty() {
+            return;
+        }
+        let state_file = self
+            .passthrough_state_file
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut cached = self
+            .passthrough_cached_dirs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let rules = self.passthrough_rules_snapshot();
+        let Some(hash) = rules.patterns_hash() else {
+            return;
+        };
+        let mut merged = cached.clone();
+        merged.extend(newly_matched.iter().cloned());
+        let pruned = prune_and_sort_rel_dirs(merged);
+        if pruned != *cached || !state_file.exists() {
+            *cached = pruned.clone();
+            if let Err(e) = PassthroughStateCache::save_atomic(&state_file, hash, &pruned) {
+                crate::tc_warn!(
+                    "ENTRY",
+                    "failed to update passthrough state cache {}: {:#}",
+                    state_file.display(),
+                    e
+                );
+            }
+        }
+    }
+
     pub fn update_config(&self, new_cfg: EntrySection) {
-        let passthrough = new_cfg.passthrough_dirs.clone();
+        let new_rules = Arc::new(PassthroughRules::compile(&new_cfg.passthrough_dirs));
         *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = new_cfg;
-        if !passthrough.is_empty() {
-            let _ = ensure_passthrough_junctions(&self.cold_store, &self.sync_root, &passthrough);
+        let old_rules = {
+            let mut guard = self
+                .passthrough_rules
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, Arc::clone(&new_rules))
+        };
+
+        // Apply literal passthrough rules synchronously in O(1).
+        for rel in new_rules.literals() {
+            ensure_single_passthrough_junction(&self.cold_store, &self.sync_root, rel, true);
+        }
+
+        // Glob rules never walk cold_store on the IPC hot path: serialize cache & pending state
+        // under `passthrough_cached_dirs` so a concurrent `commit_passthrough_cache_snapshot`
+        // cannot overwrite newer rules or clear `passthrough_refresh_pending`.
+        if new_rules.has_globs() {
+            if !old_rules.has_globs() || new_rules.patterns_hash() != old_rules.patterns_hash() {
+                {
+                    let mut cached = self
+                        .passthrough_cached_dirs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    cached.clear();
+                    self.passthrough_refresh_pending
+                        .store(true, Ordering::Release);
+                }
+                {
+                    let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+                    dc.need_full_reconcile = true;
+                    dc.last_event_at = None;
+                }
+                self.cold_changes_pending.store(true, Ordering::Release);
+                crate::tc_info!(
+                    "ENTRY",
+                    "passthrough glob rules updated; scheduled non-blocking background reconcile"
+                );
+            }
+        } else {
+            {
+                let mut cached = self
+                    .passthrough_cached_dirs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cached.clear();
+                self.passthrough_refresh_pending
+                    .store(false, Ordering::Release);
+                if old_rules.has_globs() {
+                    let state_file = self
+                        .passthrough_state_file
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let _ = fs::remove_file(&state_file);
+                }
+            }
         }
     }
 
@@ -1415,18 +1787,86 @@ impl EntryController {
         let cfg = self.config_snapshot();
         let default_mode = EntryMode::parse(&cfg.default_mode).unwrap_or(EntryMode::Cold);
 
-        // Ensure user-configured passthrough_dirs junctions inside sync_root first.
-        if !cfg.passthrough_dirs.is_empty() {
-            let count = ensure_passthrough_junctions(
-                &self.cold_store,
-                &self.sync_root,
-                &cfg.passthrough_dirs,
-            )?;
-            if count > 0 {
+        // Ensure user-configured passthrough_dirs in O(1) without walking cold_store:
+        // 1) Literal rules are applied synchronously (creating cold dirs if absent).
+        // 2) Glob rules use the persisted state cache on fingerprint match (skipping deleted
+        //    cold dirs without recreating them), or schedule a background full reconcile on miss.
+        let rules = Arc::new(PassthroughRules::compile(&cfg.passthrough_dirs));
+        *self
+            .passthrough_rules
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::clone(&rules);
+
+        let mut literal_applied = 0usize;
+        for rel in rules.literals() {
+            if ensure_single_passthrough_junction(&self.cold_store, &self.sync_root, rel, true) {
+                literal_applied += 1;
+            }
+        }
+        if rules.has_globs() {
+            let state_file = self
+                .passthrough_state_file
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(cache) = PassthroughStateCache::load(&state_file)
+                .filter(|c| rules.patterns_hash() == Some(c.patterns_hash.as_str()))
+            {
+                let mut verified = Vec::new();
+                for rel in &cache.resolved_dirs {
+                    if ensure_single_passthrough_junction(
+                        &self.cold_store,
+                        &self.sync_root,
+                        rel,
+                        false,
+                    ) {
+                        verified.push(rel.clone());
+                    }
+                }
+                let hit_count = verified.len();
+                *self
+                    .passthrough_cached_dirs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = verified;
+                self.passthrough_refresh_pending
+                    .store(false, Ordering::Release);
                 crate::tc_info!(
                     "ENTRY",
-                    "configured {} passthrough junction(s) inside sync_root",
-                    count
+                    "passthrough startup O(1) cache hit: {} literal(s), {} cached glob dir(s) verified",
+                    literal_applied,
+                    hit_count
+                );
+            } else {
+                self.passthrough_cached_dirs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+                self.passthrough_refresh_pending
+                    .store(true, Ordering::Release);
+                {
+                    let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
+                    dc.need_full_reconcile = true;
+                    dc.last_event_at = None;
+                }
+                self.cold_changes_pending.store(true, Ordering::Release);
+                crate::tc_info!(
+                    "ENTRY",
+                    "passthrough startup cache miss ({} literal(s) applied); deferred glob scan to background reconcile",
+                    literal_applied
+                );
+            }
+        } else {
+            self.passthrough_cached_dirs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            self.passthrough_refresh_pending
+                .store(false, Ordering::Release);
+            if literal_applied > 0 {
+                crate::tc_info!(
+                    "ENTRY",
+                    "configured {} literal passthrough junction(s) inside sync_root",
+                    literal_applied
                 );
             }
         }
@@ -1539,7 +1979,7 @@ impl EntryController {
         Ok(())
     }
 
-    /// Replay a list of relative paths incrementally via `reconcile_single_path_with_dir_walk`.
+    /// Replay a list of relative paths incrementally via `reconcile_single_path_with_passthrough`.
     fn replay_incremental_paths_locked(
         &self,
         mut paths: Vec<(String, bool)>,
@@ -1552,18 +1992,28 @@ impl EntryController {
             Some(p) => fe.invalidate_path(p),
             None => fe.invalidate_all(),
         };
+        let rules = self.passthrough_rules_snapshot();
+        let pt_ref: Option<&dyn PassthroughIntercept> = if rules.has_globs() {
+            Some(self)
+        } else {
+            None
+        };
         let mut agg = ReconcileStats::default();
         let total_paths = paths.len();
         for (rel, allow_dir_walk) in paths {
-            let st = reconcile_single_path_with_dir_walk(
+            let st = reconcile_single_path_with_passthrough(
                 &self.cold_store,
                 &self.sync_root,
                 &rel,
                 Some(&self.dirty_tracker),
                 Some(&inv_fn),
                 allow_dir_walk,
+                pt_ref,
             );
             agg.merge_from(&st);
+        }
+        if !agg.passthrough_matched_dirs.is_empty() {
+            self.record_discovered_passthrough_dirs(&agg.passthrough_matched_dirs);
         }
         self.metrics
             .set_last_reconcile(ReconcileSummary::from_stats(&agg));
@@ -1613,6 +2063,7 @@ impl EntryController {
         }
 
         let need_startup = self.needs_startup_reconcile.load(Ordering::Acquire);
+        let need_passthrough_refresh = self.passthrough_refresh_pending.load(Ordering::Acquire);
         let (need_full, deferred_paths) = {
             let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
             let full = dc.need_full_reconcile;
@@ -1622,8 +2073,8 @@ impl EntryController {
             (full, paths)
         };
 
-        // Fast path 1: Running Cold-mode incremental path queue (no startup/overflow full walk).
-        if !need_startup && !need_full {
+        // Fast path 1: Running Cold-mode incremental path queue (no startup/overflow/glob-refresh full walk).
+        if !need_startup && !need_full && !need_passthrough_refresh {
             if deferred_paths.is_empty() {
                 return Ok(false);
             }
@@ -1636,20 +2087,34 @@ impl EntryController {
             }
             return Ok(false);
         }
-        // Fallback: Paired single-pass full reconcile.
+        // Fallback: Paired single-pass full reconcile with passthrough glob interception.
+        let rules_snap = self.passthrough_rules_snapshot();
+        let pt_ref: Option<&dyn PassthroughIntercept> = if rules_snap.has_globs() {
+            Some(self)
+        } else {
+            None
+        };
         let inv_fn = || self.fetch_engine.invalidate_handles();
-        match reconcile_cold_to_sync_cancellable(
+        match reconcile_cold_to_sync_with_passthrough(
             &self.cold_store,
             &self.sync_root,
             Some(&self.dirty_tracker),
             Some(&inv_fn),
             None,
+            4,
+            pt_ref,
         ) {
             Ok(st) => {
                 self.metrics
                     .set_last_reconcile(ReconcileSummary::from_stats(&st));
                 if st.errors_skipped == 0 {
                     self.metrics.record_cold_io_ok();
+                    if let Some(hash) = rules_snap.patterns_hash() {
+                        self.commit_passthrough_cache_snapshot(
+                            hash,
+                            &st.passthrough_matched_dirs,
+                        );
+                    }
                 } else {
                     let mut dc = self.deferred_cold.lock().unwrap_or_else(|e| e.into_inner());
                     dc.need_full_reconcile = true;
@@ -1663,15 +2128,17 @@ impl EntryController {
                     || st.files_added > 0
                     || st.files_updated > 0
                     || st.files_deleted > 0
+                    || !st.passthrough_matched_dirs.is_empty()
                 {
                     crate::tc_info!(
                         "ENTRY",
-                        "pre-Hot alignment: dirs={} added={} updated={} deleted={} conflicts={}",
+                        "pre-Hot alignment: dirs={} added={} updated={} deleted={} conflicts={} passthrough_globs={}",
                         st.dirs_added,
                         st.files_added,
                         st.files_updated,
                         st.files_deleted,
-                        st.conflicts_preserved
+                        st.conflicts_preserved,
+                        st.passthrough_matched_dirs.len()
                     );
                 }
                 Ok(st.errors_skipped > 0)
@@ -1688,12 +2155,11 @@ impl EntryController {
             }
         }
     }
-
     /// Perform the physical `Cold -> Hot` flip while `transition_lock` is already held.
     fn flip_to_hot_locked(&self, cfg: &EntrySection) -> Result<()> {
-        let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Hot);
         let need_align = self.needs_startup_reconcile.load(Ordering::Acquire)
-            || self.cold_changes_pending.load(Ordering::Acquire);
+            || self.cold_changes_pending.load(Ordering::Acquire)
+            || self.passthrough_refresh_pending.load(Ordering::Acquire);
         if need_align {
             crate::tc_info!(
                 "ENTRY",
@@ -2109,7 +2575,8 @@ impl EntryController {
         let _sw = SwitchingGuard::enter(&self.switching_to, EntryMode::Hot);
         let t0 = Instant::now();
         let need_align = self.needs_startup_reconcile.load(Ordering::Acquire)
-            || self.cold_changes_pending.load(Ordering::Acquire);
+            || self.cold_changes_pending.load(Ordering::Acquire)
+            || self.passthrough_refresh_pending.load(Ordering::Acquire);
         if need_align {
             let has_skipped_errors = match self.run_alignment_reconcile_locked(&cfg) {
                 Ok(skipped) => skipped,
@@ -2319,6 +2786,20 @@ impl EntryController {
         }
     }
 
+}
+
+impl PassthroughIntercept for EntryController {
+    fn matches_glob(&self, rel_dir: &str) -> bool {
+        self.passthrough_rules_snapshot().is_glob_match(rel_dir)
+    }
+
+    fn ensure_junction(&self, cold_store: &Path, sync_root: &Path, rel_dir: &str) -> bool {
+        ensure_single_passthrough_junction(cold_store, sync_root, rel_dir, false)
+    }
+
+    fn on_discovered(&self, dirs: &[String]) {
+        self.record_discovered_passthrough_dirs(dirs);
+    }
 }
 
 enum EntryWorkerMsg {
@@ -3458,5 +3939,256 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn test_passthrough_state_cache_roundtrip_fingerprint_and_corrupt_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_passthrough_cache_unit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
 
+        // 1. Literal-only rules produce no glob hash and never match as globs.
+        let lit_only = PassthroughRules::compile(&["Logs".to_string(), "Replays/Temp".to_string()]);
+        assert!(!lit_only.has_globs());
+        assert_eq!(lit_only.patterns_hash(), None);
+        assert_eq!(
+            lit_only.literals(),
+            &[r"Logs".to_string(), r"Replays\Temp".to_string()]
+        );
+
+        // 2. Glob rules fingerprint is order-, case-, and slash-insensitive.
+        let rules_a = PassthroughRules::compile(&[
+            "**/Game/Logs".to_string(),
+            r"**\Cache".to_string(),
+            "Replays".to_string(),
+        ]);
+        let rules_b = PassthroughRules::compile(&[
+            "**/cache".to_string(),
+            "**/GAME/logs".to_string(),
+            "OtherLiteral".to_string(),
+        ]);
+        assert!(rules_a.has_globs());
+        assert_eq!(rules_a.patterns_hash(), rules_b.patterns_hash());
+        assert!(rules_a.is_glob_match(r"App\Game\Logs"));
+        assert!(rules_a.is_glob_match(r"Game\Logs"));
+        assert!(!rules_a.is_glob_match(r"App\Data"));
+
+        // 3. Atomic save + load round-trips with ancestor pruning and dedup.
+        let cache_file = base.join("passthrough_test.json");
+        let hash = rules_a.patterns_hash().unwrap().to_string();
+        PassthroughStateCache::save_atomic(
+            &cache_file,
+            &hash,
+            &[
+                r"Game\Logs\Sub".to_string(),
+                r"Game\Logs".to_string(),
+                r"game\logs".to_string(),
+                r"App\Cache".to_string(),
+            ],
+        )
+        .unwrap();
+        let loaded = PassthroughStateCache::load(&cache_file).expect("valid cache must load");
+        assert_eq!(loaded.patterns_hash, hash);
+        assert_eq!(
+            loaded.resolved_dirs,
+            vec![r"App\Cache".to_string(), r"Game\Logs".to_string()]
+        );
+
+        // 4. Corrupt JSON and version mismatch degrade cleanly to None (cache miss).
+        fs::write(&cache_file, b"{not valid json").unwrap();
+        assert_eq!(PassthroughStateCache::load(&cache_file), None);
+        fs::write(
+            &cache_file,
+            r#"{"version":999,"patterns_hash":"abc","resolved_dirs":["Logs"]}"#,
+        )
+        .unwrap();
+        assert_eq!(PassthroughStateCache::load(&cache_file), None);
+
+        // 5. Default state file path is isolated per sync_root.
+        let p1 = default_passthrough_state_file(Path::new(r"E:\TideCacheRootA"));
+        let p2 = default_passthrough_state_file(Path::new(r"E:\TideCacheRootB"));
+        assert_ne!(p1, p2);
+        assert!(p1
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("passthrough_"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_entry_controller_passthrough_o1_cache_hit_miss_hot_reload_and_stale_prune() {
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_entry_pt_o1_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold_dir = base.join("cold");
+        let sync_dir = base.join("sync");
+        let entry_dir = base.join("entry");
+        let state_file = base.join("state").join("passthrough_test.json");
+
+        // Pre-create parent dirs in sync_dir so reconcile traverses them cleanly outside CFAPI.
+        fs::create_dir_all(cold_dir.join(r"GameA\Logs")).unwrap();
+        fs::create_dir_all(cold_dir.join(r"GameA\Cache")).unwrap();
+        fs::create_dir_all(cold_dir.join(r"GameB\Logs")).unwrap();
+        fs::create_dir_all(sync_dir.join(r"GameA\Cache")).unwrap();
+        fs::create_dir_all(sync_dir.join("GameB")).unwrap();
+
+        let make_ctrl = |passthrough_dirs: Vec<String>| {
+            let mut cfg = EntrySection::default();
+            cfg.default_mode = "cold".to_string();
+            cfg.passthrough_dirs = passthrough_dirs;
+            let dirty = DirtyTracker::new();
+            let metrics = Arc::new(RuntimeMetrics::new());
+            let access = Arc::new(crate::eviction::AccessTracker::new(0));
+            let tbw = Arc::new(crate::tbw::TbwCounter::new(None));
+            let fetch = FetchEngine::new(cold_dir.clone(), 1, 0, access, tbw, false);
+            let ctrl = EntryController::new(
+                entry_dir.clone(),
+                cold_dir.clone(),
+                sync_dir.clone(),
+                cfg,
+                dirty,
+                fetch,
+                metrics,
+                None,
+            );
+            ctrl.set_passthrough_state_file(state_file.clone());
+            ctrl
+        };
+
+        // 0. Literal-only config must NEVER create the passthrough state cache file.
+        let lit_ctrl = make_ctrl(vec!["LiteralLogs".to_string()]);
+        lit_ctrl.init_on_startup().unwrap();
+        assert!(!state_file.exists(), "literal-only config must not write state cache");
+        assert!(get_junction_target(&sync_dir.join("LiteralLogs"))
+            .unwrap()
+            .is_some());
+        let _ = fs::remove_dir(&sync_dir.join("LiteralLogs"));
+        let _ = fs::remove_dir_all(&cold_dir.join("LiteralLogs"));
+
+        // 1. First startup with glob `**/Logs` (cache MISS):
+        //    init_on_startup MUST NOT walk cold_store synchronously; sets refresh_pending = true.
+        let ctrl1 = make_ctrl(vec!["**/Logs".to_string()]);
+        ctrl1.init_on_startup().unwrap();
+        assert!(ctrl1.passthrough_refresh_pending());
+        assert!(
+            get_junction_target(&sync_dir.join(r"GameA\Logs"))
+                .unwrap_or(None)
+                .is_none(),
+            "cache miss startup must not synchronously walk cold_store"
+        );
+        assert!(ctrl1.should_background_pre_reconcile());
+
+        // Background pre-reconcile discovers both dirs in one pass and saves state cache.
+        assert!(ctrl1.try_background_pre_reconcile().unwrap());
+        assert!(!ctrl1.passthrough_refresh_pending());
+        assert!(get_junction_target(&sync_dir.join(r"GameA\Logs"))
+            .unwrap()
+            .is_some());
+        assert!(get_junction_target(&sync_dir.join(r"GameB\Logs"))
+            .unwrap()
+            .is_some());
+        let saved = PassthroughStateCache::load(&state_file).expect("cache must be persisted");
+        assert_eq!(
+            saved.resolved_dirs,
+            vec![r"GameA\Logs".to_string(), r"GameB\Logs".to_string()]
+        );
+
+        // 2. Second startup with cache HIT:
+        //    Delete GameB\Logs from cold_store (stale entry) and add GameC\Logs (new dir).
+        //    Remove sync\GameA\Logs junction so we prove O(1) cache verification re-creates it.
+        fs::remove_dir_all(cold_dir.join(r"GameB\Logs")).unwrap();
+        fs::remove_dir(sync_dir.join(r"GameA\Logs")).unwrap();
+        fs::create_dir_all(cold_dir.join(r"GameC\Logs")).unwrap();
+        fs::create_dir_all(sync_dir.join("GameC")).unwrap();
+
+        let ctrl2 = make_ctrl(vec!["**/Logs".to_string()]);
+        ctrl2.init_on_startup().unwrap();
+        assert!(
+            !ctrl2.passthrough_refresh_pending(),
+            "cache hit must not mark passthrough_refresh_pending"
+        );
+        assert!(
+            get_junction_target(&sync_dir.join(r"GameA\Logs"))
+                .unwrap()
+                .is_some(),
+            "cached GameA\\Logs must be verified/restored in O(1) at startup"
+        );
+        assert!(
+            !cold_dir.join(r"GameB\Logs").exists(),
+            "deleted cold dir GameB\\Logs must NOT be recreated by O(1) startup check"
+        );
+        assert!(
+            get_junction_target(&sync_dir.join(r"GameC\Logs"))
+                .unwrap_or(None)
+                .is_none(),
+            "O(1) cache-hit startup must NOT walk cold_store to find uncached GameC\\Logs"
+        );
+
+        // 3. Hot-reload `update_config` adding `**/Cache` + literal `ExactDir`:
+        //    - Literal `ExactDir` applies synchronously in O(1).
+        //    - Glob `**/Cache` does NOT walk synchronously; marks refresh pending & returns immediately.
+        //    - Manual switch to Hot enforces pre-Hot alignment barrier, creating GameA\Cache & GameC\Logs
+        //      and pruning stale GameB\Logs from the cache before flipping to Hot.
+        let mut new_cfg = ctrl2.config_snapshot();
+        new_cfg.passthrough_dirs = vec![
+            "**/Logs".to_string(),
+            "**/Cache".to_string(),
+            "ExactDir".to_string(),
+        ];
+        ctrl2.update_config(new_cfg);
+        assert!(
+            get_junction_target(&sync_dir.join("ExactDir"))
+                .unwrap()
+                .is_some(),
+            "literal passthrough dir must apply synchronously on hot-reload"
+        );
+        assert!(
+            ctrl2.passthrough_refresh_pending(),
+            "glob fingerprint change must mark refresh pending"
+        );
+        assert!(
+            get_junction_target(&sync_dir.join(r"GameA\Cache"))
+                .unwrap_or(None)
+                .is_none(),
+            "glob hot-reload must be non-blocking (no foreground cold_store walk)"
+        );
+
+        // ManualHot enforces pre-Hot barrier!
+        let outcome = ctrl2
+            .set_policy(EntryControlPolicy::ManualHot, false)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            EntrySwitchOutcome::Switched {
+                mode: EntryMode::Hot,
+                ..
+            }
+        ));
+        assert!(!ctrl2.passthrough_refresh_pending());
+        assert!(get_junction_target(&sync_dir.join(r"GameA\Cache"))
+            .unwrap()
+            .is_some());
+        assert!(get_junction_target(&sync_dir.join(r"GameC\Logs"))
+            .unwrap()
+            .is_some());
+        let refreshed =
+            PassthroughStateCache::load(&state_file).expect("cache must be refreshed after barrier");
+        assert_eq!(
+            refreshed.resolved_dirs,
+            vec![
+                r"GameA\Cache".to_string(),
+                r"GameA\Logs".to_string(),
+                r"GameC\Logs".to_string()
+            ],
+            "stale GameB\\Logs must be pruned and new globs persisted"
+        );
+
+        let _ = fs::remove_dir(&entry_dir);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

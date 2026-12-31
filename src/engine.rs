@@ -11,7 +11,7 @@ use crate::eviction::{run_eviction_cycle_cancellable, AccessTracker, EvictionCon
 use crate::ipc::{IpcServer, RuntimeConfigSummary, StatusProvider, StatusSnapshot};
 use crate::logging::{resolve_log_file, unix_now_ms, LogLevel, LoggerConfig};
 use crate::metrics::{ColdStoreHealth, EvictionSummary, ReconcileSummary, RuntimeMetrics};
-use crate::reconcile::{reconcile_cold_to_sync_cancellable, ColdStoreWatcher};
+use crate::reconcile::{reconcile_cold_to_sync_with_passthrough, ColdStoreWatcher};
 use crate::sync_root::{InstanceGuard, SyncConnection};
 use crate::tbw::TbwCounter;
 use crate::writeback::{DirtyTracker, WritebackService};
@@ -520,7 +520,11 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 Arc::new(move |events, overflowed| ec.record_cold_events(events, overflowed))
                     as crate::reconcile::DeferredColdEventsCallback
             });
-        match ColdStoreWatcher::start_with_defer(
+        let passthrough_hook: Option<Arc<dyn crate::reconcile::PassthroughIntercept>> =
+            entry_controller
+                .as_ref()
+                .map(|c| Arc::clone(c) as Arc<dyn crate::reconcile::PassthroughIntercept>);
+        match ColdStoreWatcher::start_with_defer_and_passthrough(
             cold_store.clone(),
             sync_root.clone(),
             dirty_tracker.clone(),
@@ -529,6 +533,7 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             Some(Arc::clone(&access_tracker)),
             defer_flag,
             on_cold_events,
+            passthrough_hook,
         ) {
             Ok(w) => {
                 crate::tc_info!(
@@ -718,16 +723,29 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 let fe = Arc::clone(&fetch_engine_ref);
                 let m = Arc::clone(&metrics);
                 let stop_f = Arc::clone(&maintenance_stop);
+                let ec_opt = entry_controller.as_ref().map(Arc::clone);
                 reconcile_handle = std::thread::Builder::new()
                     .name("tidecache-reconcile".to_string())
                     .spawn(move || {
                         let inv_fn = || fe.invalidate_handles();
-                        let res = reconcile_cold_to_sync_cancellable(
+                        let rules_snap = ec_opt
+                            .as_ref()
+                            .map(|ec| ec.passthrough_rules_snapshot());
+                        let pt_ref: Option<&dyn crate::reconcile::PassthroughIntercept> =
+                            match (&ec_opt, &rules_snap) {
+                                (Some(ec), Some(rs)) if rs.has_globs() => {
+                                    Some(ec.as_ref() as &dyn crate::reconcile::PassthroughIntercept)
+                                }
+                                _ => None,
+                            };
+                        let res = reconcile_cold_to_sync_with_passthrough(
                             &cs,
                             &sr,
                             Some(&dt),
                             Some(&inv_fn),
                             Some(&stop_f),
+                            4,
+                            pt_ref,
                         );
                         let was_cancelled = stop_f.load(Ordering::Relaxed);
                         if !was_cancelled {
@@ -736,6 +754,14 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                                     m.set_last_reconcile(ReconcileSummary::from_stats(st));
                                     if st.errors_skipped == 0 {
                                         m.record_cold_io_ok();
+                                        if let (Some(ec), Some(rs)) = (&ec_opt, &rules_snap) {
+                                            if let Some(hash) = rs.patterns_hash() {
+                                                ec.commit_passthrough_cache_snapshot(
+                                                    hash,
+                                                    &st.passthrough_matched_dirs,
+                                                );
+                                            }
+                                        }
                                     } else {
                                         m.record_cold_io_err(
                                             None,

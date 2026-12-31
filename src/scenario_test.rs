@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use crate::config::TideConfig;
 use crate::engine::{run_mount_engine, MountRuntimeArgs, ReadyHandle};
-use crate::entry::{get_junction_target, normalize_win_path, set_junction_target};
+use crate::entry::{
+    default_passthrough_state_file, get_junction_target, normalize_win_path, set_junction_target,
+    PassthroughStateCache,
+};
 use crate::ipc::{send_ipc_post_json, send_ipc_request, InstanceDiscovery, StatusSnapshot};
 use crate::placeholder::{get_compressed_file_size, is_placeholder_in_sync, sync_placeholders};
 use crate::sync_root::{register_sync_root, unregister_sync_root};
@@ -201,7 +204,11 @@ fn prepare_fresh_sandbox(cold_dir: &Path, entry_dir: &Path, sync_dir: &Path) -> 
     let _ = fs::remove_dir(entry_dir);
     let _ = fs::remove_dir(sync_dir.join("OldLogs"));
     let _ = fs::remove_dir(sync_dir.join("DirtyLogs"));
+    let _ = fs::remove_dir(sync_dir.join(r"AppA\Logs"));
+    let _ = fs::remove_dir(sync_dir.join(r"AppA\Temp"));
+    let _ = fs::remove_dir(sync_dir.join(r"NewGame\Logs"));
     let _ = fs::remove_file(usn_temp_state_file(sync_dir));
+    let _ = fs::remove_file(default_passthrough_state_file(sync_dir));
     let _ = fs::remove_dir_all(sync_dir);
     let _ = fs::remove_dir_all(cold_dir);
     fs::create_dir_all(cold_dir)?;
@@ -214,7 +221,11 @@ fn cleanup_sandbox(hdd_sandbox: &Path, cold_dir: &Path, entry_dir: &Path, sync_d
     let _ = fs::remove_dir(entry_dir);
     let _ = fs::remove_dir(sync_dir.join("OldLogs"));
     let _ = fs::remove_dir(sync_dir.join("DirtyLogs"));
+    let _ = fs::remove_dir(sync_dir.join(r"AppA\Logs"));
+    let _ = fs::remove_dir(sync_dir.join(r"AppA\Temp"));
+    let _ = fs::remove_dir(sync_dir.join(r"NewGame\Logs"));
     let _ = fs::remove_file(usn_temp_state_file(sync_dir));
+    let _ = fs::remove_file(default_passthrough_state_file(sync_dir));
     let _ = unregister_sync_root(sync_dir);
     let _ = fs::remove_dir_all(sync_dir);
     let _ = fs::remove_dir_all(cold_dir);
@@ -646,7 +657,199 @@ fn gate3_passthrough_existing_dir_migration(
         );
     }
 
-    Ok("3a clean OldLogs migrated (0 dirty/wb, preexisting intact); 3b DirtyLogs migration refused & unsynced file preserved".to_string())
+    // Step 3c: First boot with glob `**/Logs` (no pre-existing state cache):
+    //          pre-Hot alignment barrier must discover AppA\Logs in one pass, create junction,
+    //          bypass writes with 0 dirty/wb, and persist passthrough_<guid>.json.
+    let state_file = default_passthrough_state_file(sync_dir);
+    let _ = fs::remove_file(&state_file);
+    fs::create_dir_all(cold_dir.join(r"AppA\Logs"))?;
+    let boot_log = pattern_bytes(4096, 0x65);
+    fs::write(cold_dir.join(r"AppA\Logs\boot.log"), &boot_log)?;
+
+    let mut cfg4 = make_base_config(entry_dir, cold_dir, sync_dir);
+    cfg4.entry.passthrough_dirs = vec!["**/Logs".to_string()];
+    let (shutdown4, _ready4, disc4, handle4) = start_engine(cfg4)?;
+    let (c4, b4) = switch_mode(&disc4, "manual_hot", false)?;
+    if c4 != 200 {
+        let _ = stop_engine(&shutdown4, handle4);
+        bail!("3c ManualHot failed: HTTP {} {}", c4, b4);
+    }
+    let app_a_logs_target = get_junction_target(&sync_dir.join(r"AppA\Logs")).ok().flatten();
+    let app_a_logs_ok = app_a_logs_target
+        .as_deref()
+        .map(|t| normalize_win_path(t) == normalize_win_path(&cold_dir.join(r"AppA\Logs")))
+        .unwrap_or(false);
+    let st4_before = get_status(&disc4)?;
+    let glob_live = pattern_bytes(6144, 0x66);
+    fs::write(entry_dir.join(r"AppA\Logs\glob_live.log"), &glob_live)?;
+    thread::sleep(Duration::from_millis(350));
+    let st4_after = get_status(&disc4)?;
+    let glob_direct_on_cold = cold_dir.join(r"AppA\Logs\glob_live.log").exists()
+        && sha256_file(&cold_dir.join(r"AppA\Logs\glob_live.log"))? == sha256_bytes(&glob_live);
+    let cache_after_3c = PassthroughStateCache::load(&state_file);
+    stop_engine(&shutdown4, handle4)?;
+
+    if !app_a_logs_ok || !glob_direct_on_cold {
+        bail!(
+            "3c glob passthrough barrier failed (junction={:?}, direct_on_cold={})",
+            app_a_logs_target,
+            glob_direct_on_cold
+        );
+    }
+    if st4_after.dirty_pending != 0 || st4_after.wb_completed != st4_before.wb_completed {
+        bail!(
+            "3c glob passthrough write triggered writeback (dirty {}->{}, wb {}->{})",
+            st4_before.dirty_pending,
+            st4_after.dirty_pending,
+            st4_before.wb_completed,
+            st4_after.wb_completed
+        );
+    }
+    let cache_3c_has_appa = cache_after_3c
+        .as_ref()
+        .map(|c| {
+            c.resolved_dirs
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(r"AppA\Logs"))
+        })
+        .unwrap_or(false);
+    if !cache_3c_has_appa {
+        bail!(
+            "3c state cache missing AppA\\Logs after barrier reconcile: {:?}",
+            cache_after_3c
+        );
+    }
+
+    // Step 3d: Second boot hitting state cache -> O(1) startup restores removed junction
+    //          immediately with passthrough_refresh_pending == false.
+    let _ = fs::remove_dir(sync_dir.join(r"AppA\Logs"));
+    let mut cfg5 = make_base_config(entry_dir, cold_dir, sync_dir);
+    cfg5.entry.passthrough_dirs = vec!["**/Logs".to_string()];
+    let (shutdown5, ready5, disc5, handle5) = start_engine(cfg5)?;
+    let ec5 = ready5
+        .entry_controller
+        .clone()
+        .context("3d missing entry_controller in ReadyHandle")?;
+    let refresh_pending_3d = ec5.passthrough_refresh_pending();
+    let app_a_restored_3d = get_junction_target(&sync_dir.join(r"AppA\Logs"))
+        .ok()
+        .flatten()
+        .map(|t| normalize_win_path(&t) == normalize_win_path(&cold_dir.join(r"AppA\Logs")))
+        .unwrap_or(false);
+    let (c5, b5) = switch_mode(&disc5, "manual_hot", false)?;
+    if c5 != 200 {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!("3d ManualHot failed: HTTP {} {}", c5, b5);
+    }
+    if refresh_pending_3d || !app_a_restored_3d {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!(
+            "3d O(1) cache-hit startup failed (refresh_pending={}, restored={})",
+            refresh_pending_3d,
+            app_a_restored_3d
+        );
+    }
+
+    // Step 3e: Runtime incremental self-discovery — create NewGame\Logs directly in cold_store
+    //          while running in Hot mode; passive ColdStoreWatcher must create junction & update cache.
+    fs::create_dir_all(cold_dir.join(r"NewGame\Logs"))?;
+    fs::write(cold_dir.join(r"NewGame\Logs\runtime.log"), b"rt-log")?;
+    let deadline_3e = Instant::now() + Duration::from_secs(5);
+    let mut newgame_ok = false;
+    while Instant::now() < deadline_3e {
+        let j_ok = get_junction_target(&sync_dir.join(r"NewGame\Logs"))
+            .ok()
+            .flatten()
+            .map(|t| normalize_win_path(&t) == normalize_win_path(&cold_dir.join(r"NewGame\Logs")))
+            .unwrap_or(false);
+        let c_ok = PassthroughStateCache::load(&state_file)
+            .map(|c| {
+                c.resolved_dirs
+                    .iter()
+                    .any(|d| d.eq_ignore_ascii_case(r"NewGame\Logs"))
+            })
+            .unwrap_or(false);
+        if j_ok && c_ok {
+            newgame_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    if !newgame_ok {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!(
+            "3e runtime ColdStoreWatcher failed to intercept NewGame\\Logs (junction={:?}, cache={:?})",
+            get_junction_target(&sync_dir.join(r"NewGame\Logs")).ok().flatten(),
+            PassthroughStateCache::load(&state_file)
+        );
+    }
+    let st5_before = get_status(&disc5)?;
+    let rt_write = pattern_bytes(4096, 0x67);
+    fs::write(entry_dir.join(r"NewGame\Logs\live_write.log"), &rt_write)?;
+    thread::sleep(Duration::from_millis(350));
+    let st5_after = get_status(&disc5)?;
+    let rt_direct = cold_dir.join(r"NewGame\Logs\live_write.log").exists()
+        && sha256_file(&cold_dir.join(r"NewGame\Logs\live_write.log"))? == sha256_bytes(&rt_write);
+    if !rt_direct || st5_after.dirty_pending != 0 || st5_after.wb_completed != st5_before.wb_completed
+    {
+        let _ = stop_engine(&shutdown5, handle5);
+        bail!(
+            "3e runtime NewGame\\Logs write failed passthrough check (direct={}, dirty {}->{}, wb {}->{})",
+            rt_direct,
+            st5_before.dirty_pending,
+            st5_after.dirty_pending,
+            st5_before.wb_completed,
+            st5_after.wb_completed
+        );
+    }
+
+    // Step 3f: Non-blocking hot-reload `update_config` adding `**/Temp` while running;
+    //          EntryAutoWatcher background refresh must create AppA\Temp junction & update cache.
+    fs::create_dir_all(cold_dir.join(r"AppA\Temp"))?;
+    fs::write(cold_dir.join(r"AppA\Temp\temp.dat"), b"tmp-data")?;
+    let mut updated_entry = ec5.config_snapshot();
+    updated_entry.passthrough_dirs = vec!["**/Logs".to_string(), "**/Temp".to_string()];
+    let t_reload = Instant::now();
+    ec5.update_config(updated_entry);
+    let reload_ms = t_reload.elapsed().as_millis();
+    let deadline_3f = Instant::now() + Duration::from_secs(5);
+    let mut temp_ok = false;
+    while Instant::now() < deadline_3f {
+        let j_ok = get_junction_target(&sync_dir.join(r"AppA\Temp"))
+            .ok()
+            .flatten()
+            .map(|t| normalize_win_path(&t) == normalize_win_path(&cold_dir.join(r"AppA\Temp")))
+            .unwrap_or(false);
+        let c_ok = !ec5.passthrough_refresh_pending()
+            && PassthroughStateCache::load(&state_file)
+                .map(|c| {
+                    c.resolved_dirs
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(r"AppA\Temp"))
+                })
+                .unwrap_or(false);
+        if j_ok && c_ok {
+            temp_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    stop_engine(&shutdown5, handle5)?;
+
+    if !temp_ok {
+        bail!(
+            "3f hot-reload background refresh failed for AppA\\Temp (reload_ms={}, pending={}, junction={:?}, cache={:?})",
+            reload_ms,
+            ec5.passthrough_refresh_pending(),
+            get_junction_target(&sync_dir.join(r"AppA\Temp")).ok().flatten(),
+            PassthroughStateCache::load(&state_file)
+        );
+    }
+
+    Ok(format!(
+        "3a clean OldLogs migrated (0 dirty/wb); 3b DirtyLogs refused; 3c glob barrier+cache ok; 3d O(1) cache-hit startup ok; 3e runtime NewGame\\Logs intercepted; 3f hot-reload ({} ms) background refresh ok",
+        reload_ms
+    ))
 }
 
 /// Gate 4: Phase 11 Foolproofing completion — force=true override + ExternalDrift self-sync.

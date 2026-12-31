@@ -27,6 +27,21 @@ use crate::writeback::DirtyTracker;
 
 pub const MAX_RECONCILE_SAMPLES: usize = 3;
 
+/// Optional hook passed into reconciliation to intercept Cold Store directories matching
+/// configured `passthrough_dirs` globs, create/migrate NTFS Junctions in-place, and prune
+/// subtree traversal.
+pub trait PassthroughIntercept: Send + Sync {
+    /// Returns `true` if `rel_dir` (`\`-separated relative path under `cold_store`) matches
+    /// an active glob pattern.
+    fn matches_glob(&self, rel_dir: &str) -> bool;
+    /// Ensure `sync_root\<rel_dir>` is an NTFS Junction pointing to `cold_store\<rel_dir>`,
+    /// enforcing the zero-dirty-file migration guard. Returns `true` if the junction is now
+    /// in place (or already was), `false` if refused (e.g. dirty file detected) or failed.
+    fn ensure_junction(&self, cold_store: &Path, sync_root: &Path, rel_dir: &str) -> bool;
+    /// Optional notification invoked after incremental sync discovers new passthrough dirs.
+    fn on_discovered(&self, _dirs: &[String]) {}
+}
+
 #[derive(Default, Debug)]
 pub struct ReconcileStats {
     pub dirs_added: usize,
@@ -45,8 +60,9 @@ pub struct ReconcileStats {
     pub conflict_samples: Vec<String>,
     /// Up to `MAX_RECONCILE_SAMPLES` relative paths skipped due to file locks.
     pub locked_samples: Vec<String>,
+    /// Relative directory paths matched and ensured as passthrough junctions during this pass.
+    pub passthrough_matched_dirs: Vec<String>,
 }
-
 impl ReconcileStats {
     pub fn record_conflict(&mut self, rel: &str) {
         self.conflicts_preserved += 1;
@@ -89,6 +105,15 @@ impl ReconcileStats {
             }
             if !self.locked_samples.iter().any(|x| x == s) {
                 self.locked_samples.push(s.clone());
+            }
+        }
+        for d in &other.passthrough_matched_dirs {
+            if !self
+                .passthrough_matched_dirs
+                .iter()
+                .any(|x| x.eq_ignore_ascii_case(d))
+            {
+                self.passthrough_matched_dirs.push(d.clone());
             }
         }
     }
@@ -197,6 +222,29 @@ pub fn reconcile_cold_to_sync_with_workers(
     stop_flag: Option<&AtomicBool>,
     workers: usize,
 ) -> Result<ReconcileStats> {
+    reconcile_cold_to_sync_with_passthrough(
+        cold_store,
+        sync_root,
+        dirty,
+        on_cold_change,
+        stop_flag,
+        workers,
+        None,
+    )
+}
+
+/// Paired single-pass full reconcile with bounded worker threads and optional glob-based
+/// passthrough directory interception + subtree pruning.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_cold_to_sync_with_passthrough(
+    cold_store: &Path,
+    sync_root: &Path,
+    dirty: Option<&DirtyTracker>,
+    on_cold_change: Option<&dyn Fn()>,
+    stop_flag: Option<&AtomicBool>,
+    workers: usize,
+    passthrough: Option<&dyn PassthroughIntercept>,
+) -> Result<ReconcileStats> {
     let worker_count = workers.clamp(1, 8);
     let mut stats = ReconcileStats::default();
 
@@ -214,8 +262,11 @@ pub fn reconcile_cold_to_sync_with_workers(
             }
             let mut subdirs = Vec::new();
             reconcile_dir_paired(
+                cold_store,
+                sync_root,
                 &item,
                 dirty,
+                passthrough,
                 &mut stats,
                 stop_flag,
                 &mut subdirs,
@@ -273,8 +324,11 @@ pub fn reconcile_cold_to_sync_with_workers(
 
                         subdirs.clear();
                         reconcile_dir_paired(
+                            cold_store,
+                            sync_root,
                             &item,
                             dirty,
+                            passthrough,
                             &mut local_stats,
                             stop_flag,
                             &mut subdirs,
@@ -401,9 +455,13 @@ fn remove_orphan_sync_dir(
     had_preserved
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile_dir_paired(
+    cold_root: &Path,
+    sync_root: &Path,
     item: &DirWorkItem,
     dirty: Option<&DirtyTracker>,
+    passthrough: Option<&dyn PassthroughIntercept>,
     stats: &mut ReconcileStats,
     stop_flag: Option<&AtomicBool>,
     out_subdirs: &mut Vec<DirWorkItem>,
@@ -495,12 +553,6 @@ fn reconcile_dir_paired(
             continue;
         }
 
-        let Ok(cold_meta) = entry.metadata() else {
-            stats.errors_skipped += 1;
-            dir_cold_errors += 1;
-            continue;
-        };
-
         let name_lower = name_str.to_lowercase();
         let existing_sync = sync_map.remove(&name_lower);
         let rel_str = join_rel(&item.rel_prefix, &name_str);
@@ -508,6 +560,14 @@ fn reconcile_dir_paired(
         let sync_target = ensure_long_prefix(&item.cur_sync.join(&file_name));
 
         if ft.is_dir() {
+            if let Some(pt) = passthrough {
+                if pt.matches_glob(&rel_str)
+                    && pt.ensure_junction(cold_root, sync_root, &rel_str)
+                {
+                    stats.passthrough_matched_dirs.push(rel_str);
+                    continue;
+                }
+            }
             match existing_sync {
                 Some(se) if se.is_symlink => {
                     // Passthrough NTFS Junction inside sync_root — leave bypassed to HDD.
@@ -521,42 +581,17 @@ fn reconcile_dir_paired(
                         sync_known_empty: false,
                     });
                 }
-                Some(se) if se.is_file => {
-                    if is_dirty_entry(&sync_target, &rel_str, dirty) {
-                        stats.record_conflict(&rel_str);
-                        continue;
-                    }
-                    if let Err(e) = fs::remove_file(&sync_target) {
-                        if is_lock_io_err(&e) {
-                            stats.record_locked(&rel_str);
-                        } else {
-                            stats.errors_skipped += 1;
-                        }
-                        continue;
-                    }
-                    if let Err(e) =
-                        create_dir_placeholder(&item.cur_sync, &file_name, &cold_meta, &rel_str)
-                    {
-                        crate::tc_log_dedup!(
-                            crate::logging::LogLevel::Error,
-                            "RECONCILE",
-                            &format!("dir_err:{}", rel_str),
-                            "dir placeholder failed {}: {:#}",
-                            rel_str,
-                            e
-                        );
-                        stats.errors_skipped += 1;
-                        continue;
-                    }
-                    stats.dirs_added += 1;
-                    out_subdirs.push(DirWorkItem {
-                        cur_cold: cold_path,
-                        cur_sync: sync_target,
-                        rel_prefix: rel_str,
-                        sync_known_empty: true,
-                    });
-                }
                 _ => {
+                    let Ok(cold_meta) = entry.metadata() else {
+                        stats.errors_skipped += 1;
+                        dir_cold_errors += 1;
+                        continue;
+                    };
+                    if let Some(se) = existing_sync {
+                        if !se.is_dir {
+                            let _ = fs::remove_file(&sync_target);
+                        }
+                    }
                     if let Err(e) =
                         create_dir_placeholder(&item.cur_sync, &file_name, &cold_meta, &rel_str)
                     {
@@ -580,7 +615,15 @@ fn reconcile_dir_paired(
                     });
                 }
             }
-        } else if ft.is_file() {
+            continue;
+        }
+
+        if ft.is_file() {
+            let Ok(cold_meta) = entry.metadata() else {
+                stats.errors_skipped += 1;
+                dir_cold_errors += 1;
+                continue;
+            };
             match existing_sync {
                 Some(se) if se.is_file && !se.is_symlink => {
                     // Pure in-RAM comparison from WIN32_FIND_DATAW: 0 syscalls for unchanged files!
@@ -674,11 +717,15 @@ fn reconcile_dir_paired(
 }
 
 /// Synchronize a single cold directory subtree into `sync_root` (used by `reconcile_single_path`).
+#[allow(clippy::too_many_arguments)]
 fn reconcile_subtree_from_dir(
+    cold_root: &Path,
+    sync_root: &Path,
     cur_cold: &Path,
     cur_sync: &Path,
     rel_prefix: &str,
     dirty: Option<&DirtyTracker>,
+    passthrough: Option<&dyn PassthroughIntercept>,
     stats: &mut ReconcileStats,
 ) {
     let mut queue = VecDeque::new();
@@ -690,49 +737,92 @@ fn reconcile_subtree_from_dir(
     });
     while let Some(item) = queue.pop_front() {
         let mut subdirs = Vec::new();
-        reconcile_dir_paired(&item, dirty, stats, None, &mut subdirs);
+        reconcile_dir_paired(
+            cold_root,
+            sync_root,
+            &item,
+            dirty,
+            passthrough,
+            stats,
+            None,
+            &mut subdirs,
+        );
         for sd in subdirs {
             queue.push_back(sd);
         }
     }
 }
 
+enum ParentEnsureResult {
+    Ready,
+    BypassedPassthrough,
+    Failed,
+}
+
 /// Ensure every ancestor directory placeholder exists under `sync_root` for `rel_str`.
+/// If any ancestor is already a passthrough junction (symlink) or matches an active passthrough
+/// glob rule, creates/preserves the junction and returns `BypassedPassthrough` so no placeholders
+/// are created beneath it.
 fn ensure_parent_dir_placeholders(
     cold_store: &Path,
     sync_root: &Path,
     rel_str: &str,
+    passthrough: Option<&dyn PassthroughIntercept>,
     stats: &mut ReconcileStats,
-) -> bool {
+) -> ParentEnsureResult {
     let rel_path = Path::new(rel_str);
     let Some(parent) = rel_path.parent() else {
-        return true;
+        return ParentEnsureResult::Ready;
     };
     if parent.as_os_str().is_empty() {
-        return true;
+        return ParentEnsureResult::Ready;
     }
     let mut cur_rel = PathBuf::new();
     for comp in parent.components() {
         let name = comp.as_os_str();
         let parent_sync = ensure_long_prefix(&sync_root.join(&cur_rel));
         cur_rel.push(name);
+        let cur_rel_str = cur_rel.to_string_lossy().replace('/', "\\");
         let target_sync = ensure_long_prefix(&sync_root.join(&cur_rel));
-        if target_sync.exists() {
+        if let Ok(meta) = fs::symlink_metadata(&target_sync) {
+            if meta.file_type().is_symlink() {
+                if let Some(pt) = passthrough {
+                    if pt.matches_glob(&cur_rel_str) {
+                        stats.passthrough_matched_dirs.push(cur_rel_str);
+                    }
+                }
+                return ParentEnsureResult::BypassedPassthrough;
+            }
+            if let Some(pt) = passthrough {
+                if pt.matches_glob(&cur_rel_str)
+                    && pt.ensure_junction(cold_store, sync_root, &cur_rel_str)
+                {
+                    stats.passthrough_matched_dirs.push(cur_rel_str);
+                    return ParentEnsureResult::BypassedPassthrough;
+                }
+            }
             continue;
+        }
+        if let Some(pt) = passthrough {
+            if pt.matches_glob(&cur_rel_str)
+                && pt.ensure_junction(cold_store, sync_root, &cur_rel_str)
+            {
+                stats.passthrough_matched_dirs.push(cur_rel_str);
+                return ParentEnsureResult::BypassedPassthrough;
+            }
         }
         let target_cold = ensure_long_prefix(&cold_store.join(&cur_rel));
         let Ok(meta) = fs::metadata(&target_cold) else {
             stats.errors_skipped += 1;
-            return false;
+            return ParentEnsureResult::Failed;
         };
-        let cur_rel_str = cur_rel.to_string_lossy().replace('/', "\\");
         if create_dir_placeholder(&parent_sync, name, &meta, &cur_rel_str).is_err() {
             stats.errors_skipped += 1;
-            return false;
+            return ParentEnsureResult::Failed;
         }
         stats.dirs_added += 1;
     }
-    true
+    ParentEnsureResult::Ready
 }
 
 /// Targeted incremental reconciliation for a single relative path reported by `ColdStoreWatcher`
@@ -744,7 +834,15 @@ pub fn reconcile_single_path(
     dirty: Option<&DirtyTracker>,
     on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
 ) -> ReconcileStats {
-    reconcile_single_path_inner(cold_store, sync_root, rel_raw, dirty, on_cold_change, true)
+    reconcile_single_path_inner(
+        cold_store,
+        sync_root,
+        rel_raw,
+        dirty,
+        on_cold_change,
+        true,
+        None,
+    )
 }
 
 /// Targeted incremental reconciliation with explicit control over whether an already-existing
@@ -765,9 +863,33 @@ pub fn reconcile_single_path_with_dir_walk(
         dirty,
         on_cold_change,
         allow_existing_dir_walk,
+        None,
     )
 }
 
+/// Targeted incremental reconciliation with optional glob-based passthrough directory interception.
+#[allow(clippy::too_many_arguments)]
+pub fn reconcile_single_path_with_passthrough(
+    cold_store: &Path,
+    sync_root: &Path,
+    rel_raw: &str,
+    dirty: Option<&DirtyTracker>,
+    on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
+    allow_existing_dir_walk: bool,
+    passthrough: Option<&dyn PassthroughIntercept>,
+) -> ReconcileStats {
+    reconcile_single_path_inner(
+        cold_store,
+        sync_root,
+        rel_raw,
+        dirty,
+        on_cold_change,
+        allow_existing_dir_walk,
+        passthrough,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reconcile_single_path_inner(
     cold_store: &Path,
     sync_root: &Path,
@@ -775,6 +897,7 @@ fn reconcile_single_path_inner(
     dirty: Option<&DirtyTracker>,
     on_cold_change: Option<&dyn Fn(Option<&str>) -> bool>,
     allow_existing_dir_walk: bool,
+    passthrough: Option<&dyn PassthroughIntercept>,
 ) -> ReconcileStats {
     let mut stats = ReconcileStats::default();
     let mut is_dir_change = false;
@@ -796,8 +919,25 @@ fn reconcile_single_path_inner(
                 return stats;
             }
             is_dir_change = true;
-            if !ensure_parent_dir_placeholders(cold_store, sync_root, &rel_str, &mut stats) {
+            if !matches!(
+                ensure_parent_dir_placeholders(
+                    cold_store,
+                    sync_root,
+                    &rel_str,
+                    passthrough,
+                    &mut stats,
+                ),
+                ParentEnsureResult::Ready
+            ) {
                 return stats;
+            }
+            if let Some(pt) = passthrough {
+                if pt.matches_glob(&rel_str)
+                    && pt.ensure_junction(cold_store, sync_root, &rel_str)
+                {
+                    stats.passthrough_matched_dirs.push(rel_str);
+                    return stats;
+                }
             }
             if !sync_target.exists() {
                 if let (Some(parent), Some(name)) = (sync_target.parent(), sync_target.file_name())
@@ -817,9 +957,27 @@ fn reconcile_single_path_inner(
                 // Passthrough NTFS Junction inside sync_root — leave bypassed to HDD.
                 return stats;
             }
-            reconcile_subtree_from_dir(&cold_path, &sync_target, &rel_str, dirty, &mut stats);
+            reconcile_subtree_from_dir(
+                cold_store,
+                sync_root,
+                &cold_path,
+                &sync_target,
+                &rel_str,
+                dirty,
+                passthrough,
+                &mut stats,
+            );
         } else if sym_meta.is_file() {
-            if !ensure_parent_dir_placeholders(cold_store, sync_root, &rel_str, &mut stats) {
+            if !matches!(
+                ensure_parent_dir_placeholders(
+                    cold_store,
+                    sync_root,
+                    &rel_str,
+                    passthrough,
+                    &mut stats,
+                ),
+                ParentEnsureResult::Ready
+            ) {
                 return stats;
             }
             if !sync_target.exists() {
@@ -975,6 +1133,31 @@ impl ColdStoreWatcher {
         defer_sync: Option<Arc<AtomicBool>>,
         on_cold_events: Option<DeferredColdEventsCallback>,
     ) -> Result<Self> {
+        Self::start_with_defer_and_passthrough(
+            cold_store,
+            sync_root,
+            dirty,
+            on_cold_change,
+            on_overflow,
+            access_tracker,
+            defer_sync,
+            on_cold_events,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_defer_and_passthrough(
+        cold_store: PathBuf,
+        sync_root: PathBuf,
+        dirty: Arc<DirtyTracker>,
+        on_cold_change: Option<Arc<dyn Fn(Option<&str>) -> bool + Send + Sync>>,
+        on_overflow: Option<Arc<dyn Fn() + Send + Sync>>,
+        access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
+        defer_sync: Option<Arc<AtomicBool>>,
+        on_cold_events: Option<DeferredColdEventsCallback>,
+        passthrough: Option<Arc<dyn PassthroughIntercept>>,
+    ) -> Result<Self> {
         let cold_wide = to_wide_path(&cold_store);
         let handle = unsafe {
             CreateFileW(
@@ -1034,6 +1217,7 @@ impl ColdStoreWatcher {
                     access_tracker,
                     defer_sync,
                     on_cold_events,
+                    passthrough,
                 )
             })?;
 
@@ -1188,6 +1372,7 @@ fn cold_sync_loop(
     access_tracker: Option<Arc<crate::eviction::AccessTracker>>,
     defer_sync: Option<Arc<AtomicBool>>,
     on_cold_events: Option<DeferredColdEventsCallback>,
+    passthrough: Option<Arc<dyn PassthroughIntercept>>,
 ) {
     let debounce = Duration::from_millis(500);
     let inv_ref = on_cold_change
@@ -1276,6 +1461,7 @@ fn cold_sync_loop(
                     Some(&dirty),
                     inv_ref,
                     allow_dir_walk,
+                    passthrough.as_deref(),
                 );
                 if st.files_deleted > 0 {
                     if let Some(ref at) = access_tracker {
@@ -1283,6 +1469,11 @@ fn cold_sync_loop(
                     }
                 }
                 agg.merge_from(&st);
+            }
+            if !agg.passthrough_matched_dirs.is_empty() {
+                if let Some(ref pt) = passthrough {
+                    pt.on_discovered(&agg.passthrough_matched_dirs);
+                }
             }
             if agg.dirs_added > 0
                 || agg.files_added > 0
@@ -1422,9 +1613,9 @@ mod tests {
         fs::create_dir_all(&cold_sub).unwrap();
         fs::create_dir_all(&sync_sub).unwrap();
         fs::write(cold_sub.join("existing.pak"), b"data").unwrap();
-
         // Existing dir + non-structural MODIFIED => skipped in O(1), no recursive walk
-        let st_skip = reconcile_single_path_inner(&cold, &sync, "GameData", None, None, false);
+        let st_skip =
+            reconcile_single_path_inner(&cold, &sync, "GameData", None, None, false, None);
         assert_eq!(st_skip.dir_walks_skipped, 1);
         assert_eq!(st_skip.files_added, 0);
         assert_eq!(st_skip.errors_skipped, 0);
@@ -1432,7 +1623,8 @@ mod tests {
         // Non-existent dir in sync_root + non-structural MODIFIED => must NOT skip
         let cold_new = cold.join("BrandNew");
         fs::create_dir_all(&cold_new).unwrap();
-        let st_new = reconcile_single_path_inner(&cold, &sync, "BrandNew", None, None, false);
+        let st_new =
+            reconcile_single_path_inner(&cold, &sync, "BrandNew", None, None, false, None);
         assert_eq!(st_new.dir_walks_skipped, 0);
         // Outside a registered CFAPI sync root, create_dir_placeholder fails -> errors_skipped == 1,
         // proving we entered the creation/walk path instead of skipping.
@@ -1474,13 +1666,14 @@ mod tests {
         }
 
         let t0 = Instant::now();
-        let st_before = reconcile_single_path_inner(&cold, &sync, "GameData", None, None, true);
+        let st_before =
+            reconcile_single_path_inner(&cold, &sync, "GameData", None, None, true, None);
         let before_us = t0.elapsed().as_micros();
 
         let t1 = Instant::now();
-        let st_after = reconcile_single_path_inner(&cold, &sync, "GameData", None, None, false);
+        let st_after =
+            reconcile_single_path_inner(&cold, &sync, "GameData", None, None, false, None);
         let after_us = t1.elapsed().as_micros();
-
         println!(
             "[VERIFY-1] 2000-file dir parent MODIFIED: before(walk)={} us (skipped={}) vs after(debounce-skip)={} us (skipped={}) -> {:.1}x faster",
             before_us,
@@ -1690,6 +1883,174 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn test_reconcile_full_passthrough_intercept_prunes_subtree_and_refuses_dirty() {
+        use crate::entry::{
+            ensure_single_passthrough_junction, get_junction_target, normalize_win_path,
+            PassthroughRules,
+        };
+
+        struct RulesIntercept(PassthroughRules);
+        impl PassthroughIntercept for RulesIntercept {
+            fn matches_glob(&self, rel_dir: &str) -> bool {
+                self.0.is_glob_match(rel_dir)
+            }
+            fn ensure_junction(&self, cold_store: &Path, sync_root: &Path, rel_dir: &str) -> bool {
+                ensure_single_passthrough_junction(cold_store, sync_root, rel_dir, false)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_reconcile_pt_full_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold = base.join("cold");
+        let sync = base.join("sync");
+
+        // GameA\Logs has nested files; sync\GameA exists so reconcile traverses into GameA.
+        fs::create_dir_all(cold.join(r"GameA\Logs\deep")).unwrap();
+        fs::write(cold.join(r"GameA\Logs\deep\nested.log"), b"log-data").unwrap();
+        fs::create_dir_all(sync.join("GameA")).unwrap();
+
+        // GameB\Logs already exists in sync with an un-flushed plain (dirty) file -> MUST refuse migration!
+        fs::create_dir_all(cold.join(r"GameB\Logs")).unwrap();
+        fs::create_dir_all(sync.join(r"GameB\Logs")).unwrap();
+        let dirty_file = sync.join(r"GameB\Logs\unsynced.log");
+        fs::write(&dirty_file, b"dirty-unsynced").unwrap();
+
+        let interceptor = RulesIntercept(PassthroughRules::compile(&["**/Logs".to_string()]));
+        let st = reconcile_cold_to_sync_with_passthrough(
+            &cold,
+            &sync,
+            None,
+            None,
+            None,
+            2,
+            Some(&interceptor),
+        )
+        .unwrap();
+
+        // GameA\Logs must be converted directly into a passthrough junction and its subtree pruned
+        // (zero placeholder creation errors from deep\nested.log!).
+        assert_eq!(st.errors_skipped, 0, "subtree must be pruned: {:?}", st);
+        let target_a = get_junction_target(&sync.join(r"GameA\Logs"))
+            .unwrap()
+            .expect("GameA\\Logs must be a passthrough junction");
+        assert_eq!(
+            normalize_win_path(&target_a),
+            normalize_win_path(&cold.join(r"GameA\Logs"))
+        );
+
+        // GameB\Logs must NOT be converted and dirty file must survive intact.
+        assert!(
+            get_junction_target(&sync.join(r"GameB\Logs"))
+                .unwrap_or(None)
+                .is_none(),
+            "dirty GameB\\Logs must not become a junction"
+        );
+        assert!(dirty_file.exists(), "dirty file must be preserved");
+
+        // Matched dirs reports GameA\Logs (not dirty-refused GameB\Logs).
+        assert_eq!(st.passthrough_matched_dirs, vec![r"GameA\Logs".to_string()]);
+
+        // Second pass when GameA\Logs is ALREADY a junction must still report it in matched dirs.
+        let st2 = reconcile_cold_to_sync_with_passthrough(
+            &cold,
+            &sync,
+            None,
+            None,
+            None,
+            2,
+            Some(&interceptor),
+        )
+        .unwrap();
+        assert_eq!(st2.passthrough_matched_dirs, vec![r"GameA\Logs".to_string()]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_reconcile_single_path_passthrough_intercept_new_dir_and_nested_file() {
+        use crate::entry::{
+            ensure_single_passthrough_junction, get_junction_target, normalize_win_path,
+            PassthroughRules,
+        };
+
+        struct RulesIntercept(PassthroughRules);
+        impl PassthroughIntercept for RulesIntercept {
+            fn matches_glob(&self, rel_dir: &str) -> bool {
+                self.0.is_glob_match(rel_dir)
+            }
+            fn ensure_junction(&self, cold_store: &Path, sync_root: &Path, rel_dir: &str) -> bool {
+                ensure_single_passthrough_junction(cold_store, sync_root, rel_dir, false)
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "tidecache_reconcile_pt_single_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let cold = base.join("cold");
+        let sync = base.join("sync");
+        fs::create_dir_all(cold.join(r"NewGame\Logs")).unwrap();
+        fs::write(cold.join(r"NewGame\Logs\run.log"), b"hello").unwrap();
+        fs::create_dir_all(sync.join("NewGame")).unwrap();
+
+        fs::create_dir_all(cold.join(r"OtherGame\Logs\sub")).unwrap();
+        fs::write(cold.join(r"OtherGame\Logs\sub\a.log"), b"nested").unwrap();
+        fs::create_dir_all(sync.join("OtherGame")).unwrap();
+
+        let interceptor = RulesIntercept(PassthroughRules::compile(&["**/Logs".to_string()]));
+
+        // Case 1: New matching dir event arrives directly.
+        let st1 = reconcile_single_path_with_passthrough(
+            &cold,
+            &sync,
+            r"NewGame\Logs",
+            None,
+            None,
+            true,
+            Some(&interceptor),
+        );
+        assert_eq!(st1.errors_skipped, 0);
+        assert_eq!(st1.dirs_added, 0, "must create junction, not dir placeholder");
+        assert_eq!(
+            st1.passthrough_matched_dirs,
+            vec![r"NewGame\Logs".to_string()]
+        );
+        let t1 = get_junction_target(&sync.join(r"NewGame\Logs"))
+            .unwrap()
+            .expect("NewGame\\Logs must be a junction");
+        assert_eq!(normalize_win_path(&t1), normalize_win_path(&cold.join(r"NewGame\Logs")));
+
+        // Case 2: Nested child file event arrives BEFORE parent dir event.
+        let st2 = reconcile_single_path_with_passthrough(
+            &cold,
+            &sync,
+            r"OtherGame\Logs\sub\a.log",
+            None,
+            None,
+            true,
+            Some(&interceptor),
+        );
+        assert_eq!(st2.errors_skipped, 0);
+        assert_eq!(st2.files_added, 0, "must not create file placeholder inside passthrough");
+        assert_eq!(
+            st2.passthrough_matched_dirs,
+            vec![r"OtherGame\Logs".to_string()]
+        );
+        let t2 = get_junction_target(&sync.join(r"OtherGame\Logs"))
+            .unwrap()
+            .expect("OtherGame\\Logs ancestor must be intercepted as junction");
+        assert_eq!(
+            normalize_win_path(&t2),
+            normalize_win_path(&cold.join(r"OtherGame\Logs"))
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
     #[test]
     #[ignore]
     fn bench_paired_reconcile_perf() {
