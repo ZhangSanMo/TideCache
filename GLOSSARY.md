@@ -21,7 +21,11 @@ The single stable filesystem path exposed to applications and launchers. It swit
 
 ## Passthrough Directory（直通目录）
 
-A user-configured relative directory (or path pattern) inside the Sync Root that permanently bypasses SSD caching and points directly to the corresponding Cold Store directory, even while in Hot Mode (typically used for high-churn logs or download staging folders).
+A user-configured relative directory (or path pattern) inside the Sync Root that permanently bypasses SSD caching and points directly to the corresponding Cold Store directory, even while in Hot Mode (typically used for high-churn logs or download staging folders). Distinct from **Auto-Passthrough**, which is managed dynamically by Fault-Driven Self-Healing.
+
+## Auto-Passthrough（自动直通）
+
+A temporary, reversible passthrough demotion applied automatically at runtime by the Fault-Driven Self-Healing oversized-file safety valve when a single file exceeds the cache safety threshold. Unlike user-configured **Passthrough Directories**, Auto-Passthrough takes effect immediately and can be reverted at any time without editing static configuration.
 
 ## Hydration / Dehydration（水合 / 脱水）
 
@@ -54,4 +58,4 @@ Emergency space reclamation that overrides normal cache quotas and residency pro
 
 ## Fault-Driven Self-Healing & WholeOnly（故障自愈与整文件模式）
 
-Zero-config recovery from Windows `cldflt.sys` partial-hydration alignment faults (Win32 Error 327). All files default to on-demand partial hydration; when an application crash is attributed to recently partially-hydrated files, the matching `(game_root, ext)` scope is automatically promoted to **WholeOnly** (strict `0%`/`100%` residency with no partial dehydration and launch-time pre-warming), or safely demoted to a reversible Passthrough Directory if an oversized file exceeds the cache safety threshold.
+Zero-config recovery from Windows `cldflt.sys` partial-hydration alignment faults (Win32 Error 327). All files default to on-demand partial hydration; when an application crash is attributed to recently partially-hydrated files, the matching `(game_root, ext)` scope is automatically promoted to **WholeOnly** (strict `0%`/`100%` residency with no partial dehydration and launch-time pre-warming), or safely demoted via **Auto-Passthrough** if an oversized file exceeds the cache safety threshold.

@@ -548,6 +548,17 @@ enum ServiceTransition {
     Quitting,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum FaultHealingConfirm {
+    #[default]
+    None,
+    ClearAll,
+    RemoveRule {
+        game_root: String,
+        ext: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
@@ -575,7 +586,12 @@ enum Message {
     CfgPassthroughDirsRemove(usize),
     CfgPassthroughDirsEdit(usize),
     WriteAlertAction(&'static str, String),
+    ToggleAdvancedRules,
+    FaultHealingRequestClearAll,
     FaultHealingClearRules,
+    FaultHealingRequestRemoveRule(String, String),
+    FaultHealingRemoveRule(String, String),
+    FaultHealingCancelConfirm,
     FaultHealingRevertPassthrough(String),
     CfgMaxCacheGbChanged(String),
     ToggleRuntimeDebugLog,
@@ -604,6 +620,8 @@ struct TideUi {
     transition_ticks: u32,
     pending_switch_seq: Option<u64>,
     cfg_ed: ConfigEditor,
+    advanced_rules_expanded: bool,
+    fh_confirm: FaultHealingConfirm,
 }
 
 fn find_discovery(explicit: Option<&Path>) -> Option<(PathBuf, InstanceDiscovery)> {
@@ -1087,6 +1105,8 @@ impl TideUi {
             transition_ticks: 0,
             pending_switch_seq: None,
             cfg_ed,
+            advanced_rules_expanded: false,
+            fh_confirm: FaultHealingConfirm::None,
         };
         let task = if setup_mode {
             Task::none()
@@ -1375,6 +1395,7 @@ impl TideUi {
             }
             Message::SwitchTab(t) => {
                 self.tab = t;
+                self.fh_confirm = FaultHealingConfirm::None;
                 if t == Tab::Config {
                     self.ensure_editors_loaded();
                 }
@@ -1793,7 +1814,27 @@ impl TideUi {
                     Message::ActionDone,
                 )
             }
+            Message::ToggleAdvancedRules => {
+                self.advanced_rules_expanded = !self.advanced_rules_expanded;
+                if !self.advanced_rules_expanded {
+                    self.fh_confirm = FaultHealingConfirm::None;
+                }
+                Task::none()
+            }
+            Message::FaultHealingRequestClearAll => {
+                self.fh_confirm = FaultHealingConfirm::ClearAll;
+                Task::none()
+            }
+            Message::FaultHealingRequestRemoveRule(game_root, ext) => {
+                self.fh_confirm = FaultHealingConfirm::RemoveRule { game_root, ext };
+                Task::none()
+            }
+            Message::FaultHealingCancelConfirm => {
+                self.fh_confirm = FaultHealingConfirm::None;
+                Task::none()
+            }
             Message::FaultHealingClearRules => {
+                self.fh_confirm = FaultHealingConfirm::None;
                 let lang = self.lang;
                 let Some(disc) = self.discovery.clone() else {
                     return Task::none();
@@ -1808,8 +1849,34 @@ impl TideUi {
                                     "已清除自动学习的整文件自愈规则",
                                 )
                                 .to_string(),
-                            Ok((code, body)) => format!("fault-healing HTTP {}: {}", code, body),
-                            Err(e) => format!("fault-healing failed: {}", e),
+                            Ok((code, body)) => format!("ERR: fault-healing HTTP {}: {}", code, body),
+                            Err(e) => format!("ERR: fault-healing failed: {}", e),
+                        }
+                    },
+                    Message::ActionDone,
+                )
+            }
+            Message::FaultHealingRemoveRule(game_root, ext) => {
+                self.fh_confirm = FaultHealingConfirm::None;
+                let lang = self.lang;
+                let Some(disc) = self.discovery.clone() else {
+                    return Task::none();
+                };
+                let payload = serde_json::json!({
+                    "action": "remove-rule",
+                    "game_root": game_root,
+                    "ext": ext
+                })
+                .to_string();
+                Task::perform(
+                    async move {
+                        match http_post_json(&disc, "/api/actions/fault-healing", &payload) {
+                            Ok((200, _)) => match lang {
+                                Lang::Zh => format!("已移除自愈规则：{} ({})", game_root, ext),
+                                Lang::En => format!("Removed WholeOnly rule: {} ({})", game_root, ext),
+                            },
+                            Ok((code, body)) => format!("ERR: fault-healing HTTP {}: {}", code, body),
+                            Err(e) => format!("ERR: fault-healing failed: {}", e),
                         }
                     },
                     Message::ActionDone,
@@ -2312,7 +2379,13 @@ impl TideUi {
         } else if let Some(ref s) = self.status {
             match self.tab {
                 Tab::Overview => view_overview(s, lang),
-                Tab::Config => view_config(s, &self.cfg_ed, lang),
+                Tab::Config => view_config(
+                    s,
+                    &self.cfg_ed,
+                    self.advanced_rules_expanded,
+                    &self.fh_confirm,
+                    lang,
+                ),
                 Tab::Logs => view_logs(
                     &self.logs,
                     &self.log_level,
@@ -2824,35 +2897,6 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
                 .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
         );
     }
-    if !s.whole_only_rules.is_empty() {
-        let summary = s
-            .whole_only_rules
-            .iter()
-            .map(|r| format!("{} ({})", r.game_root, r.ext))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let msg = match lang {
-            Lang::Zh => format!("🛡 327 故障自愈保护生效中（整文件模式）：{}", summary),
-            Lang::En => format!("🛡 327 Self-Healing active (WholeOnly): {}", summary),
-        };
-        let clear_btn = button(text(lang.tr("Reset rules", "重置规则")).size(11))
-            .style(button::secondary)
-            .padding([4, 10])
-            .on_press(Message::FaultHealingClearRules);
-        let fh_row = row![
-            text(msg).size(12).color(ACCENT_GREEN),
-            Space::with_width(Length::Fill),
-            clear_btn,
-        ]
-        .spacing(8)
-        .align_y(iced::Alignment::Center);
-        meta_col = meta_col.push(
-            container(fh_row)
-                .padding([7, 10])
-                .width(Length::Fill)
-                .style(badge_style(Color::from_rgb(0.92, 0.98, 0.94), ACCENT_GREEN)),
-        );
-    }
     for ap in &s.auto_passthrough_dirs {
         let msg = match lang {
             Lang::Zh => format!(
@@ -3232,6 +3276,8 @@ fn inline_error_banner<'a>(err: &'a str) -> Element<'a, Message> {
 fn view_config<'a>(
     s: &'a StatusSnapshot,
     cfg_ed: &'a ConfigEditor,
+    advanced_rules_expanded: bool,
+    fh_confirm: &'a FaultHealingConfirm,
     lang: Lang,
 ) -> Element<'a, Message> {
     let mut cfg_header = row![
@@ -3342,7 +3388,193 @@ fn view_config<'a>(
         .width(Length::Fill)
         .style(card_style);
 
-    scrollable(column![cfg_card].spacing(12))
+    let rule_count = s.whole_only_rules.len();
+    let ap_count = s.auto_passthrough_dirs.len();
+    let adv_title = match lang {
+        Lang::Zh => format!("高级配置 · 故障自愈规则（即时生效，{} 条）", rule_count),
+        Lang::En => format!("Advanced · Self-Healing Rules (Live, {})", rule_count),
+    };
+    let mut adv_header = row![text(adv_title).size(14).color(TEXT_PRIMARY)]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+    if ap_count > 0 {
+        let ap_badge_txt = match lang {
+            Lang::Zh => format!("{} 项自动直通", ap_count),
+            Lang::En => format!("{} auto-passthrough", ap_count),
+        };
+        adv_header = adv_header.push(
+            container(text(ap_badge_txt).size(11).color(ACCENT_AMBER))
+                .padding([2, 8])
+                .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
+        );
+    }
+    let toggle_label = if advanced_rules_expanded {
+        lang.tr("Collapse", "收起")
+    } else {
+        lang.tr("Expand", "展开")
+    };
+    adv_header = adv_header
+        .push(Space::with_width(Length::Fill))
+        .push(
+            button(text(toggle_label).size(12))
+                .style(button::secondary)
+                .padding([4, 10])
+                .on_press(Message::ToggleAdvancedRules),
+        );
+
+    let mut adv_col = column![adv_header].spacing(10);
+    if advanced_rules_expanded {
+        let mut rules_head = row![text(lang.tr(
+            "327 WholeOnly Rules (Auto-Learned)",
+            "327 整文件自愈规则（自动学习）",
+        ))
+        .size(12)
+        .color(TEXT_SECONDARY)]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        if !s.whole_only_rules.is_empty() {
+            rules_head = rules_head.push(Space::with_width(Length::Fill));
+            if matches!(fh_confirm, FaultHealingConfirm::ClearAll) {
+                rules_head = rules_head
+                    .push(
+                        button(text(lang.tr("Confirm Reset All?", "确认全部重置？")).size(11))
+                            .style(button::danger)
+                            .padding([4, 10])
+                            .on_press(Message::FaultHealingClearRules),
+                    )
+                    .push(
+                        button(text(lang.tr("Cancel", "取消")).size(11))
+                            .style(button::secondary)
+                            .padding([4, 10])
+                            .on_press(Message::FaultHealingCancelConfirm),
+                    );
+            } else {
+                rules_head = rules_head.push(
+                    button(text(lang.tr("Reset All", "全部重置")).size(11))
+                        .style(button::secondary)
+                        .padding([4, 10])
+                        .on_press(Message::FaultHealingRequestClearAll),
+                );
+            }
+        }
+        adv_col = adv_col.push(rules_head);
+
+        if s.whole_only_rules.is_empty() {
+            adv_col = adv_col.push(
+                text(lang.tr(
+                    "No auto-learned 327 WholeOnly rules yet; triggered rules will appear here automatically.",
+                    "暂无自动识别的 327 整文件自愈规则；触发故障保护后会自动记录在此。",
+                ))
+                .size(12)
+                .color(TEXT_MUTED),
+            );
+        } else {
+            let mut rules_list = column![].spacing(6);
+            for r in &s.whole_only_rules {
+                let is_confirming = matches!(
+                    fh_confirm,
+                    FaultHealingConfirm::RemoveRule { game_root, ext }
+                        if game_root == &r.game_root && ext == &r.ext
+                );
+                let mut r_row = row![text(format!("{} ({})", r.game_root, r.ext))
+                    .size(12)
+                    .color(TEXT_PRIMARY)]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .push(Space::with_width(Length::Fill));
+                if is_confirming {
+                    r_row = r_row
+                        .push(
+                            button(text(lang.tr("Confirm Remove?", "确认移除？")).size(11))
+                                .style(button::danger)
+                                .padding([3, 9])
+                                .on_press(Message::FaultHealingRemoveRule(
+                                    r.game_root.clone(),
+                                    r.ext.clone(),
+                                )),
+                        )
+                        .push(
+                            button(text(lang.tr("Cancel", "取消")).size(11))
+                                .style(button::secondary)
+                                .padding([3, 9])
+                                .on_press(Message::FaultHealingCancelConfirm),
+                        );
+                } else {
+                    r_row = r_row.push(
+                        button(text(lang.tr("Remove", "移除")).size(11))
+                            .style(button::secondary)
+                            .padding([3, 9])
+                            .on_press(Message::FaultHealingRequestRemoveRule(
+                                r.game_root.clone(),
+                                r.ext.clone(),
+                            )),
+                    );
+                }
+                rules_list = rules_list.push(
+                    container(r_row)
+                        .padding([6, 10])
+                        .width(Length::Fill)
+                        .style(badge_style(
+                            Color::from_rgb(0.97, 0.98, 0.99),
+                            BORDER_CARD,
+                        )),
+                );
+            }
+            adv_col = adv_col.push(rules_list);
+        }
+
+        if !s.auto_passthrough_dirs.is_empty() {
+            adv_col = adv_col.push(
+                text(lang.tr(
+                    "Oversized-File Safety Valve · Auto-Passthrough",
+                    "超大文件安全阀 · 自动直通",
+                ))
+                .size(12)
+                .color(TEXT_SECONDARY),
+            );
+            let mut ap_list = column![].spacing(6);
+            for ap in &s.auto_passthrough_dirs {
+                let ap_msg = match lang {
+                    Lang::Zh => format!(
+                        "{}（触发文件：{}，{}）",
+                        ap.dir,
+                        ap.trigger_file,
+                        fmt_mib_or_gib(ap.trigger_file_size)
+                    ),
+                    Lang::En => format!(
+                        "{} ({}, {})",
+                        ap.dir,
+                        ap.trigger_file,
+                        fmt_mib_or_gib(ap.trigger_file_size)
+                    ),
+                };
+                let ap_row = row![
+                    text(ap_msg).size(12).color(ACCENT_AMBER),
+                    Space::with_width(Length::Fill),
+                    button(text(lang.tr("Undo passthrough", "撤销直通")).size(11))
+                        .style(button::secondary)
+                        .padding([3, 9])
+                        .on_press(Message::FaultHealingRevertPassthrough(ap.dir.clone())),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+                ap_list = ap_list.push(
+                    container(ap_row)
+                        .padding([6, 10])
+                        .width(Length::Fill)
+                        .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
+                );
+            }
+            adv_col = adv_col.push(ap_list);
+        }
+    }
+
+    let adv_card = container(adv_col)
+        .padding(16)
+        .width(Length::Fill)
+        .style(card_style);
+
+    scrollable(column![cfg_card, adv_card].spacing(12))
         .height(Length::Fill)
         .into()
 }
@@ -3981,6 +4213,7 @@ never_cache_idle_secs = 30
             '\u{2714}', // ✔
             '\u{2715}', // ✕
             '\u{2716}', // ✖
+            '\u{1F6E1}', // 🛡
         ];
         // Scan only non-test code (everything before `#[cfg(test)]`).
         let src = include_str!("main.rs");
