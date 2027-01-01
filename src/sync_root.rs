@@ -144,7 +144,7 @@ pub fn register_sync_root(sync_root: &Path) -> Result<()> {
 
     let root_wide = to_wide_path(sync_root);
     let provider_name = to_wide("TideCache");
-    let provider_version = to_wide("0.1.0");
+    let provider_version = to_wide(env!("CARGO_PKG_VERSION"));
     let identity_str = format!("TideCache:{}", sync_root.to_string_lossy().to_lowercase());
     let identity_bytes = identity_str.as_bytes();
     let provider_guid = provider_guid_for_path(sync_root);

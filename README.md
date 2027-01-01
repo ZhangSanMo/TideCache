@@ -126,7 +126,7 @@ flowchart LR
 
 ### 下载安装
 
-从 [GitHub Releases](https://github.com/ZhangSanMo/TideCache/releases/latest) 下载 `TideCache-v0.1.0-windows-x64.zip`，解压后直接运行 `tidecache-ui.exe`（内含 `tidecache-ui.exe`、`tidecache-tray.exe`、`tidecache-cli.exe`）。也可从源码编译，见[从源码编译与测试](#从源码编译与测试)。
+从 [GitHub Releases](https://github.com/ZhangSanMo/TideCache/releases/latest) 下载 `TideCache-v0.2.0-windows-x64.zip`，解压后直接运行 `tidecache-ui.exe`（内含 `tidecache-ui.exe`、`tidecache-tray.exe`、`tidecache-cli.exe`）。也可从源码编译，见[从源码编译与测试](#从源码编译与测试)。
 
 ### 环境要求
 

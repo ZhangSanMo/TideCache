@@ -213,4 +213,5 @@ Design decisions recorded in [`GLOSSARY.md`](../GLOSSARY.md), [`docs/adr/0001-pu
 
 ## Release History
 
+- **v0.2.0 (2027-01-01)** — Second public GitHub Release on `ZhangSanMo/TideCache`: `cldflt.sys` Win32 Error 327 fault-driven self-healing engine (auto Whole-File upgrade, oversized-file auto-passthrough safety valve, collapsible Advanced Config UI & Overview Undo/Reset banners, WAF ratio removal), O(1) passthrough glob state cache with single-pass reconcile merge and non-blocking hot-reload, and hardened hydration `MODIFIED` writeback filtering + pre-open anti-hydration gate; asset `TideCache-v0.2.0-windows-x64.zip` (CLI, tray, UI, README, LICENSE).
 - **v0.1.0 (2026-12-29)** — First public GitHub Release on `ZhangSanMo/TideCache`: tag `v0.1.0` (`185678a`), asset `TideCache-v0.1.0-windows-x64.zip` (CLI, tray, UI, README, LICENSE). Follow-up `491d215` ignores local `/.env` secrets.
