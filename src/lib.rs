@@ -4,6 +4,7 @@ pub mod config;
 pub mod engine;
 pub mod entry;
 pub mod eviction;
+pub mod fault_healing;
 pub mod fetch_engine;
 pub mod ipc;
 #[macro_use]

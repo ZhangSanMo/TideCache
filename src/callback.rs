@@ -121,8 +121,9 @@ pub unsafe extern "system" fn fetch_data_callback(
             }
         };
 
-        // ADR-0001: Only inspect ProcessInfo in Cold Mode to detect Cold-Mode Penetration
-        // with zero hot-path overhead in Hot Mode.
+        // ADR-0001: Only decode ProcessInfo strings in Cold Mode to detect Cold-Mode Penetration.
+        // In Hot Mode, read only the integer ProcessId (zero syscalls / zero allocations)
+        // for the fault-healing partial-fetch ring buffer.
         let (caller_process, caller_pid) = if ctx.fetch_engine.is_cold_mode() {
             if info.ProcessInfo.is_null() {
                 (Some("<kernel/null>".to_string()), None)
@@ -151,7 +152,13 @@ pub unsafe extern "system" fn fetch_data_callback(
                 }
             }
         } else {
-            (None, None)
+            let pid = if info.ProcessInfo.is_null() {
+                None
+            } else {
+                let p = (*info.ProcessInfo).ProcessId;
+                if p != 0 { Some(p) } else { None }
+            };
+            (None, pid)
         };
 
         let job = FetchJob {

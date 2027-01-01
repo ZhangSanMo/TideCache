@@ -16,6 +16,7 @@ use windows::Win32::Storage::CloudFilters::{
 };
 
 use crate::eviction::AccessTracker;
+use crate::fault_healing::FaultHealingEngine;
 use crate::tbw::TbwCounter;
 
 pub const CLUSTER_ALIGN_SIZE: u64 = 4 * 1024; // 4 KiB NTFS cluster (pure 1.0x demand hydration)
@@ -191,32 +192,23 @@ pub struct FetchStats {
     pub cf_execute_us: AtomicU64,
     pub ram_cache_hits: AtomicU64,
     pub ram_cache_hit_bytes: AtomicU64,
+    pub whole_hydrated_files: AtomicU64,
+    pub whole_hydrated_bytes: AtomicU64,
     pub errors: AtomicU64,
     pub cancellations: AtomicU64,
 }
 
 impl FetchStats {
-    /// SSD write amplification (`bytes_transferred / requested_bytes`).
-    /// With pure 4 KiB-aligned demand hydration (ADR-0001), this stays ~1.00x.
-    pub fn waf(&self) -> f64 {
-        let req = self.requested_bytes.load(Ordering::Relaxed);
-        let xfer = self.bytes_transferred.load(Ordering::Relaxed);
-        if req == 0 || xfer == 0 {
-            1.0
-        } else {
-            (xfer as f64 / req as f64).max(1.0)
-        }
-    }
-
     pub fn summary(&self) -> String {
         format!(
-            "requests={} aligned={} q_coalesced={} req_bytes={} xfer_bytes={} waf={:.2}x cancel_saved={} ram_hits={} ram_hit_bytes={} q_wait_us={} hdd_read_us={} cf_exec_us={} errors={} cancels={}",
+            "requests={} aligned={} q_coalesced={} req_bytes={} xfer_bytes={} whole_files={} whole_bytes={} cancel_saved={} ram_hits={} ram_hit_bytes={} q_wait_us={} hdd_read_us={} cf_exec_us={} errors={} cancels={}",
             self.total_requests.load(Ordering::Relaxed),
             self.aligned_requests.load(Ordering::Relaxed),
             self.queue_coalesced.load(Ordering::Relaxed),
             self.requested_bytes.load(Ordering::Relaxed),
             self.bytes_transferred.load(Ordering::Relaxed),
-            self.waf(),
+            self.whole_hydrated_files.load(Ordering::Relaxed),
+            self.whole_hydrated_bytes.load(Ordering::Relaxed),
             self.in_flight_canceled_bytes.load(Ordering::Relaxed),
             self.ram_cache_hits.load(Ordering::Relaxed),
             self.ram_cache_hit_bytes.load(Ordering::Relaxed),
@@ -450,6 +442,9 @@ pub struct FetchEngine {
     /// Prevents concurrent/out-of-order `CfExecute` on the same file from hitting cldflt.sys's
     /// ~15.625 ms timer stall while allowing full concurrent HDD reads (NCQ) and RAM lookups.
     cf_exec_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-file concurrent `TransferKey` dedup guard for `WholeOnly` synchronous whole-file hydration.
+    /// Value: `(in_progress, last_done_event_seq)`.
+    whole_inflight: Mutex<HashMap<String, (bool, u64)>>,
     /// Shared lazy-allocated LRU RAM read-ahead cache (`512 KiB` HDD-optimal slabs).
     /// Independent mutex so RAM lookups never contend with the job queue mutex.
     ram_cache: Mutex<RamReadCache>,
@@ -462,6 +457,7 @@ pub struct FetchEngine {
     cold_health_cb: std::sync::OnceLock<Arc<dyn Fn(Option<(Option<i32>, String)>) + Send + Sync>>,
     read_hit_cb: std::sync::OnceLock<Arc<dyn Fn(&str, u64) + Send + Sync>>,
     cold_mode_flag: std::sync::OnceLock<Arc<AtomicBool>>,
+    fault_healing: std::sync::OnceLock<Arc<FaultHealingEngine>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
     stopped: AtomicBool,
 }
@@ -506,6 +502,7 @@ impl FetchEngine {
             handle_gen: AtomicU64::new(1),
             path_inv_seq: AtomicU64::new(0),
             cf_exec_locks: Mutex::new(HashMap::new()),
+            whole_inflight: Mutex::new(HashMap::new()),
             ram_cache: Mutex::new(RamReadCache::new(ram_cache_bytes)),
             prefetch_state,
             prefetch_handle: Mutex::new(None),
@@ -515,6 +512,7 @@ impl FetchEngine {
             cold_health_cb: std::sync::OnceLock::new(),
             read_hit_cb: std::sync::OnceLock::new(),
             cold_mode_flag: std::sync::OnceLock::new(),
+            fault_healing: std::sync::OnceLock::new(),
             workers: Mutex::new(Vec::with_capacity(num_workers)),
             stopped: AtomicBool::new(false),
         });
@@ -564,6 +562,10 @@ impl FetchEngine {
     /// Cold-mode hydration penetration (processes bypassing `entry_path` to read `sync_root` directly).
     pub fn set_cold_mode_flag(&self, flag: Arc<AtomicBool>) {
         let _ = self.cold_mode_flag.set(flag);
+    }
+
+    pub fn set_fault_healing(&self, fh: Arc<FaultHealingEngine>) {
+        let _ = self.fault_healing.set(fh);
     }
 
     pub fn is_cold_mode(&self) -> bool {
@@ -1463,6 +1465,23 @@ impl FetchEngine {
             );
         }
 
+        // WholeOnly dual-state hydration path (0% -> 100% atomic transition on PARTIAL sync root):
+        // Validated prefix [0, req_start) -> tail [req_end, file_size) -> required [req_start, req_end) LAST,
+        // bypassing RamReadCache, with concurrent TransferKey dedup guard.
+        let is_whole_only = self
+            .fault_healing
+            .get()
+            .map(|fh| fh.is_whole_only(&job.rel_path))
+            .unwrap_or(false);
+        if is_whole_only && file_size > 0 {
+            return self.execute_whole_only_fetch(job, file, file_size, &source_path, transfer_buf);
+        }
+
+        // Record recent PARTIAL hydration in the hot-path ring buffer for crash attribution.
+        if let Some(fh) = self.fault_healing.get() {
+            fh.record_partial_fetch(job.caller_pid.unwrap_or(0), &job.rel_path, file_size);
+        }
+
         let (flight_id, start, total_len, streak) = self.plan_and_register_flight(
             &job.rel_path,
             job.required_offset,
@@ -1706,6 +1725,249 @@ impl FetchEngine {
 
         res
     }
+
+    /// Acquire leader status for whole-file hydration of `rel_path`.
+    /// Returns `true` if this callback should perform the full `[0, req_start) -> [req_end, EOF) -> [req_start, req_end)`
+    /// transfer; returns `false` if another concurrent `TransferKey` is already hydrating or just completed
+    /// this file after this job was submitted (so this callback only transfers its own required range).
+    fn try_claim_whole_leader(&self, rel_path: &str, submit_seq: u64) -> bool {
+        let key = norm_rel_key(rel_path);
+        let mut map = self
+            .whole_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, (active, _)| *active);
+        }
+        let prev_done = if let Some(&(active, done_seq)) = map.get(&key) {
+            if active || submit_seq <= done_seq {
+                return false;
+            }
+            done_seq
+        } else {
+            0
+        };
+        map.insert(key, (true, prev_done));
+        true
+    }
+
+    fn release_whole_leader(&self, rel_path: &str, succeeded: bool) {
+        let key = norm_rel_key(rel_path);
+        let cur_seq = if succeeded {
+            let (lock, _) = &*self.state;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).event_seq
+        } else {
+            0
+        };
+        let mut map = self
+            .whole_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if succeeded {
+            map.insert(key, (false, cur_seq));
+        } else {
+            map.remove(&key);
+        }
+    }
+
+    fn transfer_direct_range(
+        &self,
+        job: &FetchJob,
+        file: &mut File,
+        source_path: &std::path::Path,
+        cf_file_lock: &Arc<Mutex<()>>,
+        transfer_buf: &mut [u8],
+        range_start: u64,
+        range_end: u64,
+        ignore_cancel_code: bool,
+    ) -> Result<u64> {
+        if range_end <= range_start {
+            return Ok(0);
+        }
+        let mut cur = range_start;
+        let mut transferred = 0u64;
+        while cur < range_end {
+            let to_read = ((range_end - cur) as usize).min(transfer_buf.len());
+            let t_hdd = Instant::now();
+            file.seek(SeekFrom::Start(cur))?;
+            let mut filled = 0usize;
+            while filled < to_read {
+                let n = file.read(&mut transfer_buf[filled..to_read])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            self.stats
+                .hdd_read_us
+                .fetch_add(t_hdd.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if filled == 0 {
+                bail!(
+                    "unexpected EOF reading {} at offset {}",
+                    source_path.display(),
+                    cur
+                );
+            }
+
+            let cf_res = {
+                let _cf_guard = cf_file_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let t_cf = Instant::now();
+                let r = unsafe {
+                    let op_info = CF_OPERATION_INFO {
+                        StructSize: size_of::<CF_OPERATION_INFO>() as u32,
+                        Type: CF_OPERATION_TYPE_TRANSFER_DATA,
+                        ConnectionKey: job.connection_key,
+                        TransferKey: job.transfer_key,
+                        CorrelationVector: std::ptr::null(),
+                        SyncStatus: std::ptr::null(),
+                        RequestKey: job.request_key,
+                    };
+                    let mut op_params = CF_OPERATION_PARAMETERS {
+                        ParamSize: TRANSFER_DATA_PARAM_SIZE,
+                        Anonymous: CF_OPERATION_PARAMETERS_0 {
+                            TransferData: CF_OPERATION_PARAMETERS_0_6 {
+                                Flags: CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+                                CompletionStatus: NTSTATUS(STATUS_SUCCESS),
+                                Buffer: transfer_buf.as_ptr() as *const _,
+                                Offset: cur as i64,
+                                Length: filled as i64,
+                            },
+                        },
+                    };
+                    CfExecute(&op_info, &mut op_params)
+                };
+                self.stats
+                    .cf_execute_us
+                    .fetch_add(t_cf.elapsed().as_micros() as u64, Ordering::Relaxed);
+                r
+            };
+
+            match cf_res {
+                Ok(()) => {
+                    self.stats
+                        .bytes_transferred
+                        .fetch_add(filled as u64, Ordering::Relaxed);
+                    self.tbw.record_ssd_write(filled as u64);
+                    transferred += filled as u64;
+                }
+                Err(e) if ignore_cancel_code && (e.code().0 as u32) == 0x8007_018E => {
+                    self.stats.cancellations.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            cur += filled as u64;
+        }
+        Ok(transferred)
+    }
+
+    fn execute_whole_only_fetch(
+        &self,
+        job: &FetchJob,
+        file: &mut File,
+        file_size: u64,
+        source_path: &std::path::Path,
+        transfer_buf: &mut [u8],
+    ) -> Result<()> {
+        let req_start = (job.required_offset / CLUSTER_ALIGN_SIZE) * CLUSTER_ALIGN_SIZE;
+        let req_end = job
+            .required_offset
+            .saturating_add(job.required_len)
+            .min(file_size)
+            .div_ceil(CLUSTER_ALIGN_SIZE)
+            .saturating_mul(CLUSTER_ALIGN_SIZE)
+            .min(file_size);
+        let cf_file_lock = self.cf_exec_lock_for(&job.rel_path);
+        let is_leader = self.try_claim_whole_leader(&job.rel_path, job.submit_seq);
+
+        self.access_tracker
+            .record_fetch_range(&job.rel_path, 0, file_size, file_size);
+
+        let mut total_xfer = 0u64;
+        let res = (|| -> Result<()> {
+            if is_leader {
+                crate::tc_debug!(
+                    "HEAL",
+                    "WholeOnly sync hydrate {} size={} req=({},{})",
+                    job.rel_path,
+                    file_size,
+                    req_start,
+                    req_end.saturating_sub(req_start)
+                );
+                // 1. Prefix [0, req_start)
+                if req_start > 0 {
+                    total_xfer += self.transfer_direct_range(
+                        job,
+                        file,
+                        source_path,
+                        &cf_file_lock,
+                        transfer_buf,
+                        0,
+                        req_start,
+                        true,
+                    )?;
+                }
+                // 2. Tail [req_end, file_size)
+                if req_end < file_size {
+                    total_xfer += self.transfer_direct_range(
+                        job,
+                        file,
+                        source_path,
+                        &cf_file_lock,
+                        transfer_buf,
+                        req_end,
+                        file_size,
+                        true,
+                    )?;
+                }
+                // 3. Required [req_start, req_end) LAST — unblocks caller only after 100% resident!
+                total_xfer += self.transfer_direct_range(
+                    job,
+                    file,
+                    source_path,
+                    &cf_file_lock,
+                    transfer_buf,
+                    req_start,
+                    req_end,
+                    false,
+                )?;
+                self.stats
+                    .whole_hydrated_files
+                    .fetch_add(1, Ordering::Relaxed);
+                self.stats
+                    .whole_hydrated_bytes
+                    .fetch_add(total_xfer, Ordering::Relaxed);
+            } else {
+                // Concurrent follower callback: transfer only own required range; ignore benign 0x8007018E
+                total_xfer += self.transfer_direct_range(
+                    job,
+                    file,
+                    source_path,
+                    &cf_file_lock,
+                    transfer_buf,
+                    req_start,
+                    req_end,
+                    true,
+                )?;
+            }
+            Ok(())
+        })();
+
+        if is_leader {
+            self.release_whole_leader(&job.rel_path, res.is_ok());
+        }
+        if total_xfer > 0 && self.is_cold_mode() {
+            self.record_cold_penetration(
+                job.caller_process.as_deref(),
+                job.caller_pid,
+                total_xfer,
+            );
+        }
+        if let Some(cb) = self.read_hit_cb.get() {
+            cb(&job.rel_path, total_xfer);
+        }
+        res
+    }
 }
 
 pub unsafe fn send_transfer_error_raw(
@@ -1800,7 +2062,10 @@ mod tests {
             release_flight(&eng, fid);
             off += xfer;
         }
-        assert_eq!(eng.stats.waf(), 1.0);
+        assert_eq!(eng.stats.requested_bytes.load(Ordering::Relaxed), 5 * 64 * 1024);
+        assert_eq!(eng.stats.bytes_transferred.load(Ordering::Relaxed), 5 * 64 * 1024);
+        assert_eq!(eng.stats.whole_hydrated_files.load(Ordering::Relaxed), 0);
+        assert_eq!(eng.stats.whole_hydrated_bytes.load(Ordering::Relaxed), 0);
 
         // Stress seq_map beyond MAX_SEQ_ENTRIES -> must stay bounded
         for i in 0..(MAX_SEQ_ENTRIES + 500) {

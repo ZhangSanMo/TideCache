@@ -343,7 +343,7 @@ fn main() -> Result<()> {
                     )
                 };
                 println!(
-                    "TideCache PID={} uptime={}s health={}{}\n  sync_root: {}\n  cold_store: {}\n  cache: {:.2} / {:.2} MiB (est, wm={}%/{}%/{}%)\n  ssd_writes: today={:.2} MiB session={:.2} MiB\n  fetch: req={} xfer={} B waf={:.2} ram_hits={} cancel_saved={} err={}\n  writeback: wb={} ren={} del={} pending={}\n  heat: ghost_hits={} churn={}",
+                    "TideCache PID={} uptime={}s health={}{}\n  sync_root: {}\n  cold_store: {}\n  cache: {:.2} / {:.2} MiB (est, wm={}%/{}%/{}%)\n  ssd_writes: today={:.2} MiB session={:.2} MiB\n  fetch: req={} req_bytes={} B xfer={} B whole={} ({:.2} MiB) ram_hits={} cancel_saved={} err={}\n  writeback: wb={} ren={} del={} pending={}\n  heat: ghost_hits={} churn={}",
                     s.pid,
                     s.uptime_secs,
                     s.cold_store_health,
@@ -358,8 +358,10 @@ fn main() -> Result<()> {
                     s.tbw_today_bytes as f64 / (1024.0 * 1024.0),
                     s.tbw_session_bytes as f64 / (1024.0 * 1024.0),
                     s.fetch_requests,
+                    s.fetch_req_bytes,
                     s.fetch_xfer_bytes,
-                    s.fetch_waf,
+                    s.fetch_whole_files,
+                    s.fetch_whole_bytes as f64 / (1024.0 * 1024.0),
                     s.ram_cache_hits,
                     s.fetch_cancel_saved,
                     s.fetch_errors,
@@ -370,6 +372,19 @@ fn main() -> Result<()> {
                     s.ghost_hits,
                     s.rehydration_churn,
                 );
+                if !s.whole_only_rules.is_empty() || !s.auto_passthrough_dirs.is_empty() {
+                    println!(
+                        "  fault_healing: whole_only_rules={} auto_passthrough_dirs={}",
+                        s.whole_only_rules.len(),
+                        s.auto_passthrough_dirs.len()
+                    );
+                    for r in &s.whole_only_rules {
+                        println!("    [WholeOnly] {} ({}) [{}]", r.game_root, r.ext, r.reason);
+                    }
+                    for d in &s.auto_passthrough_dirs {
+                        println!("    [AutoPassthrough] {} ({} B) [{}]", d.dir, d.trigger_file_size, d.reason);
+                    }
+                }
             }
         }
         Commands::Stop { sync_root } => {

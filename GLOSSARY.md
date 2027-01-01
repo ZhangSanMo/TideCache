@@ -51,3 +51,7 @@ Evicting cold byte ranges of a large file independently without dehydrating the 
 ## Disk Guard（盘满保护）
 
 Emergency space reclamation that overrides normal cache quotas and residency protections whenever physical free space on the SSD volume drops critically low, while strictly preserving Dirty Files.
+
+## Fault-Driven Self-Healing & WholeOnly（故障自愈与整文件模式）
+
+Zero-config recovery from Windows `cldflt.sys` partial-hydration alignment faults (Win32 Error 327). All files default to on-demand partial hydration; when an application crash is attributed to recently partially-hydrated files, the matching `(game_root, ext)` scope is automatically promoted to **WholeOnly** (strict `0%`/`100%` residency with no partial dehydration and launch-time pre-warming), or safely demoted to a reversible Passthrough Directory if an oversized file exceeds the cache safety threshold.

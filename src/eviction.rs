@@ -594,13 +594,33 @@ pub fn run_eviction_cycle(
     run_eviction_cycle_cancellable(sync_root, config, tracker, dirty, verbose, None)
 }
 
+pub fn should_use_partial_region_eviction(
+    logical_size: u64,
+    has_tracked_regions: bool,
+    is_whole_only: bool,
+) -> bool {
+    !is_whole_only && logical_size >= REGION_MIN_FILE_BYTES && has_tracked_regions
+}
+
 pub fn run_eviction_cycle_cancellable(
+    sync_root: &Path,
+    config: &EvictionConfig,
+    tracker: &AccessTracker,
+    dirty: &DirtyTracker,
+    verbose: bool,
+    stop_flag: Option<&AtomicBool>,
+) -> Result<EvictionStats> {
+    run_eviction_cycle_with_whole_only(sync_root, config, tracker, dirty, verbose, stop_flag, None)
+}
+
+pub fn run_eviction_cycle_with_whole_only(
     sync_root: &Path,
     config: &EvictionConfig,
     tracker: &AccessTracker,
     dirty: &DirtyTracker,
     _verbose: bool,
     stop_flag: Option<&AtomicBool>,
+    whole_only_check: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<EvictionStats> {
     let mut stats = EvictionStats::default();
     if !sync_root.exists() {
@@ -673,8 +693,13 @@ pub fn run_eviction_cycle_cancellable(
 
         let norm = AccessTracker::normalize(&rel);
         let tracked = access_map.get(&norm);
+        let is_whole_only = whole_only_check.map(|f| f(&rel)).unwrap_or(false);
 
-        if logical_size >= REGION_MIN_FILE_BYTES {
+        if should_use_partial_region_eviction(
+            logical_size,
+            tracked.map(|e| !e.regions.is_empty()).unwrap_or(false),
+            is_whole_only,
+        ) {
             if let Some(entry) = tracked {
                 if !entry.regions.is_empty() {
                     large_fallback_candidates.push((path.clone(), rel.clone(), logical_size));
@@ -1246,5 +1271,27 @@ mod tests {
                 "main_hot.pak",
             ]
         );
+    }
+
+    #[test]
+    fn test_whole_only_forbids_partial_region_eviction() {
+        // Normal 128 MiB file with tracked regions -> uses 16 MiB partial region eviction
+        assert!(should_use_partial_region_eviction(
+            128 * 1024 * 1024,
+            true,
+            false
+        ));
+        // WholeOnly 2.39 GiB file -> strictly forbidden from partial region eviction (whole-file only)
+        assert!(!should_use_partial_region_eviction(
+            2_390_000_000,
+            true,
+            true
+        ));
+        // Small file (< 64 MiB) -> whole-file only regardless
+        assert!(!should_use_partial_region_eviction(
+            32 * 1024 * 1024,
+            true,
+            false
+        ));
     }
 }

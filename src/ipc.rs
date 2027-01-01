@@ -61,7 +61,10 @@ pub struct StatusSnapshot {
     pub fetch_aligned: u64,
     pub fetch_req_bytes: u64,
     pub fetch_xfer_bytes: u64,
-    pub fetch_waf: f64,
+    #[serde(default)]
+    pub fetch_whole_files: u64,
+    #[serde(default)]
+    pub fetch_whole_bytes: u64,
     pub fetch_cancel_saved: u64,
     pub fetch_errors: u64,
     pub fetch_cancels: u64,
@@ -162,6 +165,10 @@ pub struct StatusSnapshot {
     pub cold_penetration_process: Option<String>,
     #[serde(default)]
     pub cold_penetration_pid: Option<u32>,
+    #[serde(default)]
+    pub whole_only_rules: Vec<crate::fault_healing::WholeOnlyRule>,
+    #[serde(default)]
+    pub auto_passthrough_dirs: Vec<crate::fault_healing::AutoPassthroughEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +193,19 @@ pub trait StatusProvider: Send + Sync + 'static {
     fn snapshot(&self) -> StatusSnapshot;
     fn handle_write_alert(&self, _action: &str, _dir: &str) -> bool {
         false
+    }
+    fn handle_fault_healing(
+        &self,
+        _action: &str,
+        _game_root: &str,
+        _ext: &str,
+        _dir: &str,
+        _pid: u32,
+        _event_id: u32,
+        _app_path: &str,
+        _exception_code: Option<&str>,
+    ) -> (bool, String) {
+        (false, "not supported".to_string())
     }
 }
 
@@ -957,6 +977,86 @@ fn handle_connection(
             );
             write_json(&mut stream, 200, "OK", &body);
         }
+        ("POST", "/api/actions/fault-healing") => {
+            #[derive(Deserialize, Default)]
+            struct FaultHealingReq {
+                #[serde(default)]
+                action: String,
+                #[serde(default)]
+                game_root: String,
+                #[serde(default)]
+                ext: String,
+                #[serde(default)]
+                dir: String,
+                #[serde(default)]
+                pid: u32,
+                #[serde(default)]
+                event_id: u32,
+                #[serde(default)]
+                app_path: String,
+                #[serde(default)]
+                exception_code: Option<String>,
+            }
+            let parsed: FaultHealingReq = if !body_str.trim().is_empty() {
+                serde_json::from_str(body_str.trim()).unwrap_or_default()
+            } else {
+                FaultHealingReq::default()
+            };
+            let action = if !parsed.action.trim().is_empty() {
+                parsed.action.trim().to_ascii_lowercase()
+            } else {
+                parse_query_param(query, "action")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_ascii_lowercase()
+            };
+            if !matches!(
+                action.as_str(),
+                "remove-rule" | "clear-rules" | "revert-passthrough" | "inject-crash"
+            ) {
+                write_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    r#"{"accepted":false,"action":"fault-healing","error":"action must be remove-rule|clear-rules|revert-passthrough|inject-crash"}"#,
+                );
+                return;
+            }
+            let game_root = if !parsed.game_root.is_empty() {
+                parsed.game_root
+            } else {
+                parse_query_param(query, "game_root").unwrap_or_default()
+            };
+            let ext = if !parsed.ext.is_empty() {
+                parsed.ext
+            } else {
+                parse_query_param(query, "ext").unwrap_or_default()
+            };
+            let dir = if !parsed.dir.is_empty() {
+                parsed.dir
+            } else {
+                parse_query_param(query, "dir").unwrap_or_default()
+            };
+            let event_id = if parsed.event_id != 0 { parsed.event_id } else { 1000 };
+            let (ok, detail) = provider.handle_fault_healing(
+                &action,
+                &game_root,
+                &ext,
+                &dir,
+                parsed.pid,
+                event_id,
+                &parsed.app_path,
+                parsed.exception_code.as_deref(),
+            );
+            let body = serde_json::json!({
+                "accepted": ok,
+                "action": "fault-healing",
+                "op": action,
+                "detail": detail,
+            })
+            .to_string();
+            write_json(&mut stream, if ok { 200 } else { 409 }, if ok { "OK" } else { "Conflict" }, &body);
+        }
         ("POST", "/api/actions/restart") => {
             if metrics.trigger_restart() {
                 write_json(
@@ -1098,7 +1198,8 @@ mod tests {
                 fetch_aligned: 1,
                 fetch_req_bytes: 4096,
                 fetch_xfer_bytes: 4096,
-                fetch_waf: 1.0,
+                fetch_whole_files: 0,
+                fetch_whole_bytes: 0,
                 fetch_cancel_saved: 0,
                 fetch_errors: 0,
                 fetch_cancels: 0,
@@ -1157,6 +1258,8 @@ mod tests {
                 cold_penetration_requests: 0,
                 cold_penetration_process: None,
                 cold_penetration_pid: None,
+                whole_only_rules: Vec::new(),
+                auto_passthrough_dirs: Vec::new(),
             }
         }
     }

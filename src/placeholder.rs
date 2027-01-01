@@ -6,9 +6,10 @@ use windows::core::{PCSTR, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, NO_ERROR};
 use windows::Win32::Storage::CloudFilters::{
     CfConvertToPlaceholder, CfCreatePlaceholders, CfDehydratePlaceholder, CfGetPlaceholderInfo,
-    CfGetPlaceholderStateFromAttributeTag, CfSetInSyncState, CfUpdatePlaceholder,
-    CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE, CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA,
-    CF_IN_SYNC_STATE_IN_SYNC, CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_PLACEHOLDER_BASIC_INFO,
+    CfGetPlaceholderStateFromAttributeTag, CfHydratePlaceholder, CfSetInSyncState,
+    CfUpdatePlaceholder, CF_CONVERT_FLAG_MARK_IN_SYNC, CF_CREATE_FLAG_NONE,
+    CF_DEHYDRATE_FLAG_NONE, CF_FS_METADATA, CF_HYDRATE_FLAG_NONE, CF_IN_SYNC_STATE_IN_SYNC,
+    CF_IN_SYNC_STATE_NOT_IN_SYNC, CF_PLACEHOLDER_BASIC_INFO,
     CF_PLACEHOLDER_CREATE_FLAG_DISABLE_ON_DEMAND_POPULATION,
     CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
     CF_PLACEHOLDER_INFO_BASIC, CF_PLACEHOLDER_STATE_IN_SYNC, CF_SET_IN_SYNC_FLAG_NONE,
@@ -683,6 +684,31 @@ pub fn dehydrate_placeholder(path: &Path, offset: i64, length: i64) -> Result<()
 
         dehydrate_res
             .with_context(|| format!("CfDehydratePlaceholder failed for {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Hydrate an entire Cloud Files placeholder `(0, -1)` via native `CfHydratePlaceholder`
+/// (standard user privileges, used for post-crash completion and lobby background pre-warming).
+pub fn hydrate_placeholder_whole(path: &Path) -> Result<()> {
+    let path_wide = to_wide_path(path);
+    unsafe {
+        let handle = CreateFileW(
+            PCWSTR(path_wide.as_ptr()),
+            FILE_READ_ATTRIBUTES.0 | windows::Win32::Storage::FileSystem::FILE_READ_DATA.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_NO_RECALL,
+            None,
+        )
+        .with_context(|| format!("CreateFileW failed for hydrate {}", path.display()))?;
+
+        let hydrate_res = CfHydratePlaceholder(handle, 0, -1, CF_HYDRATE_FLAG_NONE, None);
+        let _ = CloseHandle(handle);
+
+        hydrate_res
+            .with_context(|| format!("CfHydratePlaceholder failed for {}", path.display()))?;
     }
     Ok(())
 }

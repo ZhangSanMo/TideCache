@@ -335,7 +335,10 @@ struct StatusSnapshot {
     fetch_aligned: u64,
     fetch_req_bytes: u64,
     fetch_xfer_bytes: u64,
-    fetch_waf: f64,
+    #[serde(default)]
+    fetch_whole_files: u64,
+    #[serde(default)]
+    fetch_whole_bytes: u64,
     ram_cache_hits: u64,
     fetch_cancel_saved: u64,
     fetch_errors: u64,
@@ -391,6 +394,29 @@ struct StatusSnapshot {
     cold_penetration_process: Option<String>,
     #[serde(default)]
     cold_penetration_pid: Option<u32>,
+    #[serde(default)]
+    whole_only_rules: Vec<WholeOnlyRuleInfo>,
+    #[serde(default)]
+    auto_passthrough_dirs: Vec<AutoPassthroughInfo>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct WholeOnlyRuleInfo {
+    game_root: String,
+    ext: String,
+    promoted_at: u64,
+    reason: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+struct AutoPassthroughInfo {
+    dir: String,
+    added_at: u64,
+    reason: String,
+    trigger_file: String,
+    trigger_file_size: u64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
@@ -549,6 +575,8 @@ enum Message {
     CfgPassthroughDirsRemove(usize),
     CfgPassthroughDirsEdit(usize),
     WriteAlertAction(&'static str, String),
+    FaultHealingClearRules,
+    FaultHealingRevertPassthrough(String),
     CfgMaxCacheGbChanged(String),
     ToggleRuntimeDebugLog,
     SaveConfig,
@@ -1765,6 +1793,52 @@ impl TideUi {
                     Message::ActionDone,
                 )
             }
+            Message::FaultHealingClearRules => {
+                let lang = self.lang;
+                let Some(disc) = self.discovery.clone() else {
+                    return Task::none();
+                };
+                let payload = serde_json::json!({ "action": "clear-rules" }).to_string();
+                Task::perform(
+                    async move {
+                        match http_post_json(&disc, "/api/actions/fault-healing", &payload) {
+                            Ok((200, _)) => lang
+                                .tr(
+                                    "Cleared auto-learned WholeOnly rules",
+                                    "已清除自动学习的整文件自愈规则",
+                                )
+                                .to_string(),
+                            Ok((code, body)) => format!("fault-healing HTTP {}: {}", code, body),
+                            Err(e) => format!("fault-healing failed: {}", e),
+                        }
+                    },
+                    Message::ActionDone,
+                )
+            }
+            Message::FaultHealingRevertPassthrough(dir) => {
+                let lang = self.lang;
+                let Some(disc) = self.discovery.clone() else {
+                    return Task::none();
+                };
+                let payload = serde_json::json!({
+                    "action": "revert-passthrough",
+                    "dir": dir
+                })
+                .to_string();
+                Task::perform(
+                    async move {
+                        match http_post_json(&disc, "/api/actions/fault-healing", &payload) {
+                            Ok((200, _)) => match lang {
+                                Lang::Zh => format!("已撤销「{}」自动直通并触发重建占位", dir),
+                                Lang::En => format!("Reverted auto-passthrough for '{}' and triggered reconcile", dir),
+                            },
+                            Ok((code, body)) => format!("fault-healing HTTP {}: {}", code, body),
+                            Err(e) => format!("fault-healing failed: {}", e),
+                        }
+                    },
+                    Message::ActionDone,
+                )
+            }
             Message::ToggleRuntimeDebugLog => {
                 let lang = self.lang;
                 let Some(disc) = self.discovery.clone() else {
@@ -2390,14 +2464,15 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
             ),
         ),
         card(
-            lang.tr("HYDRATION WAF", "水化写放大 (WAF)"),
-            format!("{:.2}x", s.fetch_waf),
+            lang.tr("HYDRATION", "水化传输"),
+            fmt_mib_or_gib(s.fetch_xfer_bytes),
             format!(
-                "{} {} · {} {}",
+                "{} {} · {} {} ({})",
                 lang.tr("Req", "请求"),
                 fmt_mib_or_gib(s.fetch_req_bytes),
-                lang.tr("Xfer", "实写"),
-                fmt_mib_or_gib(s.fetch_xfer_bytes)
+                lang.tr("Whole", "整包"),
+                s.fetch_whole_files,
+                fmt_mib_or_gib(s.fetch_whole_bytes)
             ),
         ),
         card(
@@ -2744,6 +2819,68 @@ fn view_overview(s: &StatusSnapshot, lang: Lang) -> Element<'_, Message> {
         .align_y(iced::Alignment::Center);
         meta_col = meta_col.push(
             container(wa_row)
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),
+        );
+    }
+    if !s.whole_only_rules.is_empty() {
+        let summary = s
+            .whole_only_rules
+            .iter()
+            .map(|r| format!("{} ({})", r.game_root, r.ext))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = match lang {
+            Lang::Zh => format!("🛡 327 故障自愈保护生效中（整文件模式）：{}", summary),
+            Lang::En => format!("🛡 327 Self-Healing active (WholeOnly): {}", summary),
+        };
+        let clear_btn = button(text(lang.tr("Reset rules", "重置规则")).size(11))
+            .style(button::secondary)
+            .padding([4, 10])
+            .on_press(Message::FaultHealingClearRules);
+        let fh_row = row![
+            text(msg).size(12).color(ACCENT_GREEN),
+            Space::with_width(Length::Fill),
+            clear_btn,
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        meta_col = meta_col.push(
+            container(fh_row)
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(badge_style(Color::from_rgb(0.92, 0.98, 0.94), ACCENT_GREEN)),
+        );
+    }
+    for ap in &s.auto_passthrough_dirs {
+        let msg = match lang {
+            Lang::Zh => format!(
+                "⚠ 超大文件安全阀已将「{}」临时降级为直通目录（触发文件：{}，{}）",
+                ap.dir,
+                ap.trigger_file,
+                fmt_mib_or_gib(ap.trigger_file_size)
+            ),
+            Lang::En => format!(
+                "⚠ Oversized-file safety valve demoted '{}' to Passthrough ({}, {})",
+                ap.dir,
+                ap.trigger_file,
+                fmt_mib_or_gib(ap.trigger_file_size)
+            ),
+        };
+        let undo_btn = button(text(lang.tr("Undo passthrough", "撤销直通")).size(11))
+            .style(button::secondary)
+            .padding([4, 10])
+            .on_press(Message::FaultHealingRevertPassthrough(ap.dir.clone()));
+        let ap_row = row![
+            text(msg).size(12).color(ACCENT_AMBER),
+            Space::with_width(Length::Fill),
+            undo_btn,
+        ]
+        .spacing(8)
+        .align_y(iced::Alignment::Center);
+        meta_col = meta_col.push(
+            container(ap_row)
                 .padding([7, 10])
                 .width(Length::Fill)
                 .style(badge_style(Color::from_rgb(0.99, 0.96, 0.89), ACCENT_AMBER)),

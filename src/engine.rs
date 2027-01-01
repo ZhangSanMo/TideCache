@@ -7,7 +7,11 @@ use std::time::{Duration, Instant};
 use crate::callback::CallbackContext;
 use crate::config::TideConfig;
 use crate::entry::{EntryAutoWatcher, EntryController};
-use crate::eviction::{run_eviction_cycle_cancellable, AccessTracker, EvictionConfig};
+use crate::eviction::{run_eviction_cycle_with_whole_only, AccessTracker, EvictionConfig, QueueTier};
+use crate::fault_healing::{
+    default_fault_healing_state_file, AttributionDecision, CrashEvent, EventLogMonitor,
+    FaultHealingEngine,
+};
 use crate::ipc::{IpcServer, RuntimeConfigSummary, StatusProvider, StatusSnapshot};
 use crate::logging::{resolve_log_file, unix_now_ms, LogLevel, LoggerConfig};
 use crate::metrics::{ColdStoreHealth, EvictionSummary, ReconcileSummary, RuntimeMetrics};
@@ -27,6 +31,8 @@ struct HotRoundBaseline {
     requests: u64,
     req_bytes: u64,
     xfer_bytes: u64,
+    whole_files: u64,
+    whole_bytes: u64,
     ram_cache_hits: u64,
     wb_completed: u64,
     fetch_errors: u64,
@@ -70,6 +76,9 @@ struct EngineStatusProvider {
     metrics: Arc<RuntimeMetrics>,
     entry_controller: Option<Arc<EntryController>>,
     write_alert: Arc<crate::write_alert::WriteAlertTracker>,
+    fault_healing: Arc<FaultHealingEngine>,
+    prewarm_cancel: Arc<AtomicBool>,
+    maintenance_stop: Arc<AtomicBool>,
 }
 
 impl StatusProvider for EngineStatusProvider {
@@ -98,7 +107,8 @@ impl StatusProvider for EngineStatusProvider {
             fetch_aligned: fstats.aligned_requests.load(Ordering::Relaxed),
             fetch_req_bytes: req_bytes,
             fetch_xfer_bytes: xfer_bytes,
-            fetch_waf: fstats.waf(),
+            fetch_whole_files: fstats.whole_hydrated_files.load(Ordering::Relaxed),
+            fetch_whole_bytes: fstats.whole_hydrated_bytes.load(Ordering::Relaxed),
             fetch_cancel_saved: fstats.in_flight_canceled_bytes.load(Ordering::Relaxed),
             fetch_errors: fstats.errors.load(Ordering::Relaxed),
             fetch_cancels: fstats.cancellations.load(Ordering::Relaxed),
@@ -258,6 +268,8 @@ impl StatusProvider for EngineStatusProvider {
             cold_penetration_requests: cold_pen.requests,
             cold_penetration_process: cold_pen.process,
             cold_penetration_pid: cold_pen.pid,
+            whole_only_rules: self.fault_healing.rules_snapshot(),
+            auto_passthrough_dirs: self.fault_healing.auto_passthrough_snapshot(),
         }
     }
 
@@ -266,6 +278,170 @@ impl StatusProvider for EngineStatusProvider {
             "ack" => self.write_alert.ack_dir(dir),
             "mute" => self.write_alert.mute_dir_for_boot(dir),
             _ => false,
+        }
+    }
+
+    fn handle_fault_healing(
+        &self,
+        action: &str,
+        game_root: &str,
+        ext: &str,
+        dir: &str,
+        pid: u32,
+        event_id: u32,
+        app_path: &str,
+        exception_code: Option<&str>,
+    ) -> (bool, String) {
+        match action {
+            "remove-rule" => {
+                let ok = self.fault_healing.remove_rule(game_root, ext);
+                (
+                    ok,
+                    if ok {
+                        format!("removed WholeOnly rule ({}, {})", game_root, ext)
+                    } else {
+                        "rule not found".to_string()
+                    },
+                )
+            }
+            "clear-rules" => {
+                let n = self.fault_healing.clear_rules();
+                (true, format!("cleared {} WholeOnly rule(s)", n))
+            }
+            "revert-passthrough" => {
+                let norm = crate::fault_healing::normalize_rel_path(dir);
+                if norm.is_empty() {
+                    return (false, "dir is required".to_string());
+                }
+                let sync_sub = self.sync_root.join(&norm);
+                if crate::entry::is_reparse_point(&sync_sub) {
+                    if let Err(e) = std::fs::remove_dir(&sync_sub) {
+                        return (
+                            false,
+                            format!("failed to remove passthrough junction {}: {}", sync_sub.display(), e),
+                        );
+                    }
+                }
+                let removed = self.fault_healing.remove_auto_passthrough(&norm);
+                let _ = self.metrics.trigger_reconcile();
+                (
+                    removed,
+                    if removed {
+                        format!("reverted auto-passthrough {} and triggered reconcile", norm)
+                    } else {
+                        "auto-passthrough entry not found".to_string()
+                    },
+                )
+            }
+            "inject-crash" => {
+                let ev = CrashEvent {
+                    event_id,
+                    timestamp_ms: unix_now_ms(),
+                    pid,
+                    faulting_app_path: app_path.to_string(),
+                    exception_code: exception_code.map(|s| s.to_string()),
+                };
+                match self.fault_healing.handle_crash_event(ev) {
+                    Some(dec) => {
+                        let msg = apply_crash_decision(
+                            dec,
+                            &self.cold_store,
+                            &self.sync_root,
+                            &self.dirty_tracker,
+                            &self.prewarm_cancel,
+                            &self.maintenance_stop,
+                        );
+                        (true, msg)
+                    }
+                    None => (false, "no matching recent partial fetch in attribution window".to_string()),
+                }
+            }
+            _ => (false, "unknown fault-healing action".to_string()),
+        }
+    }
+}
+
+fn apply_crash_decision(
+    decision: AttributionDecision,
+    cold_store: &std::path::Path,
+    sync_root: &std::path::Path,
+    dirty_tracker: &Arc<DirtyTracker>,
+    prewarm_cancel: &Arc<AtomicBool>,
+    maintenance_stop: &Arc<AtomicBool>,
+) -> String {
+    match decision {
+        AttributionDecision::PromoteWholeOnly {
+            rule,
+            recent_touched_files,
+            newly_added,
+        } => {
+            crate::tc_warn!(
+                "HEAL",
+                "cldflt 327 self-healing promoted ({}, {}) to WholeOnly (new={}, reason={}, completing {} recent file(s))",
+                rule.game_root,
+                rule.ext,
+                newly_added,
+                rule.reason,
+                recent_touched_files.len()
+            );
+            if !recent_touched_files.is_empty() {
+                let sr = sync_root.to_path_buf();
+                let dt = Arc::clone(dirty_tracker);
+                let stop_m = Arc::clone(maintenance_stop);
+                let cancel_p = Arc::clone(prewarm_cancel);
+                let _ = std::thread::Builder::new()
+                    .name("tidecache-heal-complete".to_string())
+                    .spawn(move || {
+                        for rel in recent_touched_files {
+                            if stop_m.load(Ordering::Relaxed) || cancel_p.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if dt.is_dirty(&rel) {
+                                continue;
+                            }
+                            let p = sr.join(&rel);
+                            let logical = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                            if logical == 0 {
+                                continue;
+                            }
+                            let phys = crate::placeholder::get_compressed_file_size(&p).unwrap_or(0);
+                            if phys >= logical {
+                                continue;
+                            }
+                            if let Err(e) = crate::placeholder::hydrate_placeholder_whole(&p) {
+                                crate::tc_debug!(
+                                    "HEAL",
+                                    "post-crash background completion skipped {}: {:#}",
+                                    rel,
+                                    e
+                                );
+                            } else {
+                                crate::tc_info!("HEAL", "post-crash completed 100% hydration: {}", rel);
+                            }
+                        }
+                    });
+            }
+            format!("promoted WholeOnly ({}, {})", rule.game_root, rule.ext)
+        }
+        AttributionDecision::AutoPassthrough { entry, newly_added } => {
+            crate::tc_warn!(
+                "HEAL",
+                "oversized-file safety valve triggered for {} ({} = {} B > 20% quota, new={}): migrating to reversible Passthrough Directory",
+                entry.dir,
+                entry.trigger_file,
+                entry.trigger_file_size,
+                newly_added
+            );
+            let ok = crate::entry::ensure_single_passthrough_junction(
+                cold_store,
+                sync_root,
+                &entry.dir,
+                false,
+            );
+            format!(
+                "auto-passthrough {} (junction_applied={})",
+                entry.dir, ok
+            )
         }
     }
 }
@@ -402,6 +578,23 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     dirty_tracker.set_cold_health_cb(Arc::clone(&cold_health_cb));
 
     let effective_ram_cache_mb = cfg.effective_ram_cache_mb();
+    let fault_healing_state_file = if args.enable_file_logging {
+        Some(default_fault_healing_state_file(&sync_root))
+    } else {
+        None
+    };
+    let mut managed_roots = vec![sync_root.clone(), cold_store.clone()];
+    if let Some(ref ep) = cfg.mount.entry_path {
+        managed_roots.push(ep.clone());
+    }
+    let fault_healing = FaultHealingEngine::new(
+        fault_healing_state_file,
+        managed_roots,
+        evict_cfg.max_cache_bytes,
+    );
+    let maintenance_stop = Arc::new(AtomicBool::new(false));
+    let prewarm_cancel = Arc::new(AtomicBool::new(false));
+
     let ctx = CallbackContext::new(
         cold_store.clone(),
         effective_workers,
@@ -412,8 +605,23 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         args.verbose,
     );
     ctx.fetch_engine.set_cold_health_cb(cold_health_cb);
+    ctx.fetch_engine.set_fault_healing(Arc::clone(&fault_healing));
     let fetch_engine_ref = Arc::clone(&ctx.fetch_engine);
     let conn = SyncConnection::connect(&sync_root, ctx)?;
+
+    let mut event_log_monitor = {
+        let fh = Arc::clone(&fault_healing);
+        let cs = cold_store.clone();
+        let sr = sync_root.clone();
+        let dt = Arc::clone(&dirty_tracker);
+        let pc = Arc::clone(&prewarm_cancel);
+        let ms = Arc::clone(&maintenance_stop);
+        EventLogMonitor::start(Arc::new(move |ev| {
+            if let Some(dec) = fh.handle_crash_event(ev) {
+                let _ = apply_crash_decision(dec, &cs, &sr, &dt, &pc, &ms);
+            }
+        }))
+    };
 
     let mut wb_service = if cfg.writeback.enabled {
         let fe_inv = Arc::clone(&fetch_engine_ref);
@@ -579,6 +787,9 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
         metrics: Arc::clone(&metrics),
         entry_controller: entry_controller.clone(),
         write_alert: Arc::clone(&write_alert),
+        fault_healing: Arc::clone(&fault_healing),
+        prewarm_cancel: Arc::clone(&prewarm_cancel),
+        maintenance_stop: Arc::clone(&maintenance_stop),
     });
     let ipc_server = IpcServer::start_with_entry(
         sync_root.clone(),
@@ -595,6 +806,12 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     if let Some(ref ec) = entry_controller {
         let fe_cb = Arc::clone(&fetch_engine_ref);
         let dt_cb = Arc::clone(&dirty_tracker);
+        let at_cb = Arc::clone(&access_tracker);
+        let fh_cb = Arc::clone(&fault_healing);
+        let sr_cb = sync_root.clone();
+        let pc_cb = Arc::clone(&prewarm_cancel);
+        let ms_cb = Arc::clone(&maintenance_stop);
+        let m_cb = Arc::clone(&metrics);
         let hot_base = Arc::new(std::sync::Mutex::new(None::<HotRoundBaseline>));
         ec.set_transition_callback(Arc::new(move |from, to, trigger, elapsed_ms| {
             let fstats = fe_cb.stats();
@@ -603,6 +820,8 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 requests: fstats.total_requests.load(Ordering::Relaxed),
                 req_bytes: fstats.requested_bytes.load(Ordering::Relaxed),
                 xfer_bytes: fstats.bytes_transferred.load(Ordering::Relaxed),
+                whole_files: fstats.whole_hydrated_files.load(Ordering::Relaxed),
+                whole_bytes: fstats.whole_hydrated_bytes.load(Ordering::Relaxed),
                 ram_cache_hits: fstats.ram_cache_hits.load(Ordering::Relaxed),
                 wb_completed: dt_cb.writebacks_completed.load(Ordering::Relaxed),
                 fetch_errors: fstats.errors.load(Ordering::Relaxed),
@@ -610,28 +829,95 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
             let mut guard = hot_base.lock().unwrap_or_else(|e| e.into_inner());
             if from == crate::entry::EntryMode::Cold && to == crate::entry::EntryMode::Hot {
                 *guard = Some(cur);
+                pc_cb.store(false, Ordering::SeqCst);
+                if fh_cb.has_rules() {
+                    let snap = at_cb.snapshot();
+                    let mut cands: Vec<(bool, u32, Instant, String, u64)> = snap
+                        .into_values()
+                        .filter(|e| fh_cb.is_whole_only(&e.rel_orig))
+                        .map(|e| {
+                            (
+                                e.tier == QueueTier::Main,
+                                e.freq,
+                                e.last_access,
+                                e.rel_orig,
+                                e.file_size,
+                            )
+                        })
+                        .collect();
+                    cands.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| b.1.cmp(&a.1))
+                            .then_with(|| b.2.cmp(&a.2))
+                    });
+                    if !cands.is_empty() {
+                        let sr = sr_cb.clone();
+                        let dt = Arc::clone(&dt_cb);
+                        let pc = Arc::clone(&pc_cb);
+                        let ms = Arc::clone(&ms_cb);
+                        let m = Arc::clone(&m_cb);
+                        let _ = std::thread::Builder::new()
+                            .name("tidecache-prewarm".to_string())
+                            .spawn(move || {
+                                let mut warmed = 0usize;
+                                for (_, _, _, rel, expected_sz) in cands {
+                                    if pc.load(Ordering::Relaxed)
+                                        || ms.load(Ordering::Relaxed)
+                                        || m.evict_running.load(Ordering::Relaxed)
+                                        || crate::eviction::is_volume_critically_low(&sr)
+                                    {
+                                        break;
+                                    }
+                                    if dt.is_dirty(&rel) {
+                                        continue;
+                                    }
+                                    let p = sr.join(&rel);
+                                    let logical = std::fs::metadata(&p)
+                                        .map(|md| md.len())
+                                        .unwrap_or(expected_sz);
+                                    if logical == 0 {
+                                        continue;
+                                    }
+                                    let phys =
+                                        crate::placeholder::get_compressed_file_size(&p).unwrap_or(0);
+                                    if phys >= logical {
+                                        continue;
+                                    }
+                                    if crate::placeholder::hydrate_placeholder_whole(&p).is_ok() {
+                                        warmed += 1;
+                                    }
+                                }
+                                if warmed > 0 {
+                                    crate::tc_info!(
+                                        "HEAL",
+                                        "lobby background pre-warm completed {} WholeOnly file(s)",
+                                        warmed
+                                    );
+                                }
+                            });
+                    }
+                }
             } else if from == crate::entry::EntryMode::Hot && to == crate::entry::EntryMode::Cold {
+                pc_cb.store(true, Ordering::SeqCst);
                 if let Some(base) = guard.take() {
                     let dur_secs = cur.entered_at_ms.saturating_sub(base.entered_at_ms) / 1000;
                     let d_req = cur.requests.saturating_sub(base.requests);
                     let d_req_b = cur.req_bytes.saturating_sub(base.req_bytes);
                     let d_xfer_b = cur.xfer_bytes.saturating_sub(base.xfer_bytes);
+                    let d_whole_f = cur.whole_files.saturating_sub(base.whole_files);
+                    let d_whole_b = cur.whole_bytes.saturating_sub(base.whole_bytes);
                     let d_ram_hits = cur.ram_cache_hits.saturating_sub(base.ram_cache_hits);
-                    let waf = if d_req_b > 0 && d_xfer_b > 0 {
-                        (d_xfer_b as f64 / d_req_b as f64).max(1.0)
-                    } else {
-                        1.0
-                    };
                     crate::tc_info!(
                         "ENTRY",
-                        "hot round summary: dur={}s trigger={} switch_ms={} req={} req_bytes={} xfer_bytes={} waf={:.2}x ram_hits={} wb={} err={}",
+                        "hot round summary: dur={}s trigger={} switch_ms={} req={} req_bytes={} xfer_bytes={} whole_files={} whole_bytes={} ram_hits={} wb={} err={}",
                         dur_secs,
                         trigger,
                         elapsed_ms,
                         d_req,
                         d_req_b,
                         d_xfer_b,
-                        waf,
+                        d_whole_f,
+                        d_whole_b,
                         d_ram_hits,
                         cur.wb_completed.saturating_sub(base.wb_completed),
                         cur.fetch_errors.saturating_sub(base.fetch_errors)
@@ -662,7 +948,6 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     let mut last_evict_hydrated_bytes = 0u64;
     let mut last_churn_count = 0u64;
     let mut churn_residency_mult = 1u64;
-    let maintenance_stop = Arc::new(AtomicBool::new(false));
     let mut reconcile_handle: Option<std::thread::JoinHandle<()>> = None;
     let mut evict_handle: Option<std::thread::JoinHandle<()>> = None;
 
@@ -917,18 +1202,25 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                 let cbf = cache_baseline_file.clone();
                 let hf = effective_heat_state_file.clone();
                 let stop_f = Arc::clone(&maintenance_stop);
+                let fh_ev = Arc::clone(&fault_healing);
+                let pc_ev = Arc::clone(&prewarm_cancel);
                 let verbose_flag = args.verbose;
 
                 evict_handle = std::thread::Builder::new()
                     .name("tidecache-evict".to_string())
                     .spawn(move || {
-                        let res = run_eviction_cycle_cancellable(
+                        if crate::eviction::is_volume_critically_low(&sr) {
+                            pc_ev.store(true, Ordering::SeqCst);
+                        }
+                        let whole_check = |rel: &str| fh_ev.is_whole_only(rel);
+                        let res = run_eviction_cycle_with_whole_only(
                             &sr,
                             &effective_evict_cfg,
                             &at,
                             &dt,
                             verbose_flag,
                             Some(&stop_f),
+                            Some(&whole_check),
                         );
                         if let Ok(ref st) = res {
                             m.record_scan_baseline(st.total_physical_after, cur_session_hydrated);
@@ -949,11 +1241,12 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                         if let Some(trig) = evict_trig_path {
                             let done_path = trig.with_extension("done");
                             let fstats = fe_bg.stats();
-                            let waf = fstats.waf();
+                            let whole_files = fstats.whole_hydrated_files.load(Ordering::Relaxed);
+                            let whole_bytes = fstats.whole_hydrated_bytes.load(Ordering::Relaxed);
                             let ghost_hits = at.ghost_hits.load(Ordering::Relaxed);
                             let msg = match &res {
                                 Ok(st) => format!(
-                                    "OK triggered={} before={} after={} evicted={} region_evicted={} reclaimed={} dirty={} residency={} small_skip={} active_boosts={} tbw_written={} waf={:.2} ghost_hits={}",
+                                    "OK triggered={} before={} after={} evicted={} region_evicted={} reclaimed={} dirty={} residency={} small_skip={} active_boosts={} tbw_written={} whole_files={} whole_bytes={} ghost_hits={}",
                                     st.triggered,
                                     st.total_physical_before,
                                     st.total_physical_after,
@@ -965,7 +1258,8 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
                                     st.skipped_small_resident,
                                     st.active_boosts,
                                     tbw_bg.today_written(),
-                                    waf,
+                                    whole_files,
+                                    whole_bytes,
                                     ghost_hits,
                                 ),
                                 Err(e) => format!("ERR {:#}", e),
@@ -1015,6 +1309,8 @@ pub fn run_mount_engine(args: MountRuntimeArgs) -> Result<String> {
     }
 
     // Unified graceful drain path: stop entry hook, passive cold watcher, and cancel/join maintenance threads first
+    prewarm_cancel.store(true, Ordering::SeqCst);
+    event_log_monitor.stop();
     if let Some(ref mut ew) = entry_auto_watcher {
         ew.stop();
     }

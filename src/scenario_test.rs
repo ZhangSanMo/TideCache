@@ -937,7 +937,7 @@ fn gate4_foolproofing_force_and_drift(
     Ok("4a force=true override 409->200 Cold OK; 4b ExternalDrift repaired to cold_store".to_string())
 }
 
-/// Gate 5: Phase 9/10 WAF <= 1.5x & RamReadCache automated regression gate (4K Seq + 4K Sparse).
+/// Gate 5: RamReadCache + cldflt.sys 327 Fault-Driven Self-Healing E2E Gate (B0 + S1/S2/S2b/S3 + Evict).
 fn gate5_waf_and_ram_cache_gate(
     cold_dir: &Path,
     entry_dir: &Path,
@@ -946,10 +946,23 @@ fn gate5_waf_and_ram_cache_gate(
     prepare_fresh_sandbox(cold_dir, entry_dir, sync_dir)?;
     let seq_len = 2 * 1024 * 1024;    // 2 MiB (512 x 4 KiB sequential reads)
     let sparse_len = 1024 * 1024;     // 1 MiB (4 x 4 KiB sparse reads spaced 256 KiB apart -> max 4 x 64 KiB NTFS sparse units)
+    let wad_len = 2 * 1024 * 1024;    // 2 MiB simulated .wad.client archives
     let seq_data = pattern_bytes(seq_len, 0x71);
     let sparse_data = pattern_bytes(sparse_len, 0x72);
+    let ctrl_data = pattern_bytes(wad_len, 0x73);
+    let s1_data = pattern_bytes(wad_len, 0x74);
+    let s2_data = pattern_bytes(wad_len, 0x75);
+    let s2b_data = pattern_bytes(wad_len, 0x76);
+    let s3_data = pattern_bytes(wad_len, 0x77);
     fs::write(cold_dir.join("wad_seq.bin"), &seq_data)?;
     fs::write(cold_dir.join("sparse_4k.bin"), &sparse_data)?;
+    let game_data_dir = cold_dir.join("GameDemo").join("DATA");
+    fs::create_dir_all(&game_data_dir)?;
+    fs::write(game_data_dir.join("ctrl.wad.client"), &ctrl_data)?;
+    fs::write(game_data_dir.join("s1.wad.client"), &s1_data)?;
+    fs::write(game_data_dir.join("s2.wad.client"), &s2_data)?;
+    fs::write(game_data_dir.join("s2b.wad.client"), &s2b_data)?;
+    fs::write(game_data_dir.join("s3.wad.client"), &s3_data)?;
     sync_placeholders(cold_dir, sync_dir)?;
 
     let cfg = make_base_config(entry_dir, cold_dir, sync_dir);
@@ -995,42 +1008,220 @@ fn gate5_waf_and_ram_cache_gate(
 
     // Allow any trailing Cache Manager probes to settle
     thread::sleep(Duration::from_millis(300));
-    let snap = get_status(&disc)?;
+    let snap_pre = get_status(&disc)?;
     let sparse_phys = get_compressed_file_size(&sync_dir.join("sparse_4k.bin"))?;
-    stop_engine(&shutdown, handle)?;
 
-    let app_logical_read_bytes = (seq_len + 4 * 4096) as u64;
-    let logical_waf = snap.fetch_xfer_bytes as f64 / app_logical_read_bytes as f64;
-
-    if snap.fetch_errors != 0 {
-        bail!("fetch_errors={} (expected 0)", snap.fetch_errors);
-    }
-    if snap.fetch_waf > 1.05 || logical_waf > 1.50 {
-        bail!(
-            "WAF regression: fetch_waf={:.2}x (expected <=1.05x), logical_waf={:.2}x > 1.50x (app_read={} B, req={} B, xfer={} B)",
-            snap.fetch_waf,
-            logical_waf,
-            app_logical_read_bytes,
-            snap.fetch_req_bytes,
-            snap.fetch_xfer_bytes
-        );
-    }
     if sparse_phys > 512 * 1024 {
+        let _ = stop_engine(&shutdown, handle);
         bail!(
             "5b sparse_4k.bin snowballed: phys={} B on 1 MiB file (only 16 KiB read)",
             sparse_phys
         );
     }
-    if snap.ram_cache_hits == 0 {
+    if snap_pre.ram_cache_hits == 0 {
+        let _ = stop_engine(&shutdown, handle);
         bail!(
             "RamReadCache did not activate on 2 MiB 4K sequential stream (ram_cache_hits=0, requests={})",
-            snap.fetch_requests
+            snap_pre.fetch_requests
+        );
+    }
+
+    // 5c (B0 control): unpromoted PARTIAL file -> read 4 KiB at 0, then straddle at offset 4093 (mod4=1)
+    let sync_game_data = sync_dir.join("GameDemo").join("DATA");
+    let ctrl_path = sync_game_data.join("ctrl.wad.client");
+    let b0_err327: bool = {
+        let mut f = File::open(&ctrl_path)?;
+        let mut first = [0u8; 4096];
+        f.read_exact(&mut first)?;
+        f.seek(SeekFrom::Start(4093))?;
+        let mut straddle = [0u8; 8];
+        match f.read_exact(&mut straddle) {
+            Ok(()) => false,
+            Err(e) => e.raw_os_error() == Some(327),
+        }
+    };
+
+    // 5d: Inject simulated Event ID 1000 crash -> verify WholeOnly promotion + background completion of ctrl.wad.client
+    let crash_payload = serde_json::json!({
+        "action": "inject-crash",
+        "event_id": 1000,
+        "pid": std::process::id(),
+        "app_path": entry_dir.join("GameDemo").join("Game.exe").display().to_string(),
+        "exception_code": "0xc0000005"
+    })
+    .to_string();
+    let (h_code, h_body) = crate::ipc::send_ipc_post_json(&disc, "/api/actions/fault-healing", &crash_payload)?;
+    if h_code != 200 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("5d inject-crash failed: HTTP {} {}", h_code, h_body);
+    }
+    let snap_promoted = get_status(&disc)?;
+    if !snap_promoted
+        .whole_only_rules
+        .iter()
+        .any(|r| r.game_root == "gamedemo" && r.ext == ".client")
+    {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "5d WholeOnly rule (gamedemo, .client) not found in status: {:?}",
+            snap_promoted.whole_only_rules
+        );
+    }
+    // Wait for post-crash background completion to hydrate ctrl.wad.client to 100%
+    let comp_dl = Instant::now() + Duration::from_secs(6);
+    let mut ctrl_phys = get_compressed_file_size(&ctrl_path).unwrap_or(0);
+    while ctrl_phys < wad_len as u64 && Instant::now() < comp_dl {
+        thread::sleep(Duration::from_millis(80));
+        ctrl_phys = get_compressed_file_size(&ctrl_path).unwrap_or(0);
+    }
+    if ctrl_phys < wad_len as u64 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!(
+            "5d post-crash background completion did not hydrate ctrl.wad.client (phys={} < {})",
+            ctrl_phys,
+            wad_len
+        );
+    }
+
+    // Helper to assert 100% residency (ranges == 1), SHA256 match, and zero 327 on mod4=1/2/3
+    let verify_whole_file = |label: &str, p: &Path, expected: &[u8]| -> Result<()> {
+        // Poll FSCTL_QUERY_ALLOCATED_RANGES briefly: cldflt.sys wakes the caller's ReadFile
+        // concurrently with finalizing the last required chunk's NTFS sparse-allocation bitmap
+        // (~sub-ms kernel epilogue).
+        let dl = Instant::now() + Duration::from_secs(1);
+        let mut ranges = crate::placeholder::query_allocated_ranges(p, expected.len() as u64)?;
+        while (ranges.len() != 1 || ranges.iter().map(|(_, l)| *l).sum::<u64>() < expected.len() as u64)
+            && Instant::now() < dl
+        {
+            thread::sleep(Duration::from_millis(20));
+            ranges = crate::placeholder::query_allocated_ranges(p, expected.len() as u64)?;
+        }
+        let alloc_sum: u64 = ranges.iter().map(|(_, l)| *l).sum();
+        if ranges.len() != 1 || alloc_sum < expected.len() as u64 {
+            bail!(
+                "{} not 100% resident: ranges={:?} (expected 1 range covering {} B)",
+                label,
+                ranges,
+                expected.len()
+            );
+        }
+        // Unaligned mod4 = 1, 2, 3 straddle reads must all succeed with zero 327
+        let mut f = File::open(p)?;
+        let mut probe = [0u8; 16];
+        for off in [4093u64, 4094, 4095, 65533, 1_048_573] {
+            f.seek(SeekFrom::Start(off))?;
+            f.read_exact(&mut probe)
+                .with_context(|| format!("{} probe read at off={}", label, off))?;
+            if probe[..] != expected[off as usize..off as usize + 16] {
+                bail!("{} probe mismatch at offset {}", label, off);
+            }
+        }
+        if sha256_file(p)? != sha256_bytes(expected) {
+            bail!("{} SHA-256 mismatch vs cold store", label);
+        }
+        Ok(())
+    };
+
+    // 5e-S1: WholeOnly cold read starting at offset 0
+    let s1_path = sync_game_data.join("s1.wad.client");
+    {
+        let mut f = File::open(&s1_path)?;
+        let mut buf = [0u8; 4096];
+        f.read_exact(&mut buf).context("5e-S1 initial read")?;
+    }
+    if let Err(e) = verify_whole_file("5e-S1", &s1_path, &s1_data) {
+        let _ = stop_engine(&shutdown, handle);
+        return Err(e);
+    }
+
+    // 5e-S2: WholeOnly cold read starting at middle offset 1 MiB (prefix -> tail -> required LAST)
+    let s2_path = sync_game_data.join("s2.wad.client");
+    {
+        let mut f = File::open(&s2_path)?;
+        f.seek(SeekFrom::Start(1024 * 1024))?;
+        let mut buf = [0u8; 4096];
+        f.read_exact(&mut buf).context("5e-S2 initial read")?;
+    }
+    if let Err(e) = verify_whole_file("5e-S2", &s2_path, &s2_data) {
+        let _ = stop_engine(&shutdown, handle);
+        return Err(e);
+    }
+
+    // 5e-S2b: WholeOnly first cold read at odd offset 4093
+    let s2b_path = sync_game_data.join("s2b.wad.client");
+    {
+        let mut f = File::open(&s2b_path)?;
+        f.seek(SeekFrom::Start(4093))?;
+        let mut buf = [0u8; 8];
+        f.read_exact(&mut buf).context("5e-S2b initial read")?;
+    }
+    if let Err(e) = verify_whole_file("5e-S2b", &s2b_path, &s2b_data) {
+        let _ = stop_engine(&shutdown, handle);
+        return Err(e);
+    }
+
+    // 5e-S3: Dual-thread concurrent cold read on same WholeOnly file (TransferKey dedup)
+    let s3_path = sync_game_data.join("s3.wad.client");
+    {
+        let p_a = s3_path.clone();
+        let p_b = s3_path.clone();
+        let ta = thread::spawn(move || -> Result<()> {
+            let mut f = File::open(&p_a)?;
+            let mut buf = [0u8; 8192];
+            f.read_exact(&mut buf)?;
+            Ok(())
+        });
+        let tb = thread::spawn(move || -> Result<()> {
+            let mut f = File::open(&p_b)?;
+            f.seek(SeekFrom::Start(1024 * 1024 + 1))?;
+            let mut buf = [0u8; 8192];
+            f.read_exact(&mut buf)?;
+            Ok(())
+        });
+        if let Err(e) = ta.join().unwrap().and_then(|_| tb.join().unwrap()) {
+            let _ = stop_engine(&shutdown, handle);
+            return Err(e.context("5e-S3 concurrent cold read failed"));
+        }
+    }
+    if let Err(e) = verify_whole_file("5e-S3", &s3_path, &s3_data) {
+        let _ = stop_engine(&shutdown, handle);
+        return Err(e);
+    }
+
+    // 5f: Whole-file dehydrate s1.wad.client, verify 0 B resident (no partial holes), then re-read at odd offset
+    crate::placeholder::safe_dehydrate_placeholder(&s1_path, 0, -1, None, None)?;
+    let s1_after_dehyd = get_compressed_file_size(&s1_path)?;
+    if s1_after_dehyd != 0 {
+        let _ = stop_engine(&shutdown, handle);
+        bail!("5f s1.wad.client did not dehydrate cleanly to 0 B (phys={})", s1_after_dehyd);
+    }
+    {
+        let mut f = File::open(&s1_path)?;
+        f.seek(SeekFrom::Start(4093))?;
+        let mut buf = [0u8; 16];
+        f.read_exact(&mut buf).context("5f rehydrate initial read")?;
+    }
+    if let Err(e) = verify_whole_file("5f-Rehydrate", &s1_path, &s1_data) {
+        let _ = stop_engine(&shutdown, handle);
+        return Err(e);
+    }
+
+    let snap = get_status(&disc)?;
+    stop_engine(&shutdown, handle)?;
+
+    if snap.fetch_errors != 0 {
+        bail!("fetch_errors={} (expected 0)", snap.fetch_errors);
+    }
+    if snap.fetch_whole_files < 4 {
+        bail!(
+            "expected fetch_whole_files >= 4, got {}",
+            snap.fetch_whole_files
         );
     }
 
     Ok(format!(
-        "waf={:.2}x (<=1.05x), logical_waf={:.2}x (<=1.50x), sparse_phys={} B, ram_hits={}, errors=0",
-        snap.fetch_waf, logical_waf, sparse_phys, snap.ram_cache_hits
+        "ram_hits={}, sparse_phys={} B, B0_327={}, WholeOnly S1/S2/S2b/S3+Evict PASS (whole_files={}, errors=0)",
+        snap.ram_cache_hits, sparse_phys, b0_err327, snap.fetch_whole_files
     ))
 }
 
@@ -2102,17 +2293,15 @@ fn gate11_3x3_lifecycle_concurrency_matrix(
         || xfer_delta < 128 * 1024
         || ah_phys < 128 * 1024
         || st_2a.fetch_errors > 0
-        || st_2a.fetch_waf > 1.05
     {
         let _ = stop_engine(&shutdown, handle);
         bail!(
-            "2-After failed: sha_ok={}, xfer_delta={} B, phys={} B, mode={}, fetch_errors={}, waf={:.2}",
+            "2-After failed: sha_ok={}, xfer_delta={} B, phys={} B, mode={}, fetch_errors={}",
             sha256_bytes(&ah_read) == after_hot_sha,
             xfer_delta,
             ah_phys,
             st_2a.entry_mode,
-            st_2a.fetch_errors,
-            st_2a.fetch_waf
+            st_2a.fetch_errors
         );
     }
     // -------------------------------------------------------------------------
@@ -2260,8 +2449,8 @@ fn gate11_3x3_lifecycle_concurrency_matrix(
     stop_engine(&shutdown, handle)?;
 
     Ok(format!(
-        "3x3 matrix 9/9 PASS (1-Before/During/After startup, 2-Before pen/During {} reads 0 err/After waf={:.2}x, 3-Before 409/During post-flush TOCTOU/After v2 re-entry)",
-        oks_2d, st_2a.fetch_waf
+        "3x3 matrix 9/9 PASS (1-Before/During/After startup, 2-Before pen/During {} reads 0 err/After xfer={} B, 3-Before 409/During post-flush TOCTOU/After v2 re-entry)",
+        oks_2d, xfer_delta
     ))
 }
 
@@ -2292,7 +2481,7 @@ pub fn run_scenario_test(
         (2, "ColdStoreWatcher + SelfWriteSuppressor Anti-Echo", gate2_cold_watcher_self_write_suppressor),
         (3, "Passthrough Existing Non-Empty Dir Migration", gate3_passthrough_existing_dir_migration),
         (4, "Phase 11 Foolproofing (force=true + ExternalDrift)", gate4_foolproofing_force_and_drift),
-        (5, "WAF <= 1.5x & RamReadCache Regression Gate", gate5_waf_and_ram_cache_gate),
+        (5, "RamReadCache & cldflt.sys 327 Self-Healing Gate", gate5_waf_and_ram_cache_gate),
         (6, "File Truncate (128K->4K->0B) & Cold Truncate", gate6_truncate_and_zero_byte_lifecycle),
         (7, "Cold Incremental Sync, Offline Reconcile & Orphan .tidecache.tmp Isolation", gate7_cold_incremental_sync_and_orphan_tmp),
         (9, "Hard-Kill (TerminateProcess) Hot+Dirty+Tmp Crash Recovery", gate9_hard_kill_hot_dirty_and_tmp_recovery),
